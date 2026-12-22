@@ -280,6 +280,12 @@ namespace Basalt.Desktop.Sdk
     /// <summary>Bounds-checked Vulkan command stream buffer (4 KB to 64 KB) backed by a shared VMO registered with `GPU.VK`.</summary>
     public sealed class BasaltGpuCommandBuffer : IDisposable
     {
+        /// <summary>Owning `GPU.VK` service session used to unregister this command buffer on disposal.</summary>
+        private readonly ServiceSession _gpuSession;
+
+        /// <summary>One-based command buffer identifier assigned by `GPU.VK`.</summary>
+        private uint _commandBufferId;
+
         /// <summary>Owned command buffer VMO mapped read-write locally and read-only on `GPU.VK`.</summary>
         private VmoBuffer _vmo;
 
@@ -290,14 +296,21 @@ namespace Basalt.Desktop.Sdk
         private ulong _cursor;
 
         /// <summary>Initializes a registered command buffer wrapper.</summary>
+        /// <param name="gpuSession">Connected `GPU.VK` service session.</param>
+        /// <param name="commandBufferId">Assigned one-based `GPU.VK` command buffer identifier.</param>
         /// <param name="vmo">Owned command buffer VMO.</param>
         /// <param name="va">Allocated virtual base address.</param>
-        internal BasaltGpuCommandBuffer(VmoBuffer vmo, ulong va)
+        internal BasaltGpuCommandBuffer(ServiceSession gpuSession, uint commandBufferId, VmoBuffer vmo, ulong va)
         {
+            _gpuSession = gpuSession;
+            _commandBufferId = commandBufferId;
             _vmo = vmo;
             _va = va;
             _cursor = 0UL;
         }
+
+        /// <summary>Gets the one-based `GPU.VK` command buffer identifier, or 0 when disposed.</summary>
+        public uint CommandBufferId => _commandBufferId;
 
         /// <summary>Gets the byte capacity of the underlying command buffer VMO.</summary>
         public ulong CapacityBytes => _vmo != null ? _vmo.ByteLength : 0UL;
@@ -785,9 +798,14 @@ namespace Basalt.Desktop.Sdk
             return true;
         }
 
-        /// <summary>Unmaps and revokes the command buffer VMO and releases its virtual address window.</summary>
+        /// <summary>Unregisters, unmaps, and revokes the command buffer VMO and releases its virtual address window.</summary>
         public void Dispose()
         {
+            if (_commandBufferId != 0U && _gpuSession != null && _gpuSession.IsConnected)
+            {
+                _ = _gpuSession.Call(VulkanCapsuleProtocol.VkOpUnregisterCommandVmo, 0U, _commandBufferId);
+            }
+            _commandBufferId = 0U;
             _cursor = 0UL;
             if (_vmo != null)
             {
@@ -1026,7 +1044,7 @@ namespace Basalt.Desktop.Sdk
                 BasaltVaAllocator.Release(va, aligned);
                 return reply.Status;
             }
-            commandBuffer = new BasaltGpuCommandBuffer(vmo, va);
+            commandBuffer = new BasaltGpuCommandBuffer(_session, (uint)reply.Res0, vmo, va);
             return SipServiceProtocol.RpcOk;
         }
 
@@ -1130,7 +1148,7 @@ namespace Basalt.Desktop.Sdk
         {
             executedCount = 0UL;
             targetHash = 0UL;
-            if (_session == null || !_session.IsConnected || commandBuffer == null || commandBuffer.ByteLength == 0UL)
+            if (_session == null || !_session.IsConnected || commandBuffer == null || commandBuffer.CommandBufferId == 0U || commandBuffer.ByteLength == 0UL)
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -1143,7 +1161,8 @@ namespace Basalt.Desktop.Sdk
                 offsetAndLen,
                 waitSigIds,
                 waitValue,
-                signalValue);
+                signalValue,
+                commandBuffer.CommandBufferId);
             if (!reply.IsOk)
             {
                 return reply.Status;

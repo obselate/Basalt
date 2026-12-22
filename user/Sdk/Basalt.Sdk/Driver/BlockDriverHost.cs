@@ -314,6 +314,11 @@ namespace Basalt.Sdk.Driver
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
 
+            if (BasaltAbi.VmoProtect(0UL, _bufVmo[flat], _bufAddr[flat], 0UL, 4096UL, MapProt.ReadWrite) != BasaltStatus.Ok)
+            {
+                ReleaseBufferSlot(flat);
+                return new RpcReply(SipServiceProtocol.RpcErrDenied, 0UL, 0UL, 0UL, 0UL);
+            }
             byte* ptr = (byte*)(_bufAddr[flat] + (request.Arg1 * 4096UL));
             int ioSt;
             if (request.OpCode == SipServiceProtocol.BlkOpReadBlocks)

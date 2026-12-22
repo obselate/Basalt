@@ -201,11 +201,13 @@ namespace Basalt.Sample.DesktopApp
                 }
 
                 RpcReply v1Reply = shellSession.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1);
-                if (!v1Reply.IsOk || v1Reply.Res0 != 0xFFUL)
+                RpcReply themeReply = shellSession.Call(VulkanCapsuleProtocol.ShellOpSetTheme, 0U, 1UL);
+                RpcReply toggleReply = shellSession.Call(VulkanCapsuleProtocol.ShellOpToggleWindow, 0U, 1UL);
+                if (v1Reply.Status != SipServiceProtocol.RpcErrDenied ||
+                    themeReply.Status != SipServiceProtocol.RpcErrDenied ||
+                    toggleReply.Status != SipServiceProtocol.RpcErrDenied)
                 {
-                    app.Write("ERR: ShellOpVerifyDesktopV1 mask=");
-                    app.WriteUInt64(v1Reply.Res0);
-                    app.WriteLine("");
+                    app.WriteLine("ERR: unprivileged UI.SHELL op not denied");
                     return 17;
                 }
 

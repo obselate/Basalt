@@ -603,7 +603,11 @@ public shared class FsProgram {
             )
         }
 
-        if (opCode == SipServiceProtocol.FsOpWriteStreamChunk || opCode == SipServiceProtocol.FsOpCommitWriteStream) &&
+        if (
+            opCode == SipServiceProtocol.FsOpWriteStreamChunk ||
+                opCode == SipServiceProtocol.FsOpCommitWriteStream ||
+                opCode == SipServiceProtocol.FsOpAbortWriteStream
+        ) &&
             (arg0 >> 16) != 0UL {
             return mounts.DispatchMountedStreamOp(
                 slot,
@@ -793,6 +797,12 @@ public shared class FsProgram {
                 return SipServiceProtocol.RpcErrDenied
             }
             return volume.CommitWriteStream(slot, arg0, out outR0, out outR1, out outR2)
+        }
+        if opCode == SipServiceProtocol.FsOpAbortWriteStream {
+            if !canWrite {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.AbortWriteStream(slot, arg0)
         }
         if opCode == SipServiceProtocol.FsOpReadRange {
             var outGrant uint64 = 0UL

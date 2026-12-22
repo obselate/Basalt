@@ -112,14 +112,16 @@ public shared class CompositorWorkspaceManager {
         if slot < 0 || slot >= CompositorScene.MaxWindows {
             return
         }
-        let winId = uint32(slot + 1)
-        ClearPinForWindow(winId)
-        var w int32 = 0
-        while w < MaxWorkspaces {
-            if _wsLastFocused[w] == winId {
-                _wsLastFocused[w] = 0U
+        let winId = CompositorScene.GetWindowId(slot)
+        if winId != 0U {
+            ClearPinForWindow(winId)
+            var w int32 = 0
+            while w < MaxWorkspaces {
+                if _wsLastFocused[w] == winId {
+                    _wsLastFocused[w] = 0U
+                }
+                w = w + 1
             }
-            w = w + 1
         }
         _winWorkspace[slot] = 0U
         _winPin[slot] = 0U
@@ -215,7 +217,11 @@ public shared class CompositorWorkspaceManager {
         }
         if _winAttention[slot] != nextVal {
             _winAttention[slot] = nextVal
-            EmitShellAction(VulkanCapsuleProtocol.ShellActionAttentionChanged, uint32(slot + 1), nextVal)
+            EmitShellAction(
+                VulkanCapsuleProtocol.ShellActionAttentionChanged,
+                CompositorScene.GetWindowId(slot),
+                nextVal
+            )
         }
     }
 
@@ -231,31 +237,33 @@ public shared class CompositorWorkspaceManager {
         }
         _winMruSeq[slot] = _nextMruSeq
         let ws = _winWorkspace[slot]
+        let winId = CompositorScene.GetWindowId(slot)
         if ws < uint32(MaxWorkspaces) {
-            _wsLastFocused[int32(ws)] = uint32(slot + 1)
+            _wsLastFocused[int32(ws)] = winId
         }
         if _winAttention[slot] != 0U {
             _winAttention[slot] = 0U
-            EmitShellAction(VulkanCapsuleProtocol.ShellActionAttentionChanged, uint32(slot + 1), 0U)
+            EmitShellAction(VulkanCapsuleProtocol.ShellActionAttentionChanged, winId, 0U)
         }
     }
 
     /// Computes the strict 7-tier stacking layer priority (0=Normal .. 6=TrustedOverlay) for <paramref name="winFlags"/>.
     /// @param winFlags Window flag bitmask.
+    /// @param isPrivileged True when the window belongs to a privileged Base OS or `sys.shell` caller.
     /// @returns Layer tier in `0..6`.
-    public func ComputeWindowLayer(winFlags uint32) uint32 {
+    public func ComputeWindowLayer(winFlags uint32, isPrivileged bool) uint32 {
         if (winFlags & VulkanCapsuleProtocol.WindowFlagTrustedOverlay) != 0U {
             return 6U
         }
-        if (winFlags & VulkanCapsuleProtocol.WindowFlagPopupMenu) != 0U {
+        if isPrivileged && (winFlags & VulkanCapsuleProtocol.WindowFlagPopupMenu) != 0U {
             return 5U
         }
-        if (
-            winFlags & (VulkanCapsuleProtocol.WindowFlagShellOverlay | VulkanCapsuleProtocol.WindowFlagChromeless)
-        ) != 0U {
+        if (winFlags & VulkanCapsuleProtocol.WindowFlagShellOverlay) != 0U ||
+            (isPrivileged && (winFlags & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U) {
             return 4U
         }
-        if (winFlags & VulkanCapsuleProtocol.WindowFlagAlwaysOnTop) != 0U {
+        let topOrPopup = VulkanCapsuleProtocol.WindowFlagAlwaysOnTop | VulkanCapsuleProtocol.WindowFlagPopupMenu
+        if (winFlags & topOrPopup) != 0U {
             return 3U
         }
         if (winFlags & VulkanCapsuleProtocol.WindowFlagModal) != 0U {
@@ -394,18 +402,18 @@ public shared class CompositorWorkspaceManager {
         }
         ActiveWorkspace = wsId
         let lastId = _wsLastFocused[int32(wsId)]
-        if lastId != 0U && lastId <= uint32(CompositorScene.MaxWindows) {
-            let slot = int32(lastId - 1U)
-            if CompositorScene.IsWindowActive(slot) &&
-                _winWorkspace[slot] == wsId &&
-                CompositorLayoutEngine.GetWindowState(slot) != VulkanCapsuleProtocol.WindowStateMinimized {
-                outRestoreWinId = lastId
+        if lastId != 0U {
+            let slot = CompositorScene.FindWindowSlot(lastId)
+            if slot >= 0 && _winWorkspace[slot] == wsId {
+                if CompositorLayoutEngine.GetWindowState(slot) != VulkanCapsuleProtocol.WindowStateMinimized {
+                    outRestoreWinId = lastId
+                }
             }
         }
         if outRestoreWinId == 0U {
             let fb = FindFallbackFocusSlot(wsId, -1)
             if fb >= 0 {
-                outRestoreWinId = uint32(fb + 1)
+                outRestoreWinId = CompositorScene.GetWindowId(fb)
             }
         }
         EmitShellAction(VulkanCapsuleProtocol.ShellActionWorkspaceChanged, wsId, outRestoreWinId)
@@ -451,7 +459,7 @@ public shared class CompositorWorkspaceManager {
         if wsId >= uint32(MaxWorkspaces) || _wsActive[int32(wsId)] == 0U {
             return SipServiceProtocol.RpcErrNotFound
         }
-        let winId = uint32(slot + 1)
+        let winId = CompositorScene.GetWindowId(slot)
         let oldWs = _winWorkspace[slot]
         if oldWs == wsId {
             return SipServiceProtocol.RpcOk
@@ -470,18 +478,21 @@ public shared class CompositorWorkspaceManager {
     /// @param pin Pin slot (`0` to clear, or `1..9`).
     /// @returns RpcOk on success, or RpcErrInvalid when pin is out of range.
     public func SetWindowPin(winId uint32, pin uint32) int32 {
-        if winId == 0U || winId > uint32(CompositorScene.MaxWindows) || pin > 9U {
+        if winId == 0U || pin > 9U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if !CompositorScene.IsWindowActive(slot) {
+        let slot = CompositorScene.FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         ClearPinForWindow(winId)
         if pin > 0U {
             let prevOwner = _pinToWin[int32(pin)]
-            if prevOwner != 0U && prevOwner <= uint32(CompositorScene.MaxWindows) {
-                _winPin[int32(prevOwner - 1U)] = 0U
+            if prevOwner != 0U {
+                let prevSlot = CompositorScene.FindWindowSlot(prevOwner)
+                if prevSlot >= 0 {
+                    _winPin[prevSlot] = 0U
+                }
             }
             _pinToWin[int32(pin)] = winId
             _winPin[slot] = pin
@@ -493,15 +504,25 @@ public shared class CompositorWorkspaceManager {
     /// Clears any numbered switcher pin bound to <paramref name="winId"/> without disturbing other assignments.
     /// @param winId One-based window identifier.
     public func ClearPinForWindow(winId uint32) void {
-        if winId == 0U || winId > uint32(CompositorScene.MaxWindows) {
+        if winId == 0U {
             return
         }
-        let slot = int32(winId - 1U)
-        let oldPin = _winPin[slot]
-        if oldPin > 0U && oldPin <= 9U && _pinToWin[int32(oldPin)] == winId {
-            _pinToWin[int32(oldPin)] = 0U
+        let slot = CompositorScene.FindWindowSlot(winId)
+        if slot >= 0 {
+            let oldPin = _winPin[slot]
+            if oldPin > 0U && oldPin <= 9U && _pinToWin[int32(oldPin)] == winId {
+                _pinToWin[int32(oldPin)] = 0U
+            }
+            _winPin[slot] = 0U
+            return
         }
-        _winPin[slot] = 0U
+        var p int32 = 1
+        while p <= 9 {
+            if _pinToWin[p] == winId {
+                _pinToWin[p] = 0U
+            }
+            p = p + 1
+        }
     }
 
     /// Resolves a numbered switcher pin (`1..9`) to its active window identifier, or 0 when unbound.
@@ -512,10 +533,10 @@ public shared class CompositorWorkspaceManager {
             return 0U
         }
         let winId = _pinToWin[int32(pin)]
-        if winId == 0U || winId > uint32(CompositorScene.MaxWindows) {
+        if winId == 0U {
             return 0U
         }
-        if !CompositorScene.IsWindowActive(int32(winId - 1U)) {
+        if CompositorScene.FindWindowSlot(winId) < 0 {
             _pinToWin[int32(pin)] = 0U
             return 0U
         }
@@ -579,7 +600,7 @@ public shared class CompositorWorkspaceManager {
         if parentSlot < 0 || parentSlot >= CompositorScene.MaxWindows {
             return -1
         }
-        let parentId = uint32(parentSlot + 1)
+        let parentId = CompositorScene.GetWindowId(parentSlot)
         var best int32 = -1
         var bestZ uint32 = 0U
         var s int32 = 0

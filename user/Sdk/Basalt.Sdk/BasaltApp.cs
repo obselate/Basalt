@@ -143,6 +143,14 @@ namespace Basalt.Sdk
             PackageCapability caps = (PackageCapability)BasaltAbi.ReadU64(mappedStdio + KindAppStdio.OffGrantedCaps);
             ulong rawTsc = BasaltAbi.ReadU64(mappedStdio + KindAppStdio.OffTscHz);
             ulong tscHz = rawTsc >= 1000000UL ? rawTsc : 2000000000UL;
+            ulong bootUtcSec = BasaltAbi.ReadU64(mappedStdio + KindAppStdio.OffBootUtcSec);
+            ulong bootUtcTsc = BasaltAbi.ReadU64(mappedStdio + KindAppStdio.OffBootUtcTsc);
+            uint utcFlags = (uint)BasaltAbi.ReadU64(mappedStdio + KindAppStdio.OffUtcFlags);
+            if (bootUtcSec > 0UL)
+            {
+                UtcWallClock.AnchorFromBootstrap(bootUtcSec, bootUtcTsc, tscHz, utcFlags);
+            }
+            _ = HardwareCsprng.SeedFromPlatformExt(mappedStdio + KindAppStdio.OffPlatformExt);
 
             ulong appFsEp = 0UL;
             ulong appFsRingVmo = 0UL;

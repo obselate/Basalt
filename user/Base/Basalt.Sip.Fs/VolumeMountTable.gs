@@ -1039,6 +1039,12 @@ public class VolumeMountTable {
             }
             return _basaltVols[slot].WriteStreamChunk(clientSlot, localStream, arg1, chunkGrant, out outR0)
         }
+        if opCode == SipServiceProtocol.FsOpAbortWriteStream {
+            if !canWrite || !slotWritable {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return _basaltVols[slot].AbortWriteStream(clientSlot, localStream)
+        }
         if !canWrite || !slotWritable {
             return SipServiceProtocol.RpcErrDenied
         }
@@ -1110,7 +1116,8 @@ public class VolumeMountTable {
             let extRing = ExtMountRingBase + (uint64(slot) * 4096UL)
             if (flags & SipServiceProtocol.FsFlagRingPath) != 0U &&
                 name0 >= SipServiceProtocol.RingPathOffset &&
-                (name0 + name1) <= 4096UL {
+                name0 < 4096UL &&
+                name1 <= (4096UL - name0) {
                 SipAbi.MemCopy(extRing + SipServiceProtocol.RingPathOffset, ringAddr + name0, name1)
                 SipAbi.MemoryFence()
                 st = SipServiceProtocol.CallSessionBlocking(
@@ -1466,8 +1473,9 @@ public class VolumeMountTable {
         outLen = 0U
         if (flags & SipServiceProtocol.FsFlagRingPath) != 0U {
             if name0 < SipServiceProtocol.RingPathOffset ||
+                name0 >= 4096UL ||
                 name1 > uint64(SipServiceProtocol.RingPathMaxBytes) ||
-                (name0 + name1) > 4096UL {
+                name1 > (4096UL - name0) {
                 return false
             }
             if name1 > 0UL {

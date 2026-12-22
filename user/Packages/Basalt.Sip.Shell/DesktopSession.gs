@@ -460,10 +460,10 @@ public shared class DesktopSession {
             let _ = SwitcherAndWorkspacesView.OpenSwitcher(desktop, DeskWidth, DeskHeight, UiScale)
         } else if action == VulkanCapsuleProtocol.ShellActionSwitcherStep {
             SwitcherAndWorkspacesView.StepSwitcher(
-                if param1 == 0U {
-                    1
-                } else {
+                if param1 == 0xFFFFFFFFU {
                     -1
+                } else {
+                    1
                 }
             )
         } else if action == VulkanCapsuleProtocol.ShellActionSwitcherCommit {
@@ -471,6 +471,9 @@ public shared class DesktopSession {
             needEdgeRedraw = true
         } else if action == VulkanCapsuleProtocol.ShellActionSwitcherCancel {
             SwitcherAndWorkspacesView.CloseSwitcher()
+        } else if action == VulkanCapsuleProtocol.ShellActionSwitcherPinJump {
+            SwitcherAndWorkspacesView.CloseSwitcher()
+            needEdgeRedraw = true
         } else if action == VulkanCapsuleProtocol.ShellActionWorkspaceOverview {
             if SwitcherAndWorkspacesView.WorkspaceWindow != nil {
                 SwitcherAndWorkspacesView.CloseWorkspaces()

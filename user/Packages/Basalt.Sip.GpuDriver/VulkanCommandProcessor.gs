@@ -215,6 +215,25 @@ public shared class VulkanCommandProcessor {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Verifies that the VMO backing image <paramref name="slot"/> has not been revoked by its caller, unregistering it cleanly if dead.
+    /// @param slot Zero-based registered image slot index (0..255).
+    /// @returns True when the mapping is live and safe to dereference.
+    public func IsImageLive(slot int32) bool {
+        if slot < 0 || slot >= MaxImages || Active[slot] == 0U || VmoHandle[slot] == 0UL || MappedVirt[slot] == 0UL {
+            return false
+        }
+        let prot = if IsWritable[slot] != 0U {
+            SipAbi.ProtReadWrite
+        } else {
+            SipAbi.ProtRead
+        }
+        if SipAbi.VmoProtect(0UL, VmoHandle[slot], MappedVirt[slot], 0UL, 4096UL, prot) != 0L {
+            let _ = UnregisterImage(-1, uint32(slot + 1))
+            return false
+        }
+        return true
+    }
+
     /// Releases every registered image owned by <paramref name="sessionIdx"/>, or all slots when <paramref name="sessionIdx"/> is negative.
     /// @param sessionIdx Target session index, or -1 for full shutdown.
     public func UnregisterAllForSession(sessionIdx int32) void {
@@ -286,7 +305,8 @@ public shared class VulkanCommandProcessor {
                 if Active[slot] == 0U ||
                     OwnerSession[slot] != sessionIdx ||
                     IsWritable[slot] == 0U ||
-                    ImageFormat[slot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
+                    ImageFormat[slot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm ||
+                    !IsImageLive(slot) {
                     return SipServiceProtocol.RpcErrDenied
                 }
                 activeSlot = slot
@@ -341,7 +361,8 @@ public shared class VulkanCommandProcessor {
                 let srcSlot = int32(srcId - 1U)
                 if Active[srcSlot] == 0U ||
                     OwnerSession[srcSlot] != sessionIdx ||
-                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
+                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm ||
+                    !IsImageLive(srcSlot) {
                     return SipServiceProtocol.RpcErrDenied
                 }
                 BlitImageRegion(srcSlot, activeSlot, blendMode, srcX, srcY, dstX, dstY, bw, bh, scX0, scY0, scX1, scY1)
@@ -483,7 +504,8 @@ public shared class VulkanCommandProcessor {
                 let srcSlot = int32(srcId - 1U)
                 if Active[srcSlot] == 0U ||
                     OwnerSession[srcSlot] != sessionIdx ||
-                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatR8Unorm {
+                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatR8Unorm ||
+                    !IsImageLive(srcSlot) {
                     return SipServiceProtocol.RpcErrDenied
                 }
                 VulkanUiPrimitives.BlitAlphaMask(
@@ -517,7 +539,8 @@ public shared class VulkanCommandProcessor {
                 if Active[srcSlot] == 0U ||
                     OwnerSession[srcSlot] != sessionIdx ||
                     ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm ||
-                    srcSlot == activeSlot {
+                    srcSlot == activeSlot ||
+                    !IsImageLive(srcSlot) {
                     return SipServiceProtocol.RpcErrDenied
                 }
                 let modeWord = SipAbi.ReadU32(p + 0x0CUL)

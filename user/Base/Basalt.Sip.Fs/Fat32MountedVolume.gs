@@ -1622,8 +1622,9 @@ public class Fat32MountedVolume {
         outLen = 0U
         if (flags & SipServiceProtocol.FsFlagRingPath) != 0U {
             if name0 < SipServiceProtocol.RingPathOffset ||
+                name0 >= 4096UL ||
                 name1 > uint64(SipServiceProtocol.RingPathMaxBytes) ||
-                (name0 + name1) > 4096UL {
+                name1 > (4096UL - name0) {
                 return false
             }
             if name1 > 0UL {

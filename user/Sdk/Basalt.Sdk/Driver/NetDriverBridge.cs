@@ -175,26 +175,27 @@ namespace Basalt.Sdk.Driver
             BasaltAbi.MemoryFence();
             uint txRead = BasaltAbi.ReadU32(ringAddr + 0x14UL);
             uint txWrite = BasaltAbi.ReadU32(ringAddr + 0x10UL);
-            if (txRead == txWrite)
+            while (txRead != txWrite)
             {
-                return false;
-            }
-            uint slot = txRead & InputNetworkProtocol.UsbNetSlotMask;
-            ulong slotAddr = ringAddr + InputNetworkProtocol.UsbNetTxRingOffset + ((ulong)slot * InputNetworkProtocol.UsbNetSlotStride);
-            int len = (int)BasaltAbi.ReadU32(slotAddr + 0x00UL);
-            bool copied = false;
-            if (len >= 14 && len <= 1522 && len <= destination.Length)
-            {
-                for (int i = 0; i < len; i++)
+                uint slot = txRead & InputNetworkProtocol.UsbNetSlotMask;
+                ulong slotAddr = ringAddr + InputNetworkProtocol.UsbNetTxRingOffset + ((ulong)slot * InputNetworkProtocol.UsbNetSlotStride);
+                int len = (int)BasaltAbi.ReadU32(slotAddr + 0x00UL);
+                txRead++;
+                if (len >= 14 && len <= 1522 && len <= destination.Length)
                 {
-                    destination[i] = BasaltAbi.ReadU8(slotAddr + 0x10UL + (ulong)i);
+                    for (int i = 0; i < len; i++)
+                    {
+                        destination[i] = BasaltAbi.ReadU8(slotAddr + 0x10UL + (ulong)i);
+                    }
+                    frameLength = len;
+                    BasaltAbi.WriteU32(ringAddr + 0x14UL, txRead);
+                    BasaltAbi.MemoryFence();
+                    return true;
                 }
-                frameLength = len;
-                copied = true;
+                BasaltAbi.WriteU32(ringAddr + 0x14UL, txRead);
+                BasaltAbi.MemoryFence();
             }
-            BasaltAbi.WriteU32(ringAddr + 0x14UL, txRead + 1U);
-            BasaltAbi.MemoryFence();
-            return copied;
+            return false;
         }
 
         /// <summary>Submits one inbound Ethernet II frame into the RX ring and wakes `NET.EXE`.</summary>

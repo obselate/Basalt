@@ -342,6 +342,9 @@ namespace Basalt.Sip.Common
         /// <summary>FS.ROOT opcode enumerating active mounted volumes under `/volumes/&lt;label&gt;` into a caller-transferred output VMO grant.</summary>
         public const uint FsOpListMounts = 26U;
 
+        /// <summary>BasaltFS v2 opcode aborting an uncommitted chunked write stream and reclaiming its deferred extents.</summary>
+        public const uint FsOpAbortWriteStream = 27U;
+
         /// <summary>Request flag requesting a read-only mount on `FsOpMountVolume`.</summary>
         public const uint FsFlagMountReadOnly = 16U;
 
@@ -801,20 +804,20 @@ namespace Basalt.Sip.Common
             return true;
         }
 
-        /// <summary>Linearly transfers one capability handle over <paramref name="ep"/>, yielding briefly if the inbox is full.</summary>
+        /// <summary>Linearly transfers one capability handle over <paramref name="ep"/>, yielding while the inbox is full or busy.</summary>
         /// <param name="ep">Sender channel endpoint handle.</param>
         /// <param name="handle">Packed 64-bit capability handle to transfer linearly.</param>
         /// <returns>True when the linear transfer succeeded.</returns>
         public static bool SendHandleBlocking(ulong ep, ulong handle)
         {
-            for (ulong spins = 0UL; spins < 4096UL; spins++)
+            for (ulong spins = 0UL; spins < 200000UL; spins++)
             {
                 long st = SipAbi.HandleTransferSend(ep, handle, out _);
                 if (st == 0L)
                 {
                     return true;
                 }
-                if (st != -6L)
+                if (st != -6L && st != -11L)
                 {
                     return false;
                 }

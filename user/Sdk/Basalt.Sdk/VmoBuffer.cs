@@ -186,16 +186,18 @@ namespace Basalt.Sdk
         /// <param name="vmoOffset">Destination byte offset inside this VMO.</param>
         /// <param name="source">Source read-only byte span.</param>
         /// <returns>True when the write fit within the mapped VMO bounds.</returns>
-        public bool Write(ulong vmoOffset, ReadOnlySpan<byte> source)
+        public unsafe bool Write(ulong vmoOffset, ReadOnlySpan<byte> source)
         {
             if (_mappedAddress == 0UL || vmoOffset > _byteLength || (ulong)source.Length > (_byteLength - vmoOffset))
             {
                 return false;
             }
-            ulong dst = _mappedAddress + vmoOffset;
-            for (int i = 0; i < source.Length; i++)
+            if (source.Length > 0)
             {
-                BasaltAbi.WriteU8(dst + (ulong)i, source[i]);
+                fixed (byte* pSrc = &source[0])
+                {
+                    BasaltAbi.MemCopy(_mappedAddress + vmoOffset, (ulong)pSrc, (ulong)source.Length);
+                }
             }
             BasaltAbi.MemoryFence();
             return true;
@@ -207,7 +209,7 @@ namespace Basalt.Sdk
         /// <param name="sourceOffset">Starting index inside <paramref name="source"/>.</param>
         /// <param name="count">Number of bytes to copy.</param>
         /// <returns>True when the write fit within both array and VMO bounds.</returns>
-        public bool WriteBytes(ulong vmoOffset, byte[] source, int sourceOffset, int count)
+        public unsafe bool WriteBytes(ulong vmoOffset, byte[] source, int sourceOffset, int count)
         {
             if (_mappedAddress == 0UL || source == null || sourceOffset < 0 || count < 0 || (sourceOffset + count) > source.Length)
             {
@@ -217,10 +219,12 @@ namespace Basalt.Sdk
             {
                 return false;
             }
-            ulong dst = _mappedAddress + vmoOffset;
-            for (int i = 0; i < count; i++)
+            if (count > 0)
             {
-                BasaltAbi.WriteU8(dst + (ulong)i, source[sourceOffset + i]);
+                fixed (byte* pSrc = source)
+                {
+                    BasaltAbi.MemCopy(_mappedAddress + vmoOffset, (ulong)(pSrc + sourceOffset), (ulong)count);
+                }
             }
             BasaltAbi.MemoryFence();
             return true;
@@ -230,16 +234,18 @@ namespace Basalt.Sdk
         /// <param name="vmoOffset">Source byte offset inside this VMO.</param>
         /// <param name="destination">Target mutable byte span.</param>
         /// <returns>True when the read fit within the mapped VMO bounds.</returns>
-        public bool Read(ulong vmoOffset, Span<byte> destination)
+        public unsafe bool Read(ulong vmoOffset, Span<byte> destination)
         {
             if (_mappedAddress == 0UL || vmoOffset > _byteLength || (ulong)destination.Length > (_byteLength - vmoOffset))
             {
                 return false;
             }
-            ulong src = _mappedAddress + vmoOffset;
-            for (int i = 0; i < destination.Length; i++)
+            if (destination.Length > 0)
             {
-                destination[i] = BasaltAbi.ReadU8(src + (ulong)i);
+                fixed (byte* pDst = &destination[0])
+                {
+                    BasaltAbi.MemCopy((ulong)pDst, _mappedAddress + vmoOffset, (ulong)destination.Length);
+                }
             }
             return true;
         }
@@ -250,7 +256,7 @@ namespace Basalt.Sdk
         /// <param name="destOffset">Starting index inside <paramref name="destination"/>.</param>
         /// <param name="count">Number of bytes to copy.</param>
         /// <returns>True when the read fit within both array and VMO bounds.</returns>
-        public bool ReadBytes(ulong vmoOffset, byte[] destination, int destOffset, int count)
+        public unsafe bool ReadBytes(ulong vmoOffset, byte[] destination, int destOffset, int count)
         {
             if (_mappedAddress == 0UL || destination == null || destOffset < 0 || count < 0 || (destOffset + count) > destination.Length)
             {
@@ -260,10 +266,12 @@ namespace Basalt.Sdk
             {
                 return false;
             }
-            ulong src = _mappedAddress + vmoOffset;
-            for (int i = 0; i < count; i++)
+            if (count > 0)
             {
-                destination[destOffset + i] = BasaltAbi.ReadU8(src + (ulong)i);
+                fixed (byte* pDst = destination)
+                {
+                    BasaltAbi.MemCopy((ulong)(pDst + destOffset), _mappedAddress + vmoOffset, (ulong)count);
+                }
             }
             return true;
         }

@@ -1678,6 +1678,7 @@ namespace Basalt.Verify
 
                     SendSerialCommandLines(serialSock1, [
                         "pkg run basalt.sample-desktop-app",
+                        "pkg run basalt.settings verify-desktop-v1",
                         "service list",
                         "volume sync",
                         "system halt"
@@ -1711,7 +1712,13 @@ namespace Basalt.Verify
                 }
             }
 
-            List<TelemetryEvent> ev1 = TelemetryParser.Parse(File.ReadAllText(serialLog1));
+            string serial1Text = File.ReadAllText(serialLog1);
+            if (!serial1Text.Contains("DESKTOP_V1_VERIFY_OK", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(serial1Text);
+                throw new InvalidOperationException("desktop-bpkg Boot 1 missing DESKTOP_V1_VERIFY_OK marker from basalt.settings");
+            }
+            List<TelemetryEvent> ev1 = TelemetryParser.Parse(serial1Text);
             AssertCommonEarlyBootEvents(ev1, "desktop-bpkg-boot1");
             if (TelemetryParser.RequirePass(ev1, "boot", "root_handoff").GetUInt64("images_verified") != 7)
             {
@@ -1771,10 +1778,11 @@ namespace Basalt.Verify
                 WaitForSerialMarker(proc2, serialLog2, "[PASS] BOOT_READY", 20000);
                 SendSerialCommandLines(serialSock2, [
                     "pkg run basalt.sample-desktop-app reboot",
+                    "pkg run basalt.settings verify-desktop-v1",
                     "volume sync",
                     "system halt"
                 ], interCommandDelayMs: 1200);
-                if (!proc2.WaitForExit(20000))
+                if (!proc2.WaitForExit(30000))
                 {
                     proc2.Kill(entireProcessTree: true);
                     throw new InvalidOperationException("desktop-bpkg Boot 2 did not halt cleanly");
@@ -1798,7 +1806,13 @@ namespace Basalt.Verify
                 }
             }
 
-            List<TelemetryEvent> ev2 = TelemetryParser.Parse(File.ReadAllText(serialLog2));
+            string serial2Text = File.ReadAllText(serialLog2);
+            if (!serial2Text.Contains("DESKTOP_V1_VERIFY_OK", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(serial2Text);
+                throw new InvalidOperationException("desktop-bpkg Boot 2 missing DESKTOP_V1_VERIFY_OK marker from basalt.settings");
+            }
+            List<TelemetryEvent> ev2 = TelemetryParser.Parse(serial2Text);
             AssertCommonEarlyBootEvents(ev2, "desktop-bpkg-boot2");
             if (TelemetryParser.RequirePass(ev2, "boot", "root_handoff").GetUInt64("images_verified") != 7)
             {

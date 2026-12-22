@@ -28,6 +28,7 @@ namespace Basalt.Kernel.Tests
             VerifyDesktopAndGpuWireContracts();
             VerifyDesktopV1WireContracts();
             VerifySdk07And08Contracts();
+            VerifyAuditRegressionContracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
         }
@@ -292,8 +293,8 @@ namespace Basalt.Kernel.Tests
             /// <returns>RpcErrNotFound.</returns>
             public int LookupPath(uint baseInode, ReadOnlySpan<byte> utf8Path, out BasaltFsStat stat)
             {
-                stat = default;
-                return SipServiceProtocol.RpcErrNotFound;
+                stat = new BasaltFsStat(11U, 2U, 44UL, 0UL, 33U);
+                return SipServiceProtocol.RpcOk;
             }
 
             /// <summary>Mock inode stat.</summary>
@@ -711,6 +712,31 @@ namespace Basalt.Kernel.Tests
 
             UtcWallClock.AnchorFromBootstrap(1797860000UL, 1000UL, 2000000000UL, UtcWallClock.SourceUefiRtc);
             Assert(UtcWallClock.IsAnchored() && UtcWallClock.BootUtcSeconds == 1797860000UL && UtcWallClock.SourceFlags == UtcWallClock.SourceUefiRtc, "UtcWallClock.AnchorFromBootstrap mismatch");
+        }
+
+        /// <summary>Verifies audit regression contracts for ring-path overflow guards, lookup reply field ordering, and new protocol constants.</summary>
+        private static void VerifyAuditRegressionContracts()
+        {
+            Assert(SipServiceProtocol.FsOpAbortWriteStream == 27U, "FsOpAbortWriteStream mismatch");
+            Assert(VulkanCapsuleProtocol.VkOpUnregisterCommandVmo == 15U, "VkOpUnregisterCommandVmo mismatch");
+            Assert(VulkanCapsuleProtocol.AttachFlagServerAlloc == 1U, "AttachFlagServerAlloc mismatch");
+            Assert(KindAppStdio.OffBootUtcSec == 0x30UL && KindAppStdio.OffBootUtcTsc == 0x38UL &&
+                KindAppStdio.OffUtcFlags == 0x40UL && KindAppStdio.OffPlatformExt == 0x80UL, "KindAppStdio UTC/PlatformExt offsets mismatch");
+
+            Assert(!ServiceRequest.IsValidRingPathRange(ulong.MaxValue - 2UL, 3UL), "IsValidRingPathRange must reject 64-bit wraparound");
+            Assert(!ServiceRequest.IsValidRingPathRange(4096UL, 1UL), "IsValidRingPathRange must reject offsets at or past 4096");
+            Assert(!ServiceRequest.IsValidRingPathRange(SipServiceProtocol.RingPathOffset - 1UL, 1UL), "IsValidRingPathRange must reject offsets before RingPathOffset");
+            Assert(!ServiceRequest.IsValidRingPathRange(SipServiceProtocol.RingPathOffset, 0UL), "IsValidRingPathRange must reject zero length");
+            Assert(ServiceRequest.IsValidRingPathRange(SipServiceProtocol.RingPathOffset, 16UL), "IsValidRingPathRange must accept valid range");
+
+            var fsHost = new FsDriverHost(new MockFsBackend());
+            ulong inlineLookup = (ulong)'a';
+            var lookupReq = new ServiceRequest(0, 0UL, 0UL, SipServiceProtocol.FsOpLookupPath, 0U, 5UL, 1UL, 0UL, 0UL, 0UL, inlineLookup, 0UL);
+            RpcReply lookupReply = fsHost.HandleRequest(lookupReq);
+            Assert(
+                lookupReply.IsOk && lookupReply.Res0 == 11UL && lookupReply.Res1 == 33UL &&
+                lookupReply.Res2 == 2UL && lookupReply.Res3 == 44UL,
+                "FsDriverHost LookupPath reply word order mismatch");
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>

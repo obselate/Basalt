@@ -984,6 +984,13 @@ public shared class PackageServiceHost {
         SipAbi.MemCopy(AppStdioChildMapBase, AppStdioMapBase, KindAppStdio.StdioVmoBytes)
         SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffGrantedCaps, uint64(pkgCaps))
         SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffTscHz, tscHz)
+        SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffBootUtcSec, UtcWallClock.NowUnixSeconds())
+        SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffBootUtcTsc, SipAbi.ReadTsc())
+        SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffUtcFlags, uint64(UtcWallClock.SourceFlags))
+        HardwareCsprng.CopyPlatformExt(
+            ServiceBus.GetPlatformExtVaddr(),
+            AppStdioChildMapBase + KindAppStdio.OffPlatformExt
+        )
         SipAbi.MemoryFence()
         SipServiceProtocol.InitSessionRing(AppDirRingBase, 1U)
         SipAbi.MemZero(AppTrackedHandlesBase, 4096UL)
@@ -2677,6 +2684,9 @@ public shared class PackageServiceHost {
         initialRestarts uint32
     ) bool {
         let _ = exeBytes
+        if serviceTag != 0UL && IsDynamicServiceTagActive(serviceTag) {
+            return true
+        }
         let slot = FindFreeDynamicServiceSlot()
         if slot < 0 {
             return false
@@ -2754,6 +2764,10 @@ public shared class PackageServiceHost {
         SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, UtcWallClock.NowUnixSeconds())
         SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, SipAbi.ReadTsc())
         SipAbi.WriteU64(ctrlRingVaddr + 0x40UL, uint64(UtcWallClock.SourceFlags))
+        HardwareCsprng.CopyPlatformExt(
+            ServiceBus.GetPlatformExtVaddr(),
+            ctrlRingVaddr + SipServiceProtocol.PlatformExtCtrlRingOffset
+        )
         SipServiceProtocol.InitSessionRing(dirRingVaddr, 1U)
 
         var scopedAppEp uint64 = 0UL
@@ -3102,7 +3116,9 @@ public shared class PackageServiceHost {
     private func DiscoverInstalledPackagesOnFs() void {
         var p int32 = 0
         while p < _pkgCap {
-            _pkgActive[p] = 0U
+            if !IsPackageReferencedByActiveService(p) {
+                _pkgActive[p] = 0U
+            }
             p = p + 1
         }
         let svcDirIno = LookupPathLiteral("/system/services")
@@ -3199,6 +3215,10 @@ public shared class PackageServiceHost {
         if slot < 0 || !DeserializeGrantIntoSlot(slot, _grantBuf) {
             return
         }
+        if HasDuplicateActivePackageSlot(slot) {
+            _pkgActive[slot] = 0U
+            return
+        }
 
         if !VerifyInstalledPackageSignatureOnFs(slot) {
             _pkgActive[slot] = 0U
@@ -3209,6 +3229,62 @@ public shared class PackageServiceHost {
             _pkgAutoStart[slot] != 0U {
             let _ = StartDynamicServicesForPkg(slot)
         }
+    }
+
+    /// Returns true when any active dynamic service currently exposes <paramref name="serviceTag"/>.
+    /// @param serviceTag 8-byte ASCII service tag to check.
+    /// @returns True when a running dynamic service already holds <paramref name="serviceTag"/>.
+    private func IsDynamicServiceTagActive(serviceTag uint64) bool {
+        var s int32 = 0
+        while s < _svcCap {
+            if _svcActive[s] != 0U && _svcTag[s] == serviceTag {
+                return true
+            }
+            s = s + 1
+        }
+        return false
+    }
+
+    /// Returns true when any active dynamic service slot references package slot <paramref name="pkgSlot"/>.
+    /// @param pkgSlot Installed package table index.
+    /// @returns True when at least one running service belongs to <paramref name="pkgSlot"/>.
+    private func IsPackageReferencedByActiveService(pkgSlot int32) bool {
+        var s int32 = 0
+        while s < _svcCap {
+            if _svcActive[s] != 0U && _svcPkgIdx[s] == pkgSlot {
+                return true
+            }
+            s = s + 1
+        }
+        return false
+    }
+
+    /// Returns true when another active package slot already carries the same package identifier as <paramref name="candidateSlot"/>.
+    /// @param candidateSlot Newly deserialized package slot index.
+    /// @returns True when a duplicate package entry already exists.
+    private func HasDuplicateActivePackageSlot(candidateSlot int32) bool {
+        let len = _pkgIdLens[candidateSlot]
+        let baseC = candidateSlot * 48
+        var p int32 = 0
+        while p < _pkgCap {
+            if p != candidateSlot && _pkgActive[p] != 0U && _pkgIdLens[p] == len {
+                let baseP = p * 48
+                var match = true
+                var i int32 = 0
+                while i < len {
+                    if _pkgIds[baseP + i] != _pkgIds[baseC + i] {
+                        match = false
+                        break
+                    }
+                    i = i + 1
+                }
+                if match {
+                    return true
+                }
+            }
+            p = p + 1
+        }
+        return false
     }
 
     /// Verifies `/pkgs/<id>/signature.sig` on disk matches the pinned key in `/system/keys/` and grant signer fingerprint at cold boot.

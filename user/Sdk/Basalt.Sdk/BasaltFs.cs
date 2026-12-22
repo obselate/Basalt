@@ -242,9 +242,13 @@ namespace Basalt.Sdk
             return reply.Status;
         }
 
-        /// <summary>Marks this write stream closed.</summary>
+        /// <summary>Aborts any uncommitted server-side stream state and marks this write stream closed.</summary>
         public void Dispose()
         {
+            if (_streamId != 0UL && !_committed && _session != null && _session.IsConnected)
+            {
+                _ = _session.Call(SipServiceProtocol.FsOpAbortWriteStream, 0U, _streamId);
+            }
             _streamId = 0UL;
         }
     }
@@ -322,7 +326,7 @@ namespace Basalt.Sdk
         public int Lookup(string path, out BasaltFsStat stat, uint baseInode = 0U)
         {
             stat = default;
-            if (_session == null || !_session.IsConnected || !_session.WritePath(path))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(path, out int utf8Len))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -334,7 +338,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)path.Length);
+                (ulong)utf8Len);
             if (!reply.IsOk)
             {
                 return reply.Status;
@@ -472,7 +476,7 @@ namespace Basalt.Sdk
         public int OpenWriteStream(uint parentInode, string fileName, out BasaltFsWriteStream stream, uint flags = 0U)
         {
             stream = null;
-            if (_session == null || !_session.IsConnected || !_session.WritePath(fileName))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(fileName, out int utf8Len))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -484,7 +488,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)fileName.Length);
+                (ulong)utf8Len);
             if (!reply.IsOk)
             {
                 return reply.Status;
@@ -580,7 +584,7 @@ namespace Basalt.Sdk
                 BasaltAbi.MemoryFence();
             }
             if (buf.GrantReadOnly(out ulong roGrant) != BasaltStatus.Ok ||
-                !_session.WritePath(fileName) ||
+                !_session.WritePath(fileName, out int utf8Len) ||
                 !_session.SendHandle(roGrant))
             {
                 if (roGrant != 0UL)
@@ -599,7 +603,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)fileName.Length);
+                (ulong)utf8Len);
             buf.Dispose();
             BasaltVaAllocator.Release(va, vmoBytes);
             return reply.Status;
@@ -613,7 +617,7 @@ namespace Basalt.Sdk
         public int Mkdir(uint parentInode, string name, out uint createdInode)
         {
             createdInode = 0U;
-            if (_session == null || !_session.IsConnected || !_session.WritePath(name))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(name, out int utf8Len))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -625,7 +629,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)name.Length);
+                (ulong)utf8Len);
             if (reply.IsOk)
             {
                 createdInode = (uint)reply.Res0;
@@ -759,7 +763,7 @@ namespace Basalt.Sdk
         /// <returns>Signed RPC status code (0 on success).</returns>
         public int RemoveFile(uint parentInode, string fileName)
         {
-            if (_session == null || !_session.IsConnected || !_session.WritePath(fileName))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(fileName, out int utf8Len))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -771,7 +775,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)fileName.Length).Status;
+                (ulong)utf8Len).Status;
         }
 
         /// <summary>Deletes an empty directory named <paramref name="dirName"/> inside <paramref name="parentInode"/>.</summary>
@@ -780,7 +784,7 @@ namespace Basalt.Sdk
         /// <returns>Signed RPC status code (0 on success).</returns>
         public int RemoveDirectory(uint parentInode, string dirName)
         {
-            if (_session == null || !_session.IsConnected || !_session.WritePath(dirName))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(dirName, out int utf8Len))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -792,7 +796,7 @@ namespace Basalt.Sdk
                 0UL,
                 0UL,
                 SipServiceProtocol.RingPathOffset,
-                (ulong)dirName.Length).Status;
+                (ulong)utf8Len).Status;
         }
 
         /// <summary>Flushes any pending deferred-sync Copy-on-Write metadata atomically to disk.</summary>
