@@ -28,6 +28,18 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAllIs")]
         internal static extern void TlbiAllIs();
 
+        /// <summary>Invalidates all EL1 and EL0 TLB entries matching the ASID in bits [63:48] on the local PE via TLBI ASIDE1.</summary>
+        /// <param name="asidShifted48">ASID value pre-shifted into bits [63:48].</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAsidLocal")]
+        internal static extern void TlbiAsidLocal(ulong asidShifted48);
+
+        /// <summary>Invalidates all EL1 and EL0 TLB entries matching the ASID in bits [63:48] across the Inner Shareable domain via TLBI ASIDE1IS.</summary>
+        /// <param name="asidShifted48">ASID value pre-shifted into bits [63:48].</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAsidIs")]
+        internal static extern void TlbiAsidIs(ulong asidShifted48);
+
         /// <summary>Cleans a 4 KB page to the Point of Unification and invalidates the instruction cache across all cores.</summary>
         /// <param name="virtAddr">4 KB-aligned virtual address of the executable page.</param>
         [SuppressGCTransition]
@@ -101,6 +113,19 @@ namespace Basalt.Kernel.Arch
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Pfr0")]
         internal static extern ulong ReadIdAa64Pfr0();
+
+        /// <summary>Reads the architectural instruction set attribute register ID_AA64ISAR0_EL1.</summary>
+        /// <returns>Raw ID_AA64ISAR0_EL1 register value.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Isar0")]
+        internal static extern ulong ReadIdAa64Isar0();
+
+        /// <summary>Attempts to read one 64-bit hardware random value via ARMv8.5-RNG RNDR when FEAT_RNG is present.</summary>
+        /// <param name="outValue">Pointer receiving the 64-bit hardware random word on success.</param>
+        /// <returns>Non-zero when RNDR succeeded, or 0 on retry exhaustion.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTryRndr64")]
+        internal static extern uint TryRndr64(ulong* outValue);
 
         /// <summary>Reads the current processor's MPIDR_EL1 affinity identifier.</summary>
         /// <returns>Raw MPIDR_EL1 value.</returns>

@@ -20,6 +20,9 @@ namespace Basalt.Kernel.Sched
         /// <summary>Cumulative count of Ring-3 hardware timer preemptions observed across all online cores.</summary>
         internal static uint TotalTimerPreemptions;
 
+        /// <summary>Cumulative count of bounded same-core direct thread handoffs executed across all online cores.</summary>
+        internal static uint TotalDirectHandoffs;
+
         /// <summary>Resets all per-CPU runqueues, timers, and calibrated slice durations after SMP bring-up.</summary>
         internal static void Initialize()
         {
@@ -27,10 +30,12 @@ namespace Basalt.Kernel.Sched
             TicklessPolicy.SetActiveCpuCount(ArchHal.OnlineCpuCount);
             fixed (uint* t = &TotalTimerIrqs)
             fixed (uint* p = &TotalTimerPreemptions)
+            fixed (uint* h = &TotalDirectHandoffs)
             fixed (CpuMask* m = &ActiveRunningCpuMask)
             {
                 CpuNative.VolatileWriteU32(t, 0u);
                 CpuNative.VolatileWriteU32(p, 0u);
+                CpuNative.VolatileWriteU32(h, 0u);
                 CpuMask.Clear(m, CpuMask.WordCount);
             }
 
@@ -40,6 +45,7 @@ namespace Basalt.Kernel.Sched
             {
                 QuantumTscTicks = 10_000UL;
             }
+            ArchHal.ConfigureCurrentCoreAutonomousIdle();
         }
 
         /// <summary>Records one timer interrupt on the executing processor.</summary>
@@ -63,7 +69,32 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Evaluates a reschedule IPI arriving while Ring 3 executes, preempting on root command or task stop/freeze, or arming a contended quantum slice.</summary>
+        /// <summary>Reports whether <paramref name="cpuId"/> is currently executing a Ring-3 thread whose effective sleep credit is exhausted.</summary>
+        /// <param name="cpuId">Zero-based logical processor index.</param>
+        /// <param name="nowTsc">Current monotonic cycle counter reading.</param>
+        /// <returns>True when the executing thread has zero effective sleep credit.</returns>
+        private static bool IsCoreRunningExhaustedThread(uint cpuId, ulong nowTsc)
+        {
+            CpuLocalData* slot = CpuLocal.GetCpuSlot(cpuId);
+            if (slot == null)
+            {
+                return false;
+            }
+            ulong curPtr = KernelPlatform.AtomicLoadAcquireU64(&slot->CurrentThread);
+            if (curPtr == 0UL)
+            {
+                return false;
+            }
+            ThreadControlBlock* cur = (ThreadControlBlock*)curPtr;
+            return TicklessPolicy.IsEffectiveSleepCreditExhausted(
+                cur->SleepCredit,
+                cur->ConsumedSliceCycles,
+                cur->LastDispatchTsc,
+                nowTsc,
+                QuantumTscTicks);
+        }
+
+        /// <summary>Evaluates a reschedule IPI arriving while Ring 3 executes, preempting on root command, task stop/freeze, or boosted wakeup over an exhausted thread, or arming a contended quantum slice.</summary>
         /// <returns>True when the current Ring-3 thread must be preempted immediately.</returns>
         internal static bool OnRescheduleInterruptInRing3()
         {
@@ -82,9 +113,46 @@ namespace Basalt.Kernel.Sched
             {
                 return true;
             }
-            if (TicklessPolicy.GetRunnableCount(cpu->CpuId) >= 1u)
+            ulong now = ArchHal.ReadCycleCounter();
+            ThreadControlBlock* cur = (ThreadControlBlock*)cpu->CurrentThread;
+            if (cur != null &&
+                TicklessPolicy.HasBoostWakePending(cpu->CpuId) &&
+                TicklessPolicy.IsEffectiveSleepCreditExhausted(
+                    cur->SleepCredit,
+                    cur->ConsumedSliceCycles,
+                    cur->LastDispatchTsc,
+                    now,
+                    QuantumTscTicks))
             {
-                ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
+                return true;
+            }
+            ulong nextWaitDeadline = cpu->CpuId == 0u
+                ? ChannelStore.PeekEarliestTimedDeadline()
+                : TicklessPolicy.NoDeadline;
+            if (nextWaitDeadline != TicklessPolicy.NoDeadline && nextWaitDeadline <= now)
+            {
+                return true;
+            }
+            uint runnable = TicklessPolicy.GetRunnableCount(cpu->CpuId);
+            if (runnable > 0u && cur != null && cur->LastDispatchTsc != 0UL)
+            {
+                ulong sliceEnd = cur->LastDispatchTsc + QuantumTscTicks;
+                if (sliceEnd < cur->LastDispatchTsc)
+                {
+                    sliceEnd = TicklessPolicy.NoDeadline - 1UL;
+                }
+                if (sliceEnd <= now)
+                {
+                    return true;
+                }
+                if (nextWaitDeadline == TicklessPolicy.NoDeadline || sliceEnd < nextWaitDeadline)
+                {
+                    nextWaitDeadline = sliceEnd;
+                }
+            }
+            if (TicklessPolicy.ComputeNextTimerDeadline(runnable + 1u, now, QuantumTscTicks, nextWaitDeadline, out ulong deadlineTsc))
+            {
+                ArchHal.ArmOneShotDeadline(deadlineTsc);
             }
             return false;
         }
@@ -116,10 +184,15 @@ namespace Basalt.Kernel.Sched
             uint online = ArchHal.OnlineCpuCount;
             uint cpu = targetCpuId % online;
             uint currentCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
+            bool boost = thread->WakeBoostPending != 0;
+            thread->WakeBoostPending = 0;
+            ulong now = CpuLocal.IsInitialized ? ArchHal.ReadCycleCounter() : 0UL;
             bool preferredBusy;
+            bool currentBusy;
             fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
                 preferredBusy = CpuMask.AtomicTest(activePtr, cpu);
+                currentBusy = CpuMask.AtomicTest(activePtr, currentCpu);
                 if (online > 1u && (preferredBusy || TicklessPolicy.PeekRunnableCount(cpu) > 0u))
                 {
                     uint fallbackIdle = online;
@@ -145,8 +218,45 @@ namespace Basalt.Kernel.Sched
                         cpu = fallbackIdle;
                     }
                 }
+                if (boost && online > 1u && CpuMask.AtomicTest(activePtr, cpu) &&
+                    (!IsCoreRunningExhaustedThread(cpu, now) || cpu == currentCpu))
+                {
+                    uint fallbackExhausted = online;
+                    for (uint step = 1u; step < online; step++)
+                    {
+                        uint cand = (cpu + step) % online;
+                        if (cand == currentCpu)
+                        {
+                            continue;
+                        }
+                        if (CpuMask.AtomicTest(activePtr, cand) && IsCoreRunningExhaustedThread(cand, now))
+                        {
+                            if (!TicklessPolicy.HasBoostWakePending(cand))
+                            {
+                                cpu = cand;
+                                fallbackExhausted = online;
+                                break;
+                            }
+                            if (fallbackExhausted == online)
+                            {
+                                fallbackExhausted = cand;
+                            }
+                        }
+                    }
+                    if (fallbackExhausted < online)
+                    {
+                        cpu = fallbackExhausted;
+                    }
+                }
             }
-            TicklessPolicy.Enqueue(cpu, thread->ThreadId);
+            if (boost)
+            {
+                TicklessPolicy.EnqueueFront(cpu, thread->ThreadId, setBoostWake: true);
+            }
+            else
+            {
+                TicklessPolicy.Enqueue(cpu, thread->ThreadId);
+            }
 
             if (CpuLocal.IsInitialized)
             {
@@ -154,9 +264,47 @@ namespace Basalt.Kernel.Sched
                 {
                     ArchHal.SendRescheduleIpi(cpu);
                 }
-                else if (preferredBusy)
+                else if (currentBusy)
                 {
-                    ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
+                    ulong armNow = ArchHal.ReadCycleCounter();
+                    ulong quarterQuantum = QuantumTscTicks >> 2;
+                    if (quarterQuantum < 2048UL)
+                    {
+                        quarterQuantum = 2048UL;
+                    }
+                    ulong deadline = (boost && IsCoreRunningExhaustedThread(currentCpu, armNow))
+                        ? (armNow + quarterQuantum)
+                        : (armNow + QuantumTscTicks);
+                    CpuLocalData* curSlot = CpuLocal.GetCpuSlot(currentCpu);
+                    if (curSlot != null)
+                    {
+                        ulong curPtr = KernelPlatform.AtomicLoadAcquireU64(&curSlot->CurrentThread);
+                        if (curPtr != 0UL)
+                        {
+                            ulong lastDisp = ((ThreadControlBlock*)curPtr)->LastDispatchTsc;
+                            if (lastDisp != 0UL)
+                            {
+                                ulong sliceEnd = lastDisp + QuantumTscTicks;
+                                if (sliceEnd <= armNow)
+                                {
+                                    deadline = armNow + quarterQuantum;
+                                }
+                                else if (sliceEnd < deadline)
+                                {
+                                    deadline = sliceEnd;
+                                }
+                            }
+                        }
+                    }
+                    if (currentCpu == 0u)
+                    {
+                        ulong earliestWait = ChannelStore.PeekEarliestTimedDeadline();
+                        if (earliestWait != TicklessPolicy.NoDeadline && earliestWait < deadline)
+                        {
+                            deadline = earliestWait;
+                        }
+                    }
+                    ArchHal.ArmOneShotDeadline(deadline);
                 }
             }
         }
@@ -196,21 +344,26 @@ namespace Basalt.Kernel.Sched
                 return true;
             }
 
-            if (remainingLocal == 0u)
-            {
-                remainingLocal = TicklessPolicy.GetRunnableCount(cpuId);
-            }
-
             ulong now = ArchHal.ReadCycleCounter();
             if (nextWaitDeadline != TicklessPolicy.NoDeadline && now >= nextWaitDeadline)
             {
                 nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
             }
+            if (remainingLocal == 0u)
+            {
+                remainingLocal = TicklessPolicy.GetRunnableCount(cpuId);
+            }
+            ulong chainDeadlineTsc = now + QuantumTscTicks;
+            if (chainDeadlineTsc < now)
+            {
+                chainDeadlineTsc = TicklessPolicy.NoDeadline - 1UL;
+            }
+            ulong coreWaitDeadline = cpuId == 0u ? nextWaitDeadline : TicklessPolicy.NoDeadline;
             if (TicklessPolicy.ComputeNextTimerDeadline(
                 remainingLocal + 1u,
                 now,
                 QuantumTscTicks,
-                nextWaitDeadline,
+                coreWaitDeadline,
                 out ulong deadlineTsc))
             {
                 ArchHal.ArmOneShotDeadline(deadlineTsc);
@@ -220,8 +373,78 @@ namespace Basalt.Kernel.Sched
                 ArchHal.DisarmTimer();
             }
 
+            uint handoffHops = 0u;
             ThreadRunOutcome outcome = ThreadManager.RunThread(thread, out uint executedGen);
             ArchHal.DisarmTimer();
+
+            while (outcome == ThreadRunOutcome.Blocked)
+            {
+                if (!TicklessPolicy.TryConsumeDirectHandoffHint(cpuId, thread->ThreadId, out uint nextTid, out uint nextGen) ||
+                    nextTid == 0u ||
+                    nextTid == thread->ThreadId)
+                {
+                    break;
+                }
+                if (cpuId == 0u && RootBootHandoff.HasPendingSystemCommand())
+                {
+                    break;
+                }
+                ulong handoffNow = ArchHal.ReadCycleCounter();
+                if (!TicklessPolicy.CanContinueDirectHandoff(handoffHops, handoffNow, chainDeadlineTsc, QuantumTscTicks))
+                {
+                    break;
+                }
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline && handoffNow >= nextWaitDeadline)
+                {
+                    break;
+                }
+                ThreadControlBlock* nextThread = ThreadManager.GetThreadById(nextTid);
+                if (nextThread == null || nextThread->State != ThreadState.Ready || nextThread->ObjectGeneration != nextGen)
+                {
+                    break;
+                }
+                bool donorHasCredit = thread->SleepCredit > 0u;
+                if (!TicklessPolicy.TryClaimDirectHandoff(cpuId, nextTid, donorHasCredit))
+                {
+                    break;
+                }
+                if (nextThread->State != ThreadState.Ready || nextThread->ObjectGeneration != nextGen)
+                {
+                    if (nextThread->State == ThreadState.Ready)
+                    {
+                        TicklessPolicy.Enqueue(cpuId, nextThread->ThreadId);
+                    }
+                    break;
+                }
+
+                handoffHops++;
+                fixed (uint* dh = &TotalDirectHandoffs)
+                {
+                    CpuNative.AtomicFetchAddU32(dh, 1u);
+                }
+
+                ulong handoffWaitDeadline = cpuId == 0u
+                    ? ChannelStore.PeekEarliestTimedDeadline()
+                    : TicklessPolicy.NoDeadline;
+                ulong targetDeadline = chainDeadlineTsc;
+                if (handoffWaitDeadline != TicklessPolicy.NoDeadline && handoffWaitDeadline < targetDeadline)
+                {
+                    targetDeadline = handoffWaitDeadline;
+                }
+                if (HasAnyQueuedRunnableThreads() || handoffWaitDeadline != TicklessPolicy.NoDeadline)
+                {
+                    ArchHal.ArmOneShotDeadline(targetDeadline);
+                }
+                else
+                {
+                    ArchHal.DisarmTimer();
+                }
+
+                thread = nextThread;
+                outcome = ThreadManager.RunThread(thread, out executedGen);
+                ArchHal.DisarmTimer();
+            }
+            TicklessPolicy.ClearDirectHandoffHint(cpuId);
 
             if (outcome == ThreadRunOutcome.Exited)
             {
@@ -249,19 +472,12 @@ namespace Basalt.Kernel.Sched
             {
                 CpuNative.SaveAndDisableIrqs();
                 ArchHal.DrainPendingIommuFaults();
-                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
+                _ = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
                 if (TryRunNextOnCurrentCore())
                 {
                     continue;
                 }
-                if (nextWaitDeadline != TicklessPolicy.NoDeadline)
-                {
-                    ArchHal.ArmOneShotDeadline(nextWaitDeadline);
-                }
-                else
-                {
-                    ArchHal.DisarmTimer();
-                }
+                ArchHal.DisarmTimer();
                 ArchHal.EnableIrqsAndHaltOnce();
             }
         }
@@ -283,6 +499,16 @@ namespace Basalt.Kernel.Sched
             fixed (uint* p = &TotalTimerPreemptions)
             {
                 return CpuNative.VolatileReadU32(p);
+            }
+        }
+
+        /// <summary>Reads the total bounded same-core direct thread handoff count atomically across all cores.</summary>
+        /// <returns>Current global direct thread handoff count.</returns>
+        internal static uint ReadTotalDirectHandoffs()
+        {
+            fixed (uint* h = &TotalDirectHandoffs)
+            {
+                return CpuNative.VolatileReadU32(h);
             }
         }
     }

@@ -16,6 +16,20 @@ public shared class Ring3PeChildLauncher {
     /// Maximum number of PE32+ sections supported per Ring-3 launched child SIP.
     public const MaxTrackedSections uint64 = 24UL
 
+    /// Maximum non-kernel canonical Ring-3 virtual address accepted for child PE32+ mappings.
+    private const UserMapLimit uint64 = 0x00007FFF00000000UL
+
+    /// Expected host PE32+ COFF machine identifier (`0x8664` x64 or `0xAA64` ARM64), or `0` before detection.
+    private var _expectedMachine uint16 = 0U
+
+    /// Records the active host PE32+ COFF machine identifier enforced on all subsequent child launches.
+    /// @param machine Active host COFF machine (`0x8664` or `0xAA64`).
+    public func SetExpectedMachine(machine uint16) void {
+        if machine == 0x8664U || machine == 0xAA64U {
+            _expectedMachine = machine
+        }
+    }
+
     /// Loads a staged PE32+ SIP image VMO at its preferred image base into a freshly created child task and spawns its entry thread.
     /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
     /// @param imageBytes Exact valid byte length of the PE32+ image.
@@ -83,6 +97,112 @@ public shared class Ring3PeChildLauncher {
         out outChildThread uint64,
         out outSupBootEp uint64,
         out outBootRingVmo uint64
+    ) bool -> LaunchPeChildCore(
+        imageVmoHandle,
+        imageBytes,
+        childFlags,
+        faultEp,
+        launchTag,
+        preferredBaseOverride,
+        false,
+        0UL,
+        0UL,
+        0UL,
+        trackedVmosBase,
+        out outTrackedCount,
+        out outChildTask,
+        out outChildThread,
+        out outSupBootEp,
+        out outBootRingVmo
+    )
+
+    /// Loads a staged PE32+ image VMO into a resource-quota-bounded child task and spawns its entry thread.
+    /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
+    /// @param imageBytes Exact valid byte length of the PE32+ image.
+    /// @param childFlags Additional TaskFlags combined with BootstrapChannel, FaultTag, and ResourceQuota.
+    /// @param faultEp Validated supervisor fault channel endpoint handle, or 0.
+    /// @param launchTag Non-zero 64-bit launch correlation tag recorded in FaultRecord.FaultingTask.
+    /// @param preferredBaseOverride Explicit 4 KB-aligned target virtual base address, or 0 for PE ImageBase.
+    /// @param maxFrames Maximum 4 KB physical frames permitted across the child subtree.
+    /// @param maxHandles Maximum simultaneous live capability handles across the child subtree.
+    /// @param maxThreads Maximum simultaneous live threads across the child subtree.
+    /// @param trackedVmosBase Virtual address of a 24-qword caller buffer receiving created section VMO handles.
+    /// @param outTrackedCount Receives the number of section VMO handles written to <paramref name="trackedVmosBase"/>.
+    /// @param outChildTask Receives the parent's packed Task capability handle.
+    /// @param outChildThread Receives the spawned thread capability handle.
+    /// @param outSupBootEp Receives the supervisor's end of the bootstrap channel connected to child slot 0.
+    /// @param outBootRingVmo Receives the backing ring VMO handle of the bootstrap channel.
+    /// @returns True when the quota-bounded child was created, loaded with strict W^X, and spawned cleanly.
+    public func LaunchPeChildWithQuota(
+        imageVmoHandle uint64,
+        imageBytes uint64,
+        childFlags uint64,
+        faultEp uint64,
+        launchTag uint64,
+        preferredBaseOverride uint64,
+        maxFrames uint64,
+        maxHandles uint64,
+        maxThreads uint64,
+        trackedVmosBase uint64,
+        out outTrackedCount uint64,
+        out outChildTask uint64,
+        out outChildThread uint64,
+        out outSupBootEp uint64,
+        out outBootRingVmo uint64
+    ) bool -> LaunchPeChildCore(
+        imageVmoHandle,
+        imageBytes,
+        childFlags,
+        faultEp,
+        launchTag,
+        preferredBaseOverride,
+        true,
+        maxFrames,
+        maxHandles,
+        maxThreads,
+        trackedVmosBase,
+        out outTrackedCount,
+        out outChildTask,
+        out outChildThread,
+        out outSupBootEp,
+        out outBootRingVmo
+    )
+
+    /// Shared PE32+ Ring-3 child loader core supporting optional relocation and hierarchical subtree resource quotas.
+    /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
+    /// @param imageBytes Exact valid byte length of the PE32+ image.
+    /// @param childFlags Additional TaskFlags combined with BootstrapChannel and FaultTag.
+    /// @param faultEp Validated supervisor fault channel endpoint handle, or 0.
+    /// @param launchTag Non-zero 64-bit launch correlation tag.
+    /// @param preferredBaseOverride Explicit 4 KB-aligned virtual base address, or 0 for PE ImageBase.
+    /// @param useQuota True to enforce hierarchical subtree quotas via Call 10 ResourceQuota.
+    /// @param maxFrames Subtree physical frame budget when <paramref name="useQuota"/> is true.
+    /// @param maxHandles Subtree handle budget when <paramref name="useQuota"/> is true.
+    /// @param maxThreads Subtree thread budget when <paramref name="useQuota"/> is true.
+    /// @param trackedVmosBase Caller buffer receiving created section VMO handles.
+    /// @param outTrackedCount Receives section VMO handle count.
+    /// @param outChildTask Receives created Task handle.
+    /// @param outChildThread Receives spawned Thread handle.
+    /// @param outSupBootEp Receives parent bootstrap channel endpoint.
+    /// @param outBootRingVmo Receives bootstrap channel ring VMO handle.
+    /// @returns True when launch succeeded cleanly.
+    private func LaunchPeChildCore(
+        imageVmoHandle uint64,
+        imageBytes uint64,
+        childFlags uint64,
+        faultEp uint64,
+        launchTag uint64,
+        preferredBaseOverride uint64,
+        useQuota bool,
+        maxFrames uint64,
+        maxHandles uint64,
+        maxThreads uint64,
+        trackedVmosBase uint64,
+        out outTrackedCount uint64,
+        out outChildTask uint64,
+        out outChildThread uint64,
+        out outSupBootEp uint64,
+        out outBootRingVmo uint64
     ) bool {
         outTrackedCount = 0UL
         outChildTask = 0UL
@@ -122,11 +242,14 @@ public shared class Ring3PeChildLauncher {
             return false
         }
 
+        let coffMachine = SipAbi.ReadU16(rawBase + peOff + 4UL)
         let sectionCount = uint64(SipAbi.ReadU16(rawBase + peOff + 6UL))
         let optHeaderSize = uint64(SipAbi.ReadU16(rawBase + peOff + 20UL))
         let optOff = peOff + 24UL
         let secTableOff = optOff + optHeaderSize
-        if optHeaderSize < 112UL || SipAbi.ReadU16(rawBase + optOff) != 0x020BU ||
+        let validMachine = (coffMachine == 0x8664U || coffMachine == 0xAA64U) &&
+            (_expectedMachine == 0U || coffMachine == _expectedMachine)
+        if !validMachine || optHeaderSize < 112UL || SipAbi.ReadU16(rawBase + optOff) != 0x020BU ||
             sectionCount == 0UL ||
             sectionCount > MaxTrackedSections ||
             secTableOff +
@@ -137,13 +260,45 @@ public shared class Ring3PeChildLauncher {
 
         let entryRva = uint64(SipAbi.ReadU32(rawBase + optOff + 16UL))
         let imageBase = SipAbi.ReadU64(rawBase + optOff + 24UL)
+        let sizeOfImage = uint64(SipAbi.ReadU32(rawBase + optOff + 56UL))
+        let sizeOfHeaders = uint64(SipAbi.ReadU32(rawBase + optOff + 60UL))
         let targetBase = if preferredBaseOverride != 0UL {
             preferredBaseOverride
         } else {
             imageBase
         }
+        let targetEnd = targetBase + sizeOfImage
+        if targetBase < 0x10000UL ||
+            (targetBase & 4095UL) != 0UL ||
+            targetBase >= UserMapLimit ||
+            sizeOfImage == 0UL ||
+            sizeOfImage > MaxImageBytes ||
+            targetEnd > UserMapLimit ||
+            targetEnd < targetBase {
+            let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+            return false
+        }
         let relocDelta = targetBase - imageBase
         let entryRip = targetBase + entryRva
+
+        let maxAllowedMapped = if useQuota && maxFrames > 0UL && (maxFrames * 4096UL) < MaxImageBytes {
+            maxFrames * 4096UL
+        } else {
+            MaxImageBytes
+        }
+        if !ValidateSectionsBeforeLaunch(
+            rawBase,
+            secTableOff,
+            sectionCount,
+            imageBytes,
+            targetBase,
+            entryRva,
+            sizeOfHeaders,
+            maxAllowedMapped
+        ) {
+            let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+            return false
+        }
 
         var relocFileOff uint64 = 0UL
         var relocSize uint64 = 0UL
@@ -191,15 +346,30 @@ public shared class Ring3PeChildLauncher {
         var childTask uint64 = 0UL
         var childLocalBootEp uint64 = 0UL
         let flags = childFlags | SipAbi.TaskFlagBootstrapChannel | SipAbi.TaskFlagFaultTag
-        if SipAbi.TaskCreateWithBootstrap(
-            flags,
-            faultEp,
-            childBootEp,
-            launchTag,
-            out childTask,
-            out childLocalBootEp
-        ) != 0L ||
-            childLocalBootEp == 0UL {
+        var createSt int64 = 0L
+        if useQuota {
+            createSt = SipAbi.TaskCreateWithBootstrapAndQuota(
+                childFlags,
+                faultEp,
+                childBootEp,
+                launchTag,
+                maxFrames,
+                maxHandles,
+                maxThreads,
+                out childTask,
+                out childLocalBootEp
+            )
+        } else {
+            createSt = SipAbi.TaskCreateWithBootstrap(
+                flags,
+                faultEp,
+                childBootEp,
+                launchTag,
+                out childTask,
+                out childLocalBootEp
+            )
+        }
+        if createSt != 0L || childLocalBootEp == 0UL {
             let _ = SipAbi.CapRevoke(supBootEp, 0UL)
             let _ = SipAbi.CapRevoke(childBootEp, 0UL)
             let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
@@ -210,7 +380,66 @@ public shared class Ring3PeChildLauncher {
         var tracked uint64 = 0UL
         var secIdx uint64 = 0UL
         var loadOk = true
-        while secIdx < sectionCount {
+
+        var hasRvaZero = false
+        var chkIdx uint64 = 0UL
+        while chkIdx < sectionCount {
+            let chkSh = rawBase + secTableOff + (chkIdx * 40UL)
+            if SipAbi.ReadU32(chkSh + 12UL) == 0U {
+                hasRvaZero = true
+                break
+            }
+            chkIdx = chkIdx + 1UL
+        }
+
+        if !hasRvaZero && sizeOfHeaders > 0UL && sectionCount < MaxTrackedSections {
+            var hdrCopy = sizeOfHeaders
+            if hdrCopy > 4096UL {
+                hdrCopy = 4096UL
+            }
+            if hdrCopy > imageBytes {
+                hdrCopy = imageBytes
+            }
+            var hdrVmo uint64 = 0UL
+            var hdrScratch uint64 = 0UL
+            var hdrMapped uint64 = 0UL
+            if SipAbi.VmoCreate(4096UL, out hdrVmo) != 0L {
+                loadOk = false
+            } else {
+                SipAbi.WriteU64(trackedVmosBase + (tracked * 8UL), hdrVmo)
+                tracked = tracked + 1UL
+                if SipAbi.VmoMap(
+                    0UL,
+                    hdrVmo,
+                    SectionScratchBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtReadWrite,
+                    out hdrScratch
+                ) != 0L {
+                    loadOk = false
+                } else {
+                    SipAbi.MemCopy(SectionScratchBase, rawBase, hdrCopy)
+                    SipAbi.MemoryFence()
+                    let hdrUnmapSt = SipAbi.VmoUnmap(0UL, hdrVmo, SectionScratchBase, 0UL, 4096UL)
+                    if hdrUnmapSt != 0L {
+                        loadOk = false
+                    } else if SipAbi.VmoMap(
+                        childTask,
+                        hdrVmo,
+                        targetBase,
+                        0UL,
+                        4096UL,
+                        SipAbi.ProtRead,
+                        out hdrMapped
+                    ) != 0L {
+                        loadOk = false
+                    }
+                }
+            }
+        }
+
+        while loadOk && secIdx < sectionCount {
             let sh = rawBase + secTableOff + (secIdx * 40UL)
             let virtSize = uint64(SipAbi.ReadU32(sh + 8UL))
             let virtRva = uint64(SipAbi.ReadU32(sh + 12UL))
@@ -328,6 +557,114 @@ public shared class Ring3PeChildLauncher {
         outSupBootEp = supBootEp
         outBootRingVmo = bootRingVmo
         return true
+    }
+
+    /// Pre-validates all PE32+ section headers for page alignment, W^X, bounded mapped RAM, non-overlap, file bounds, and executable entry point before allocating any child task or VMO.
+    /// @param rawBase Mapped base virtual address of the raw PE32+ image.
+    /// @param secTableOff Byte offset to the COFF section header table.
+    /// @param sectionCount Number of COFF section headers.
+    /// @param imageBytes Exact valid byte length of the raw PE32+ image.
+    /// @param targetBase Validated page-aligned target virtual base address in the child task.
+    /// @param entryRva PE OptionalHeader AddressOfEntryPoint RVA.
+    /// @param sizeOfHeaders PE OptionalHeader SizeOfHeaders byte count.
+    /// @param maxTotalMapped Maximum cumulative mapped virtual bytes permitted across all sections.
+    /// @returns True when every section passes strict bounds, W^X, non-overlap, and entry-point checks.
+    private func ValidateSectionsBeforeLaunch(
+        rawBase uint64,
+        secTableOff uint64,
+        sectionCount uint64,
+        imageBytes uint64,
+        targetBase uint64,
+        entryRva uint64,
+        sizeOfHeaders uint64,
+        maxTotalMapped uint64
+    ) bool {
+        var hasRvaZero = false
+        var checkIdx uint64 = 0UL
+        while checkIdx < sectionCount {
+            let sh = rawBase + secTableOff + (checkIdx * 40UL)
+            if SipAbi.ReadU32(sh + 12UL) == 0U {
+                hasRvaZero = true
+                break
+            }
+            checkIdx = checkIdx + 1UL
+        }
+
+        var totalMapped uint64 = if !hasRvaZero && sizeOfHeaders > 0UL && sectionCount < MaxTrackedSections {
+            4096UL
+        } else {
+            0UL
+        }
+        var entryInExec = false
+        var i uint64 = 0UL
+        while i < sectionCount {
+            let sh = rawBase + secTableOff + (i * 40UL)
+            let virtSize = uint64(SipAbi.ReadU32(sh + 8UL))
+            let virtRva = uint64(SipAbi.ReadU32(sh + 12UL))
+            let rawSize = uint64(SipAbi.ReadU32(sh + 16UL))
+            let rawPtr = uint64(SipAbi.ReadU32(sh + 20UL))
+            let chars = SipAbi.ReadU32(sh + 36UL)
+            let span = if virtSize > rawSize {
+                virtSize
+            } else {
+                rawSize
+            }
+            if (chars & 0x02000000U) == 0U && span > 0UL {
+                if (virtRva & 4095UL) != 0UL || span > maxTotalMapped {
+                    return false
+                }
+                let mapBytes = (span + 4095UL) & 0xFFFFFFFFFFFFF000UL
+                if mapBytes == 0UL || mapBytes > maxTotalMapped || totalMapped + mapBytes > maxTotalMapped {
+                    return false
+                }
+                totalMapped = totalMapped + mapBytes
+                let endRva = virtRva + mapBytes
+                if endRva < virtRva || targetBase + endRva < targetBase || targetBase + endRva > UserMapLimit {
+                    return false
+                }
+                if !hasRvaZero && sizeOfHeaders > 0UL && virtRva < 4096UL {
+                    return false
+                }
+                let isExec = (chars & 0x20000000U) != 0U
+                let isWrite = (chars & 0x80000000U) != 0U
+                if isExec && isWrite {
+                    return false
+                }
+                let copyBytes = if rawSize > span {
+                    span
+                } else {
+                    rawSize
+                }
+                if rawPtr + copyBytes < rawPtr || rawPtr + copyBytes > imageBytes {
+                    return false
+                }
+                if isExec && entryRva >= virtRva && entryRva < endRva {
+                    entryInExec = true
+                }
+                var j uint64 = 0UL
+                while j < i {
+                    let shPrev = rawBase + secTableOff + (j * 40UL)
+                    let prevChars = SipAbi.ReadU32(shPrev + 36UL)
+                    let prevVirt = uint64(SipAbi.ReadU32(shPrev + 8UL))
+                    let prevRaw = uint64(SipAbi.ReadU32(shPrev + 16UL))
+                    let prevSpan = if prevVirt > prevRaw {
+                        prevVirt
+                    } else {
+                        prevRaw
+                    }
+                    if (prevChars & 0x02000000U) == 0U && prevSpan > 0UL {
+                        let prevRva = uint64(SipAbi.ReadU32(shPrev + 12UL))
+                        let prevMap = (prevSpan + 4095UL) & 0xFFFFFFFFFFFFF000UL
+                        if virtRva < prevRva + prevMap && endRva > prevRva {
+                            return false
+                        }
+                    }
+                    j = j + 1UL
+                }
+            }
+            i = i + 1UL
+        }
+        return entryInExec
     }
 
     /// Translates a PE32+ relative virtual address range to a bounds-checked raw file offset via section headers.

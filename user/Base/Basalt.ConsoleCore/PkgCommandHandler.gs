@@ -2,27 +2,42 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes the Basalt Console `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`) against Supervisor's signed `.bpkg` service host.
+/// Executes the Basalt Console `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`, `run`) against Supervisor's signed `.bpkg` service host.
 public shared class PkgCommandHandler {
-    /// Ephemeral 4 KB NET.IP session ring virtual base for `pkg install|upgrade https://...`.
+    /// Ephemeral 4 KB NET.IP session ring virtual base for `pkg install|upgrade|sync https://...`.
     private const PkgNetRingVaddr uint64 = 0x0000008010700000UL
 
-    /// Temporary 4 KB scratch window for reading `DirOpPkgList` and `DirOpPkgInfo` output VMOs.
+    /// Temporary 32 KB scratch window for reading `DirOpPkgList` (up to 256 packages) and `DirOpPkgInfo` output VMOs.
     private const PkgScratchVaddr uint64 = 0x0000008010800000UL
 
-    /// Temporary 2 MB window for mapping `.bpkg` archives during `pkg verify`.
-    private const PkgVerifyMapBase uint64 = 0x0000008011000000UL
+    /// Temporary 8 KB scratch window for mapping `KindApp` shared stdio VMOs during `pkg run`.
+    private const PkgStdioMapBase uint64 = 0x0000008010810000UL
 
-    /// Maximum HTTPS `.bpkg` download buffer size in the interactive console (2 MB).
-    private const MaxHttpsBpkgBytes uint64 = 2097152UL
+    /// Temporary 256 KB streaming chunk VMO window for `NetOpHttpsStreamRead`.
+    private const PkgStreamChunkBase uint64 = 0x0000008010900000UL
+
+    /// Streaming HTTPS chunk byte size (256 KB).
+    private const StreamChunkBytes uint64 = 262144UL
+
+    /// Temporary 32 MB window for mapping `.bpkg` archives during `pkg verify` and `pkg sync`.
+    private const PkgVerifyMapBase uint64 = 0x0000008016000000UL
+
+    /// Temporary 32 MB destination window for assembling streamed HTTPS `.bpkg` downloads.
+    private const PkgDlDestMapBase uint64 = 0x0000008018000000UL
+
+    /// Maximum local developer `.bpkg` pack buffer size (2 MB, matching `PackageServiceHost.HandlePkgPackLocal`).
+    private const MaxLocalPackBytes uint64 = 2097152UL
+
+    /// Maximum HTTPS `.bpkg` download size in the interactive console (32 MB, matching `BpkgProtocol.MaxArchiveBytes`).
+    private const MaxHttpsBpkgBytes uint64 = 33554432UL
 
     /// Reusable parsed manifest container for `pkg verify`.
     private var _verifyParsed BpkgParsedManifest = BpkgParsedManifest()
 
-    /// Reusable empty 1,984-byte key buffer for standalone archive signature inspection.
-    private var _emptyPub[]uint8 = [1984]uint8{}
+    /// Reusable empty 2,649-byte key buffer for standalone archive signature inspection.
+    private var _emptyPub[]uint8 = [2649]uint8{}
 
-    /// Executes the `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`).
+    /// Executes the `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`, `run`).
     /// @param exec Owning CommandExecutor providing SUP.DIR, FS.ROOT, and path resolution helpers.
     /// @param line Input ASCII command line buffer.
     /// @param st Parsed command stage.
@@ -73,8 +88,183 @@ public shared class PkgCommandHandler {
             ExecuteKeys(exec, result)
             return
         }
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "run") {
+            ExecuteRun(exec, line, st, result)
+            return
+        }
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "sync") {
+            ExecuteSync(exec, line, st, result)
+            return
+        }
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "search") {
+            ExecuteSearch(exec, line, st, result)
+            return
+        }
 
-        result.SetError("Unknown pkg verb. Try: list, info, install, upgrade, remove, verify, pack, keys")
+        result.SetError(
+            "Unknown pkg verb. Try: list, info, sync, search, install, upgrade, remove, verify, pack, keys, run"
+        )
+    }
+
+    /// Executes `pkg run <publisher.name> [args...]` launching an installed foreground native `KindApp` with an 8 KB stdio VMO.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage carrying the package ID and trailing CLI arguments.
+    /// @param result Output text or error result populated with captured stdout or fault diagnostics.
+    private func ExecuteRun(exec CommandExecutor, line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError("Usage: pkg run <publisher.name> [args...]")
+            return
+        }
+        let tOff = st.TokOffs[st.TargetTok]
+        let tLen = st.TokLens[st.TargetTok]
+        if tLen < 3 || tLen > 47 || !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.DirRingVaddr, line, tOff, tLen) {
+            result.SetError("Invalid package identifier")
+            return
+        }
+
+        var stdioVmo uint64 = 0UL
+        var stdioGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let createSt = SipAbi.VmoCreate(KindAppStdio.StdioVmoBytes, out stdioVmo)
+        if createSt != 0L {
+            result.SetError("Failed to allocate KindApp stdio VMO")
+            return
+        }
+        let mapRwSt = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            PkgStdioMapBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        )
+        if mapRwSt != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("Failed to map KindApp stdio VMO")
+            return
+        }
+
+        KindAppStdio.InitBuffer(PkgStdioMapBase)
+        var tokIdx = st.TargetTok + 1
+        while tokIdx < st.TokenCount {
+            let _ = KindAppStdio.AppendArgSlice(PkgStdioMapBase, line, st.TokOffs[tokIdx], st.TokLens[tokIdx])
+            tokIdx = tokIdx + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+
+        let grantSt = SipAbi.VmoGrant(stdioVmo, rwGrant, out stdioGrant)
+        if grantSt != 0L || !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, stdioGrant) {
+            if stdioGrant != 0UL {
+                let _ = SipAbi.CapRevoke(stdioGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("SUP.DIR KindApp stdio transfer failed")
+            return
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.DirEp,
+            exec.Ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgRunApp,
+            0U,
+            exec.Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(tLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            if rpcSt == SipServiceProtocol.RpcErrNotFound {
+                result.SetError("Package not installed")
+            } else if rpcSt == SipServiceProtocol.RpcErrDenied {
+                result.SetError("Package is not a runnable KindApp")
+            } else {
+                result.SetError("KindApp execution failed")
+            }
+            return
+        }
+
+        let mapRoSt = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            PkgStdioMapBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtRead,
+            out mapped
+        )
+        if mapRoSt != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("Failed to read KindApp output VMO")
+            return
+        }
+
+        if r2 != 0UL {
+            result.Reset(ConsoleTable.KindError)
+            if r2 == 0xDEAD071EUL {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp timed out after 5s")
+            } else {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp faulted kind=0x")
+                TextBuf.AppendHexFixed(result.TextPool, ref result.TextLen, 4096, r2, 8)
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, " addr=0x")
+                TextBuf.AppendHexFixed(result.TextPool, ref result.TextLen, 4096, r3, 16)
+            }
+        } else if r0 != 0UL {
+            result.Reset(ConsoleTable.KindError)
+            TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp exited with code ")
+            TextBuf.AppendU64(result.TextPool, ref result.TextLen, 4096, r0)
+            if r1 > 0UL {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, ": ")
+                let copyErr = if r1 > 2048UL {
+                    2048
+                } else {
+                    int32(r1)
+                }
+                var ei int32 = 0
+                while ei < copyErr && result.TextLen < 4096 {
+                    let b = SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(ei))
+                    if b != 10U && b != 13U {
+                        result.TextPool[result.TextLen] = b
+                        result.TextLen = result.TextLen + 1
+                    }
+                    ei = ei + 1
+                }
+            }
+        } else {
+            result.Reset(ConsoleTable.KindText)
+            var copyLen = if r1 > 4096UL {
+                4096
+            } else {
+                int32(r1)
+            }
+            if copyLen > 0 && SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(copyLen - 1)) == 10U {
+                copyLen = copyLen - 1
+            }
+            var i int32 = 0
+            while i < copyLen {
+                result.TextPool[i] = SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(i))
+                i = i + 1
+            }
+            result.TextLen = copyLen
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+        let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
     }
 
     /// Executes `pkg list` querying Supervisor's installed package registry via `DirOpPkgList`.
@@ -89,10 +279,11 @@ public shared class PkgCommandHandler {
         let _ = result.AddColumn("service", false)
         let _ = result.AddColumn("caps", false)
 
+        let listVmoBytes uint64 = 32768UL
         var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+        if SipAbi.VmoCreate(listVmoBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
             if outVmo != 0UL {
                 let _ = SipAbi.CapRevoke(outVmo, 1UL)
             }
@@ -115,7 +306,7 @@ public shared class PkgCommandHandler {
             BpkgProtocol.DirOpPkgList,
             0U,
             exec.Ctx.AllocReqId(),
-            0UL,
+            listVmoBytes,
             0UL,
             0UL,
             0UL,
@@ -132,7 +323,7 @@ public shared class PkgCommandHandler {
             outVmo,
             PkgScratchVaddr,
             0UL,
-            4096UL,
+            listVmoBytes,
             SipAbi.ProtRead,
             out mapped
         ) != 0L {
@@ -143,7 +334,7 @@ public shared class PkgCommandHandler {
 
         let tmp = [128]uint8{}
         var i uint64 = 0UL
-        while i < r0 && i < 32UL {
+        while i < r0 && i < 256UL {
             let rec = PkgScratchVaddr + (i * BpkgProtocol.PkgListRecordBytes)
             let tier = SipAbi.ReadU32(rec + 0x00UL)
             let kind = SipAbi.ReadU32(rec + 0x04UL)
@@ -173,7 +364,7 @@ public shared class PkgCommandHandler {
             i = i + 1UL
         }
 
-        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchVaddr, 0UL, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchVaddr, 0UL, listVmoBytes)
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
@@ -346,15 +537,24 @@ public shared class PkgCommandHandler {
             var fLen uint64 = 0UL
             var lOff int32 = 0
             var lLen int32 = 0
-            if !exec.ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out fLen, out lOff, out lLen) ||
-                ino == 0U ||
-                k != 2U {
-                result.SetError("Package archive file not found on BasaltFS")
-                return
-            }
-            if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out bpkgVmo, out bpkgBytes) || bpkgVmo == 0UL {
-                result.SetError("Failed to open package archive VMO from FS.ROOT")
-                return
+            if exec.ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out fLen, out lOff, out lLen) &&
+                ino != 0U &&
+                k == 2U {
+                if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out bpkgVmo, out bpkgBytes) || bpkgVmo == 0UL {
+                    result.SetError("Failed to open package archive VMO from FS.ROOT")
+                    return
+                }
+            } else {
+                let urlBuf = [256]uint8{}
+                var urlLen int32 = 0
+                if ResolveCatalogPackageUrl(exec, line, tOff, tLen, urlBuf, out urlLen) {
+                    if !DownloadHttpsBpkg(exec, urlBuf, 0, urlLen, result, out bpkgVmo, out bpkgBytes) {
+                        return
+                    }
+                } else {
+                    result.SetError("Package archive file not found on BasaltFS or synced catalog")
+                    return
+                }
             }
         }
 
@@ -472,7 +672,7 @@ public shared class PkgCommandHandler {
         result.SetText("Package stopped and removed cleanly")
     }
 
-    /// Executes `pkg verify <path>` checking `.bpkg` archive SHA-256 digests, manifest schema, and hybrid Ed25519 + ML-DSA-65 signatures without installing.
+    /// Executes `pkg verify <path>` checking `.bpkg` v2 archive SHAKE256 digests, manifest schema, and hybrid Ed448 + ML-DSA-87 (`BSLTSIG2`) signatures without installing.
     /// @param exec Owning CommandExecutor.
     /// @param line Input command line buffer.
     /// @param st Parsed command stage.
@@ -549,7 +749,7 @@ public shared class PkgCommandHandler {
         result.Reset(ConsoleTable.KindKeyValue)
         let _ = result.AddColumn("field", false)
         let _ = result.AddColumn("value", false)
-        AddKvLiteral(result, "verified", "ed25519+ml-dsa-65")
+        AddKvLiteral(result, "verified", "ed448+ml-dsa-87")
         AddKvSlice(result, "id", _verifyParsed.Id, 0, _verifyParsed.IdLen)
         AddKvSlice(result, "version", _verifyParsed.Version, 0, _verifyParsed.VersionLen)
         AddKvLiteral(result, "tier", TierLabel(_verifyParsed.Tier))
@@ -641,7 +841,7 @@ public shared class PkgCommandHandler {
         var exeGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(MaxHttpsBpkgBytes, out outVmo) != 0L || SipAbi.VmoGrant(
+        if SipAbi.VmoCreate(MaxLocalPackBytes, out outVmo) != 0L || SipAbi.VmoGrant(
             outVmo,
             rwGrant,
             out outGrant
@@ -726,6 +926,877 @@ public shared class PkgCommandHandler {
         AddKvSlice(result, "out", line, outOff, outLen)
     }
 
+    /// Executes `pkg sync [https://...]` downloading a Tier-1 signed `catalog.bpkg` over TLS 1.3, verifying `BSLTSIG2` Ed448 + ML-DSA-87 and anti-rollback stamp, and persisting `/system/catalog/index.tsv`.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output key-value sync summary or error.
+    private func ExecuteSync(exec CommandExecutor, line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        let urlBuf = [256]uint8{}
+        var urlLen int32 = 0
+        if st.TargetTok >= 0 {
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if tLen <= 8 || tLen > 255 || !TextBuf.EqualsIgnoreCase(line, tOff, 8, "https://") {
+                result.SetError("Usage: pkg sync [https://<host>[:port]/path]")
+                return
+            }
+            var i int32 = 0
+            while i < tLen {
+                urlBuf[i] = line[tOff + i]
+                i = i + 1
+            }
+            urlLen = tLen
+        } else {
+            TextBuf.AppendLiteral(urlBuf, ref urlLen, 256, "https://pkg.basalt.os/v1/catalog.bpkg")
+        }
+
+        var catVmo uint64 = 0UL
+        var catBytes uint64 = 0UL
+        if !DownloadHttpsBpkg(exec, urlBuf, 0, urlLen, result, out catVmo, out catBytes) {
+            return
+        }
+        if catBytes > BpkgProtocol.MaxCatalogBytes {
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            result.SetError("Catalog archive exceeds maximum catalog size")
+            return
+        }
+
+        let mapBytes = (catBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            result.SetError("Failed to map downloaded catalog archive")
+            return
+        }
+
+        let archSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(PkgVerifyMapBase, catBytes, _verifyParsed)
+        var sigSt = archSt
+        if archSt == SipServiceProtocol.RpcOk {
+            let stampSec = ReadCatalogStampSec(exec)
+            var rotated = false
+            sigSt = BpkgArchiveAndManifest.VerifyHybridSignature(
+                PkgVerifyMapBase,
+                _verifyParsed,
+                stampSec,
+                false,
+                _emptyPub,
+                false,
+                _emptyPub,
+                out rotated
+            )
+        }
+        if sigSt == SipServiceProtocol.RpcOk {
+            if _verifyParsed.Tier != BpkgProtocol.TierOfficialRelease || !TextBuf.EqualsIgnoreCase(
+                _verifyParsed.Id,
+                0,
+                _verifyParsed.IdLen,
+                "basalt.catalog"
+            ) {
+                sigSt = BpkgProtocol.RpcErrPkgBadSignature
+            }
+        }
+        if sigSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            FormatInstallError(sigSt, 0U, result)
+            return
+        }
+
+        let tsvPath = [24]uint8{}
+        var tsvPathLen int32 = 0
+        TextBuf.AppendLiteral(tsvPath, ref tsvPathLen, 24, "assets/catalog.tsv")
+        let tsvIdx = BpkgArchiveAndManifest.FindEntryByPath(
+            PkgVerifyMapBase,
+            _verifyParsed.FileCount,
+            tsvPath,
+            tsvPathLen
+        )
+        if tsvIdx < 0 {
+            let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            result.SetError("Catalog archive missing assets/catalog.tsv")
+            return
+        }
+        let ent = PkgVerifyMapBase + BpkgProtocol.HeaderBytes + (uint64(tsvIdx) * BpkgProtocol.DirEntryBytes)
+        let tsvOff = SipAbi.ReadU64(ent + 0x00UL)
+        let tsvLen = SipAbi.ReadU64(ent + 0x08UL)
+        if tsvLen == 0UL || tsvLen > 65536UL {
+            let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            result.SetError("Catalog index empty or oversized")
+            return
+        }
+
+        var entryCount uint64 = 0UL
+        var ti uint64 = 0UL
+        while ti < tsvLen {
+            if SipAbi.ReadU8(PkgVerifyMapBase + tsvOff + ti) == 10U {
+                entryCount = entryCount + 1UL
+            }
+            ti = ti + 1UL
+        }
+
+        let saved = PersistCatalogIndexAndStamp(exec, PkgVerifyMapBase + tsvOff, tsvLen, _verifyParsed.TimestampUnixSec)
+        let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(catVmo, 1UL)
+        if !saved {
+            result.SetError("Verified catalog but failed to save /system/catalog/index.tsv")
+            return
+        }
+
+        result.Reset(ConsoleTable.KindKeyValue)
+        let _ = result.AddColumn("field", false)
+        let _ = result.AddColumn("value", false)
+        AddKvLiteral(result, "status", "synced")
+        AddKvLiteral(result, "verified", "tier1-ed448+ml-dsa-87")
+        AddKvU64(result, "entries", entryCount)
+        AddKvU64(result, "timestamp", _verifyParsed.TimestampUnixSec)
+    }
+
+    /// Executes `pkg search [query]` querying the verified local catalog cache `/system/catalog/index.tsv`.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output structured search result table.
+    private func ExecuteSearch(exec CommandExecutor, line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        var catVmo uint64 = 0UL
+        var catLen uint64 = 0UL
+        if !ReadCatalogIndexVmo(exec, out catVmo, out catLen) {
+            result.SetError("Catalog not synced. Run: pkg sync")
+            return
+        }
+        let mapBytes = (catLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            result.SetError("Failed to map catalog index")
+            return
+        }
+
+        let hasQuery = st.TargetTok >= 0
+        let qOff = if hasQuery {
+            st.TokOffs[st.TargetTok]
+        } else {
+            0
+        }
+        let qLen = if hasQuery {
+            st.TokLens[st.TargetTok]
+        } else {
+            0
+        }
+
+        result.Reset(ConsoleTable.KindTable)
+        let _ = result.AddColumn("id", false)
+        let _ = result.AddColumn("version", false)
+        let _ = result.AddColumn("tier", false)
+        let _ = result.AddColumn("kind", false)
+        let _ = result.AddColumn("description", false)
+
+        let rowBuf = [256]uint8{}
+        var pos uint64 = 0UL
+        while pos < catLen {
+            var lineLen int32 = 0
+            while pos < catLen && lineLen < 255 {
+                let ch = SipAbi.ReadU8(PkgVerifyMapBase + pos)
+                pos = pos + 1UL
+                if ch == 10U {
+                    break
+                }
+                if ch != 13U {
+                    rowBuf[lineLen] = ch
+                    lineLen = lineLen + 1
+                }
+            }
+            if lineLen < 5 {
+                continue
+            }
+            let fOff = [6]int32{}
+            let fLen = [6]int32{}
+            if ParseCatalogTsvLine(rowBuf, lineLen, fOff, fLen) < 6 {
+                continue
+            }
+            if hasQuery &&
+                !SliceContainsIgnoreCase(rowBuf, fOff[0], fLen[0], line, qOff, qLen) &&
+                !SliceContainsIgnoreCase(rowBuf, fOff[5], fLen[5], line, qOff, qLen) {
+                continue
+            }
+            let row = result.AddRow()
+            if row >= 0 {
+                result.SetCellSlice(row, 0, rowBuf, fOff[0], fLen[0], 0UL)
+                result.SetCellSlice(row, 1, rowBuf, fOff[1], fLen[1], 0UL)
+                result.SetCellSlice(row, 2, rowBuf, fOff[2], fLen[2], 0UL)
+                result.SetCellSlice(row, 3, rowBuf, fOff[3], fLen[3], 0UL)
+                result.SetCellSlice(row, 4, rowBuf, fOff[5], fLen[5], 0UL)
+            }
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(catVmo, 1UL)
+    }
+
+    /// Resolves a `<publisher>.<name>` package ID against `/system/catalog/index.tsv` into a full `https://pkg.basalt.os/...` URL.
+    /// @param exec Owning CommandExecutor.
+    /// @param idBuf Source buffer containing the package ID.
+    /// @param idOff Starting offset of package ID.
+    /// @param idLen Byte length of package ID.
+    /// @param outUrlBuf Destination buffer receiving the resolved `https://` URL.
+    /// @param outUrlLen Receives resolved URL byte length.
+    /// @returns True when the package ID was found in the synced catalog.
+    private func ResolveCatalogPackageUrl(
+        exec CommandExecutor,
+        idBuf[]uint8,
+        idOff int32,
+        idLen int32,
+        outUrlBuf[]uint8,
+        out outUrlLen int32
+    ) bool {
+        outUrlLen = 0
+        var catVmo uint64 = 0UL
+        var catLen uint64 = 0UL
+        if !ReadCatalogIndexVmo(exec, out catVmo, out catLen) {
+            return false
+        }
+        let mapBytes = (catLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(catVmo, 1UL)
+            return false
+        }
+
+        let rowBuf = [256]uint8{}
+        var found = false
+        var pos uint64 = 0UL
+        while pos < catLen && !found {
+            var lineLen int32 = 0
+            while pos < catLen && lineLen < 255 {
+                let ch = SipAbi.ReadU8(PkgVerifyMapBase + pos)
+                pos = pos + 1UL
+                if ch == 10U {
+                    break
+                }
+                if ch != 13U {
+                    rowBuf[lineLen] = ch
+                    lineLen = lineLen + 1
+                }
+            }
+            let fOff = [6]int32{}
+            let fLen = [6]int32{}
+            if ParseCatalogTsvLine(rowBuf, lineLen, fOff, fLen) >= 5 &&
+                SlicesEqualIgnoreCase(rowBuf, fOff[0], fLen[0], idBuf, idOff, idLen) {
+                var uLen int32 = 0
+                if fLen[4] > 8 && TextBuf.EqualsIgnoreCase(rowBuf, fOff[4], 8, "https://") {
+                    TextBuf.AppendSlice(outUrlBuf, ref uLen, 256, rowBuf, fOff[4], fLen[4])
+                } else {
+                    TextBuf.AppendLiteral(outUrlBuf, ref uLen, 256, "https://pkg.basalt.os")
+                    TextBuf.AppendSlice(outUrlBuf, ref uLen, 256, rowBuf, fOff[4], fLen[4])
+                }
+                outUrlLen = uLen
+                found = true
+            }
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, catVmo, PkgVerifyMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(catVmo, 1UL)
+        return found
+    }
+
+    /// Reads the monotonic 8-byte catalog anti-rollback timestamp from `/system/keys/catalog.stamp` (returns 0 if absent).
+    /// @param exec Owning CommandExecutor.
+    /// @returns Persisted UNIX timestamp in seconds, or 0.
+    private func ReadCatalogStampSec(exec CommandExecutor) uint64 {
+        RecoverPendingCatalogTransaction(exec)
+        let pBuf = [32]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 32, "/system/keys/catalog.stamp")
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pBuf, 0, pLen, out pIno, out ino, out k, out b, out lOff, out lLen) ||
+            ino == 0U ||
+            k != 2U ||
+            b != 8UL {
+            return 0UL
+        }
+        var roVmo uint64 = 0UL
+        var fBytes uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            return 0UL
+        }
+        var mapped uint64 = 0UL
+        var ts uint64 = 0UL
+        if SipAbi.VmoMap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+            ts = SipAbi.ReadU64(PkgScratchVaddr)
+            let _ = SipAbi.VmoUnmap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL)
+        }
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return ts
+    }
+
+    /// Persists verified catalog TSV bytes to `/system/catalog/index.tsv` and `/system/keys/catalog.stamp` via a CRC-32-protected transaction journal.
+    /// @param exec Owning CommandExecutor.
+    /// @param tsvAddr Mapped readable address of `assets/catalog.tsv`.
+    /// @param tsvLen Exact byte length of `assets/catalog.tsv`.
+    /// @param stampSec Verified Tier-1 snapshot UNIX timestamp.
+    /// @returns True when both files and the transaction commit completed durably.
+    private func PersistCatalogIndexAndStamp(
+        exec CommandExecutor,
+        tsvAddr uint64,
+        tsvLen uint64,
+        stampSec uint64
+    ) bool {
+        let sysDir = LookupOrMkdirPath(exec, 1U, "system")
+        if sysDir == 0U {
+            return false
+        }
+        let catDir = LookupOrMkdirPath(exec, sysDir, "catalog")
+        let keysDir = LookupOrMkdirPath(exec, sysDir, "keys")
+        if catDir == 0U || keysDir == 0U {
+            return false
+        }
+
+        let vmoBytes = (tsvLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(vmoBytes, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            PkgScratchVaddr,
+            0UL,
+            vmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return false
+        }
+        SipAbi.MemCopy(PkgScratchVaddr, tsvAddr, tsvLen)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, PkgScratchVaddr, 0UL, vmoBytes)
+        let idxTmp = [24]uint8{}
+        var idxTmpLen int32 = 0
+        TextBuf.AppendLiteral(idxTmp, ref idxTmpLen, 24, "index.tsv.tmp")
+        let okIdx = exec.WriteExistingVmoUtf8(catDir, idxTmp, 0, idxTmpLen, vmo, tsvLen)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if !okIdx {
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            return false
+        }
+
+        var stVmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out stVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            stVmo,
+            PkgScratchVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if stVmo != 0UL {
+                let _ = SipAbi.CapRevoke(stVmo, 1UL)
+            }
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            return false
+        }
+        SipAbi.WriteU64(PkgScratchVaddr, stampSec)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, stVmo, PkgScratchVaddr, 0UL, 4096UL)
+        let stTmp = [24]uint8{}
+        var stTmpLen int32 = 0
+        TextBuf.AppendLiteral(stTmp, ref stTmpLen, 24, "catalog.stamp.tmp")
+        let okStamp = exec.WriteExistingVmoUtf8(keysDir, stTmp, 0, stTmpLen, stVmo, 8UL)
+        let _ = SipAbi.CapRevoke(stVmo, 1UL)
+        if !okStamp || !FsSyncVolume(exec) {
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+
+        var txVmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out txVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            txVmo,
+            PkgScratchVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if txVmo != 0UL {
+                let _ = SipAbi.CapRevoke(txVmo, 1UL)
+            }
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+        let txBytes = [32]uint8{}
+        BpkgProtocol.WriteU64Le(txBytes, 0, 0x3130305854544143UL)
+        BpkgProtocol.WriteU64Le(txBytes, 8, stampSec)
+        BpkgProtocol.WriteU64Le(txBytes, 16, tsvLen)
+        let txCrc = ComputeCatalogCrc32(txBytes, 24)
+        SipAbi.WriteU64(PkgScratchVaddr + 0UL, BpkgProtocol.ReadU64Le(txBytes, 0))
+        SipAbi.WriteU64(PkgScratchVaddr + 8UL, stampSec)
+        SipAbi.WriteU64(PkgScratchVaddr + 16UL, tsvLen)
+        SipAbi.WriteU32(PkgScratchVaddr + 24UL, txCrc)
+        SipAbi.WriteU32(PkgScratchVaddr + 28UL, 0U)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, txVmo, PkgScratchVaddr, 0UL, 4096UL)
+        let txTmp = [16]uint8{}
+        var txTmpLen int32 = 0
+        TextBuf.AppendLiteral(txTmp, ref txTmpLen, 16, ".cattx.tmp")
+        let okTxWrite = exec.WriteExistingVmoUtf8(catDir, txTmp, 0, txTmpLen, txVmo, 32UL)
+        let _ = SipAbi.CapRevoke(txVmo, 1UL)
+        if !okTxWrite ||
+            !FsSyncVolume(exec) ||
+            !FsRenameChildByName(exec, catDir, ".cattx.tmp", ".cattx.bin") ||
+            !FsSyncVolume(exec) {
+            let _ = FsUnlinkChild(exec, catDir, ".cattx.tmp")
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+
+        return ApplyPendingCatalogTransaction(exec, catDir, keysDir)
+    }
+
+    /// Applies a committed catalog transaction by atomically renaming `index.tsv.tmp` and `catalog.stamp.tmp` and clearing `.cattx.bin`.
+    /// @param exec Owning CommandExecutor.
+    /// @param catDir Inode ID of `/system/catalog`.
+    /// @param keysDir Inode ID of `/system/keys`.
+    /// @returns True when both files were promoted and synced cleanly.
+    private func ApplyPendingCatalogTransaction(exec CommandExecutor, catDir uint32, keysDir uint32) bool {
+        if LookupChildInode(exec, catDir, "index.tsv.tmp") != 0U {
+            if !FsRenameChildByName(exec, catDir, "index.tsv.tmp", "index.tsv") {
+                return false
+            }
+        }
+        if LookupChildInode(exec, keysDir, "catalog.stamp.tmp") != 0U {
+            if !FsRenameChildByName(exec, keysDir, "catalog.stamp.tmp", "catalog.stamp") {
+                return false
+            }
+        }
+        if !FsSyncVolume(exec) {
+            return false
+        }
+        let _ = FsUnlinkChild(exec, catDir, ".cattx.bin")
+        return FsSyncVolume(exec)
+    }
+
+    /// Replays a committed `/system/catalog/.cattx.bin` record or removes stray pre-commit catalog `.tmp` files.
+    /// @param exec Owning CommandExecutor.
+    private func RecoverPendingCatalogTransaction(exec CommandExecutor) void {
+        let catPath = [24]uint8{}
+        var cLen int32 = 0
+        TextBuf.AppendLiteral(catPath, ref cLen, 24, "/system/catalog")
+        var pIno uint32 = 0U
+        var catDir uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(catPath, 0, cLen, out pIno, out catDir, out k, out b, out lOff, out lLen) ||
+            catDir == 0U ||
+            k != 1U {
+            return
+        }
+        let keysPath = [16]uint8{}
+        var kLen int32 = 0
+        TextBuf.AppendLiteral(keysPath, ref kLen, 16, "/system/keys")
+        var keysDir uint32 = 0U
+        if !exec.ResolvePathUtf8(keysPath, 0, kLen, out pIno, out keysDir, out k, out b, out lOff, out lLen) ||
+            keysDir == 0U ||
+            k != 1U {
+            return
+        }
+        let txIno = LookupChildInode(exec, catDir, ".cattx.bin")
+        if txIno != 0U {
+            var roVmo uint64 = 0UL
+            var fBytes uint64 = 0UL
+            var valid = false
+            if PicoProcessLauncher.FsReadRoVmo(exec.Ctx, txIno, out roVmo, out fBytes) &&
+                roVmo != 0UL &&
+                fBytes == 32UL {
+                var mapped uint64 = 0UL
+                if SipAbi.VmoMap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+                    let txBytes = [24]uint8{}
+                    var i int32 = 0
+                    while i < 24 {
+                        txBytes[i] = SipAbi.ReadU8(PkgScratchVaddr + uint64(i))
+                        i = i + 1
+                    }
+                    let magic = SipAbi.ReadU64(PkgScratchVaddr + 0UL)
+                    let storedCrc = SipAbi.ReadU32(PkgScratchVaddr + 24UL)
+                    if magic == 0x3130305854544143UL && storedCrc == ComputeCatalogCrc32(txBytes, 24) {
+                        valid = true
+                    }
+                    let _ = SipAbi.VmoUnmap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL)
+                }
+            }
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            if valid {
+                let _ = ApplyPendingCatalogTransaction(exec, catDir, keysDir)
+                return
+            }
+            let _ = FsUnlinkChild(exec, catDir, ".cattx.bin")
+        }
+        let _ = FsUnlinkChild(exec, catDir, ".cattx.tmp")
+        let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+        let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+        let _ = FsSyncVolume(exec)
+    }
+
+    /// Computes IEEE 802.3 CRC-32 over <paramref name="len"/> bytes in <paramref name="buf"/>.
+    /// @param buf Source byte array.
+    /// @param len Exact byte length to checksum.
+    /// @returns Computed 32-bit CRC-32 value.
+    private func ComputeCatalogCrc32(buf[]uint8, len int32) uint32 {
+        var crc uint32 = 0xFFFFFFFFU
+        var i int32 = 0
+        while i < len {
+            crc = crc ^ uint32(buf[i])
+            var bit int32 = 0
+            while bit < 8 {
+                if (crc & 1U) != 0U {
+                    crc = (crc >> 1) ^ 0xEDB88320U
+                } else {
+                    crc = crc >> 1
+                }
+                bit = bit + 1
+            }
+            i = i + 1
+        }
+        return ~crc
+    }
+
+    /// Looks up a child entry inode inside <paramref name="parentIno"/> without creating it.
+    /// @param exec Owning CommandExecutor.
+    /// @param parentIno Parent directory inode ID.
+    /// @param name Child filename literal.
+    /// @returns Inode ID when present, or 0.
+    private func LookupChildInode(exec CommandExecutor, parentIno uint32, name string) uint32 {
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, name)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, nameBuf, 0, nLen) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            exec.Ctx.AllocReqId(),
+            uint64(parentIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return if st == SipServiceProtocol.RpcOk {
+            uint32(r0)
+        } else {
+            0U
+        }
+    }
+
+    /// Atomically renames <paramref name="srcName"/> to <paramref name="dstName"/> inside <paramref name="dirIno"/> replacing any existing regular file.
+    /// @param exec Owning CommandExecutor.
+    /// @param dirIno Parent directory inode ID.
+    /// @param srcName Existing source filename.
+    /// @param dstName Destination filename.
+    /// @returns True on success.
+    private func FsRenameChildByName(exec CommandExecutor, dirIno uint32, srcName string, dstName string) bool {
+        let srcIno = LookupChildInode(exec, dirIno, srcName)
+        if srcIno == 0U {
+            return false
+        }
+        let dstBuf = [32]uint8{}
+        var dLen int32 = 0
+        TextBuf.AppendLiteral(dstBuf, ref dLen, 32, dstName)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, dstBuf, 0, dLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagReplaceExisting | SipServiceProtocol.FsFlagNoSync,
+            exec.Ctx.AllocReqId(),
+            uint64(srcIno),
+            uint64(dirIno),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Unlinks <paramref name="name"/> under <paramref name="dirIno"/> if present.
+    /// @param exec Owning CommandExecutor.
+    /// @param dirIno Parent directory inode ID.
+    /// @param name Filename literal to remove.
+    /// @returns True on success.
+    private func FsUnlinkChild(exec CommandExecutor, dirIno uint32, name string) bool {
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, name)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, nameBuf, 0, nLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            exec.Ctx.AllocReqId(),
+            uint64(dirIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Flushes BasaltFS v2 pending transactions cleanly to disk.
+    /// @param exec Owning CommandExecutor.
+    /// @returns True when FsOpSyncVolume succeeded.
+    private func FsSyncVolume(exec CommandExecutor) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            exec.Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Looks up or creates a child subdirectory named <paramref name="name"/> under <paramref name="parentIno"/>.
+    /// @param exec Owning CommandExecutor.
+    /// @param parentIno Parent directory inode.
+    /// @param name Subdirectory name literal.
+    /// @returns Directory inode ID, or 0 on error.
+    private func LookupOrMkdirPath(exec CommandExecutor, parentIno uint32, name string) uint32 {
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, name)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, nameBuf, 0, nLen) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let lSt = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            exec.Ctx.AllocReqId(),
+            uint64(parentIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if lSt == SipServiceProtocol.RpcOk && r0 != 0UL {
+            return uint32(r0)
+        }
+        let mSt = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMkdir,
+            SipServiceProtocol.FsFlagRingPath,
+            exec.Ctx.AllocReqId(),
+            uint64(parentIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if mSt == SipServiceProtocol.RpcOk && r0 != 0UL {
+            return uint32(r0)
+        }
+        return 0U
+    }
+
+    /// Opens `/system/catalog/index.tsv` as a read-only VMO handle from FS.ROOT.
+    /// @param exec Owning CommandExecutor.
+    /// @param outVmo Receives read-only VMO handle.
+    /// @param outBytes Receives exact file byte length.
+    /// @returns True when present and readable.
+    private func ReadCatalogIndexVmo(exec CommandExecutor, out outVmo uint64, out outBytes uint64) bool {
+        RecoverPendingCatalogTransaction(exec)
+        outVmo = 0UL
+        outBytes = 0UL
+        let pBuf = [32]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 32, "/system/catalog/index.tsv")
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pBuf, 0, pLen, out pIno, out ino, out k, out b, out lOff, out lLen) ||
+            ino == 0U ||
+            k != 2U ||
+            b == 0UL ||
+            b > 65536UL {
+            return false
+        }
+        return PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out outVmo, out outBytes) &&
+            outVmo != 0UL &&
+            outBytes > 0UL
+    }
+
+    /// Splits a tab-separated catalog TSV line into up to 6 field offset/length pairs.
+    /// @param buf Line byte buffer.
+    /// @param len Line byte length.
+    /// @param outOffs Destination field start offset array (length 6).
+    /// @param outLens Destination field length array (length 6).
+    /// @returns Number of parsed tab-separated fields.
+    private func ParseCatalogTsvLine(buf[]uint8, len int32, outOffs[]int32, outLens[]int32) int32 {
+        var count int32 = 0
+        var start int32 = 0
+        var i int32 = 0
+        while i <= len && count < 6 {
+            if i == len || buf[i] == 9U {
+                outOffs[count] = start
+                outLens[count] = i - start
+                count = count + 1
+                start = i + 1
+            }
+            i = i + 1
+        }
+        return count
+    }
+
+    /// Case-insensitively checks exact equality of two byte slices.
+    /// @param a First buffer.
+    /// @param aOff Offset in <paramref name="a"/>.
+    /// @param aLen Length in <paramref name="a"/>.
+    /// @param b Second buffer.
+    /// @param bOff Offset in <paramref name="b"/>.
+    /// @param bLen Length in <paramref name="b"/>.
+    /// @returns True when equal ignoring ASCII case.
+    private func SlicesEqualIgnoreCase(a[]uint8, aOff int32, aLen int32, b[]uint8, bOff int32, bLen int32) bool {
+        if aLen != bLen {
+            return false
+        }
+        var i int32 = 0
+        while i < aLen {
+            var ca = a[aOff + i]
+            var cb = b[bOff + i]
+            if ca >= 65U && ca <= 90U {
+                ca = uint8(uint32(ca) + 32U)
+            }
+            if cb >= 65U && cb <= 90U {
+                cb = uint8(uint32(cb) + 32U)
+            }
+            if ca != cb {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Case-insensitively checks whether slice <paramref name="hay"/> contains <paramref name="needle"/>.
+    /// @param hay Haystack buffer.
+    /// @param hOff Haystack offset.
+    /// @param hLen Haystack length.
+    /// @param needle Needle buffer.
+    /// @param nOff Needle offset.
+    /// @param nLen Needle length.
+    /// @returns True when found.
+    private func SliceContainsIgnoreCase(
+        hay[]uint8,
+        hOff int32,
+        hLen int32,
+        needle[]uint8,
+        nOff int32,
+        nLen int32
+    ) bool {
+        if nLen == 0 {
+            return true
+        }
+        if hLen < nLen {
+            return false
+        }
+        var i int32 = 0
+        while (i + nLen) <= hLen {
+            if SlicesEqualIgnoreCase(hay, hOff + i, nLen, needle, nOff, nLen) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
     /// Executes `pkg keys` listing trusted root, local-dev, anti-rollback stamp, and pinned publisher keys in `/system/keys`.
     /// @param exec Owning CommandExecutor.
     /// @param result Output directory table.
@@ -748,7 +1819,7 @@ public shared class PkgCommandHandler {
         exec.PopulateFileList(ino, result)
     }
 
-    /// Downloads a `.bpkg` archive over TLS 1.3 HTTPS via NET.IP directly into a freshly allocated VMO.
+    /// Downloads a `.bpkg` archive (up to 32 MB) over streamed TLS 1.3 HTTPS via NET.IP directly into a freshly allocated VMO.
     /// @param exec Owning CommandExecutor.
     /// @param line Source command line buffer.
     /// @param uOff URL starting offset.
@@ -757,7 +1828,7 @@ public shared class PkgCommandHandler {
     /// @param outVmo Receives root VMO handle holding the downloaded `.bpkg` bytes.
     /// @param outBytes Receives exact downloaded byte length.
     /// @returns True on HTTP 200 verified TLS 1.3 download.
-    private func DownloadHttpsBpkg(
+    public func DownloadHttpsBpkg(
         exec CommandExecutor,
         line[]uint8,
         uOff int32,
@@ -793,6 +1864,8 @@ public shared class PkgCommandHandler {
             return false
         }
 
+        let _ = TryLoadSystemCaBundle(exec, netEp, PkgNetRingVaddr)
+
         if !SipServiceProtocol.WriteRingPathSlice(PkgNetRingVaddr, line, hostOff, hostLen) ||
             uint32(pathLen) > InputNetworkProtocol
             .UrlPathMaxBytes {
@@ -812,37 +1885,20 @@ public shared class PkgCommandHandler {
         }
         SipAbi.MemoryFence()
 
-        var dlVmo uint64 = 0UL
-        var dlGrant uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(MaxHttpsBpkgBytes, out dlVmo) != 0L || SipAbi.VmoGrant(dlVmo, rwGrant, out dlGrant) != 0L ||
-            !SipServiceProtocol
-            .SendHandleBlocking(netEp, dlGrant) {
-            if dlGrant != 0UL {
-                let _ = SipAbi.CapRevoke(dlGrant, 1UL)
-            }
-            if dlVmo != 0UL {
-                let _ = SipAbi.CapRevoke(dlVmo, 1UL)
-            }
-            CloseNetSession(netEp, netRingVmo)
-            result.SetError("Failed to allocate HTTPS download VMO")
-            return false
-        }
-
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
-        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+        let openSt = SipServiceProtocol.CallSessionBlocking(
             netEp,
             PkgNetRingVaddr,
-            InputNetworkProtocol.NetOpHttpsGet,
+            InputNetworkProtocol.NetOpHttpsStreamOpen,
             0U,
             exec.Ctx.AllocReqId(),
             0UL,
             uint64(port) | (uint64(hostLen) << 32),
             uint64(pathLen),
-            MaxHttpsBpkgBytes,
+            0UL,
             0UL,
             0UL,
             out r0,
@@ -850,17 +1906,260 @@ public shared class PkgCommandHandler {
             out r2,
             out r3
         )
-        CloseNetSession(netEp, netRingVmo)
-
         let httpStatus = r2 & 0xFFFFFFFFUL
-        if rpcSt != SipServiceProtocol.RpcOk || httpStatus != 200UL || r0 < BpkgProtocol.HeaderBytes {
-            let _ = SipAbi.CapRevoke(dlVmo, 1UL)
+        if openSt != SipServiceProtocol.RpcOk || r0 == 0UL || httpStatus != 200UL {
+            if openSt == SipServiceProtocol.RpcOk && r0 != 0UL {
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    netEp,
+                    PkgNetRingVaddr,
+                    InputNetworkProtocol.NetOpHttpsStreamClose,
+                    0U,
+                    exec.Ctx.AllocReqId(),
+                    r0,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+            }
+            CloseNetSession(netEp, netRingVmo)
             result.SetError("HTTPS package download failed or returned non-200 status")
             return false
         }
+        let streamId = r0
+        let contentLen = r1
+        let allocSize = if contentLen != 0xFFFFFFFFFFFFFFFFUL && contentLen > 0UL && contentLen <= MaxHttpsBpkgBytes {
+            (contentLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        } else {
+            4194304UL
+        }
+        if contentLen != 0xFFFFFFFFFFFFFFFFUL && contentLen > MaxHttpsBpkgBytes {
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                netEp,
+                PkgNetRingVaddr,
+                InputNetworkProtocol.NetOpHttpsStreamClose,
+                0U,
+                exec.Ctx.AllocReqId(),
+                streamId,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            CloseNetSession(netEp, netRingVmo)
+            result.SetError("HTTPS package exceeds maximum 32 MB archive limit")
+            return false
+        }
+
+        var dlVmo uint64 = 0UL
+        var chunkVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(allocSize, out dlVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            dlVmo,
+            PkgDlDestMapBase,
+            0UL,
+            allocSize,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoCreate(StreamChunkBytes, out chunkVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            chunkVmo,
+            PkgStreamChunkBase,
+            0UL,
+            StreamChunkBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if chunkVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, chunkVmo, PkgStreamChunkBase, 0UL, StreamChunkBytes)
+                let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+            }
+            if dlVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, dlVmo, PkgDlDestMapBase, 0UL, allocSize)
+                let _ = SipAbi.CapRevoke(dlVmo, 1UL)
+            }
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                netEp,
+                PkgNetRingVaddr,
+                InputNetworkProtocol.NetOpHttpsStreamClose,
+                0U,
+                exec.Ctx.AllocReqId(),
+                streamId,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            CloseNetSession(netEp, netRingVmo)
+            result.SetError("Failed to allocate streamed HTTPS download VMOs")
+            return false
+        }
+
+        var total uint64 = 0UL
+        var eof = false
+        var streamOk = true
+        while !eof {
+            var chunkGrant uint64 = 0UL
+            if SipAbi.VmoGrant(chunkVmo, rwGrant, out chunkGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+                netEp,
+                chunkGrant
+            ) {
+                if chunkGrant != 0UL {
+                    let _ = SipAbi.CapRevoke(chunkGrant, 1UL)
+                }
+                streamOk = false
+                break
+            }
+            let readSt = SipServiceProtocol.CallSessionBlocking(
+                netEp,
+                PkgNetRingVaddr,
+                InputNetworkProtocol.NetOpHttpsStreamRead,
+                0U,
+                exec.Ctx.AllocReqId(),
+                streamId,
+                StreamChunkBytes,
+                StreamChunkBytes,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if readSt != SipServiceProtocol.RpcOk || (total + r0) > allocSize {
+                streamOk = false
+                break
+            }
+            if r0 > 0UL {
+                SipAbi.MemCopy(PkgDlDestMapBase + total, PkgStreamChunkBase, r0)
+                total = total + r0
+            }
+            eof = r1 != 0UL
+            if r0 == 0UL && !eof {
+                streamOk = false
+                break
+            }
+        }
+
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            PkgNetRingVaddr,
+            InputNetworkProtocol.NetOpHttpsStreamClose,
+            0U,
+            exec.Ctx.AllocReqId(),
+            streamId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.VmoUnmap(0UL, chunkVmo, PkgStreamChunkBase, 0UL, StreamChunkBytes)
+        let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, dlVmo, PkgDlDestMapBase, 0UL, allocSize)
+        CloseNetSession(netEp, netRingVmo)
+
+        if !streamOk || !eof || total < BpkgProtocol.HeaderBytes {
+            let _ = SipAbi.CapRevoke(dlVmo, 1UL)
+            result.SetError("Streamed HTTPS package download incomplete or truncated")
+            return false
+        }
         outVmo = dlVmo
-        outBytes = r0
+        outBytes = total
         return true
+    }
+
+    /// Loads `/system/keys/ca-bundle.der` into NET.IP's WebPKI trust store when present on BasaltFS.
+    /// @param exec Owning CommandExecutor.
+    /// @param netEp Connected NET.IP client session endpoint.
+    /// @param netRingVaddr Mapped 4 KB session ring virtual base address for <paramref name="netEp"/>.
+    /// @returns True when a DER CA bundle was found and loaded.
+    public func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64, netRingVaddr uint64) bool {
+        let pathBuf = [32]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pathBuf, ref pLen, 32, "/system/keys/ca-bundle.der")
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pathBuf, 0, pLen, out pIno, out ino, out k, out b, out lOff, out lLen) ||
+            ino == 0U ||
+            k != 2U ||
+            b == 0UL ||
+            b > MaxHttpsBpkgBytes {
+            return false
+        }
+        var roVmo uint64 = 0UL
+        var fileBytes uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fileBytes) ||
+            roVmo == 0UL ||
+            fileBytes == 0UL {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            return false
+        }
+        var roGrant uint64 = 0UL
+        let grantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoGrant(roVmo, grantRights, out roGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            netEp,
+            roGrant
+        ) {
+            if roGrant != 0UL {
+                let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            netRingVaddr,
+            InputNetworkProtocol.NetOpLoadCaBundle,
+            0U,
+            exec.Ctx.AllocReqId(),
+            fileBytes,
+            fileBytes,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return st == SipServiceProtocol.RpcOk && r0 > 0UL
     }
 
     /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.
@@ -958,6 +2257,10 @@ public shared class PkgCommandHandler {
             result.SetError("Package rejected: Tier-1 timestamp rollback or expired release key")
         } else if rpcSt == BpkgProtocol.RpcErrPkgInvalidManifest {
             result.SetError("Package rejected: invalid manifest.json, unknown capability, or missing host binary")
+        } else if rpcSt == SipServiceProtocol.RpcErrNoEntropy {
+            result.SetError("Hardware entropy unavailable: key generation and TLS are disabled until recovery")
+        } else if rpcSt == SipServiceProtocol.RpcErrKeyPersistFailed {
+            result.SetError("Failed to persist local developer key to /system/keys")
         } else {
             result.SetError("Package operation failed")
         }

@@ -243,6 +243,31 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
+        /// <summary>Attempts a non-blocking single-byte read from COM1 under <see cref="SerialLock"/>.</summary>
+        /// <param name="value">Receives the received byte on success, or 0 when the RX FIFO is empty.</param>
+        /// <returns>True when a byte was dequeued from COM1.</returns>
+        internal static bool TryReadByte(out byte value)
+        {
+            value = 0;
+            if (!IsPresent)
+            {
+                return false;
+            }
+            bool got = false;
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                byte lsr = CpuNative.InByte((ushort)(Com1Base + 5));
+                if (lsr != 0xFF && (lsr & 0x01) != 0)
+                {
+                    value = CpuNative.InByte(Com1Base);
+                    got = true;
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+            return got;
+        }
+
         /// <summary>Writes a 64-bit unsigned integer formatted in base 10 under <see cref="SerialLock"/>.</summary>
         /// <param name="value">The value to format.</param>
         internal static void WriteDec(ulong value)

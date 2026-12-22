@@ -238,14 +238,21 @@ public shared class IntelIgbIgcDevice {
         }
         SipAbi.MemoryFence()
         let tscPerMs = NetLinkManager.TscHz / 1000UL
+        let stepTicks = 25UL * tscPerMs
         let linkDeadline = SipAbi.ReadTsc() + (800UL * tscPerMs)
         while (SipAbi.ReadU32(Bar0VirtBase + 0x0008UL) & 2U) == 0U {
             let now = SipAbi.ReadTsc()
             if now >= linkDeadline {
                 break
             }
+            let rem = linkDeadline - now
+            let waitTicks = if rem < stepTicks {
+                rem
+            } else {
+                stepTicks
+            }
             var wIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(0UL, RxIrqHandle, 1UL, SipAbi.WaitAny, now + (25UL * tscPerMs), out wIdx)
+            let _ = SipAbi.WaitSetWait(0UL, RxIrqHandle, 1UL, SipAbi.WaitAny, waitTicks, out wIdx)
             RearmInterrupt()
         }
         RearmInterrupt()
@@ -331,7 +338,19 @@ public shared class IntelIgbIgcDevice {
         SipAbi.MemoryFence()
     }
 
-    /// Acknowledges EICR or legacy ICR and re-enables EIMS vector 0 after EIAM auto-masking.
+    /// Masks igb/igc interrupt delivery during active masked-poll RX burst draining.
+    public func MaskInterrupt() void {
+        if _dmaVmo != 0UL {
+            if _msixActive {
+                SipAbi.WriteU32(Bar0VirtBase + 0x1528UL, 1U)
+            } else {
+                SipAbi.WriteU32(Bar0VirtBase + 0x00D8UL, 0xFFFFFFFFU)
+            }
+            SipAbi.MemoryFence()
+        }
+    }
+
+    /// Acknowledges EICR or legacy ICR and re-enables EIMS or IMS vector 0 before blocking on WaitSetWait.
     public func RearmInterrupt() void {
         if _dmaVmo != 0UL {
             if _msixActive {
@@ -340,9 +359,12 @@ public shared class IntelIgbIgcDevice {
                 SipAbi.MemoryFence()
             } else {
                 let _ = SipAbi.ReadU32(Bar0VirtBase + 0x00C0UL)
+                SipAbi.WriteU32(Bar0VirtBase + 0x00D0UL, 0x00000085U)
                 if (VendorDeviceId >> 16) >= 0x1533UL {
                     let _ = SipAbi.ReadU32(Bar0VirtBase + 0x1500UL)
+                    SipAbi.WriteU32(Bar0VirtBase + 0x1508UL, 0x00000085U)
                 }
+                SipAbi.MemoryFence()
             }
         }
     }

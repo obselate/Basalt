@@ -8,7 +8,28 @@ public shared class CommandCompleter {
     /// @param outSuffix Destination byte array receiving the inline completion suffix.
     /// @param outCap Capacity of <paramref name="outSuffix"/>.
     /// @returns Byte length written into <paramref name="outSuffix"/>, or 0 when no suggestion matches.
-    public func SuggestSuffix(line[]uint8, len int32, outSuffix[]uint8, outCap int32) int32 {
+    public func SuggestSuffix(line[]uint8, len int32, outSuffix[]uint8, outCap int32) int32 -> SuggestSuffixWithMode(
+        line,
+        len,
+        true,
+        outSuffix,
+        outCap
+    )
+
+    /// Computes the remaining ghost-text suffix for the current prompt line, gating `window` completions on live UI.COMP availability.
+    /// @param line Current input ASCII line buffer.
+    /// @param len Current valid byte length of <paramref name="line"/>.
+    /// @param includeWindow True when UI.COMP compositor is connected and `window` commands are active.
+    /// @param outSuffix Destination byte array receiving the inline completion suffix.
+    /// @param outCap Capacity of <paramref name="outSuffix"/>.
+    /// @returns Byte length written into <paramref name="outSuffix"/>, or 0 when no suggestion matches.
+    public func SuggestSuffixWithMode(
+        line[]uint8,
+        len int32,
+        includeWindow bool,
+        outSuffix[]uint8,
+        outCap int32
+    ) int32 {
         if len <= 0 {
             return 0
         }
@@ -78,7 +99,7 @@ public shared class CommandCompleter {
             return 0
         }
         if tCount == 1 && !endsWithSpace {
-            return MatchPrimaryNoun(line, tOffs[0], tLens[0], outSuffix, outCap)
+            return MatchPrimaryNoun(line, tOffs[0], tLens[0], includeWindow, outSuffix, outCap)
         }
         if (tCount == 1 && endsWithSpace) || (tCount == 2 && !endsWithSpace) {
             let vOff = if tCount == 2 {
@@ -91,7 +112,7 @@ public shared class CommandCompleter {
             } else {
                 0
             }
-            return MatchVerbForNoun(line, tOffs[0], tLens[0], vOff, vLen, outSuffix, outCap)
+            return MatchVerbForNoun(line, tOffs[0], tLens[0], vOff, vLen, includeWindow, outSuffix, outCap)
         }
 
         let curOff = if endsWithSpace {
@@ -107,14 +128,15 @@ public shared class CommandCompleter {
         return MatchOptionForCommand(line, tOffs[0], tLens[0], tOffs[1], tLens[1], curOff, curLen, outSuffix, outCap)
     }
 
-    /// Matches a prefix against the 9 top-level Basalt nouns plus `help` and `clear`.
+    /// Matches a prefix against the top-level Basalt nouns plus `help` and `clear`, gating `window` on UI.COMP availability.
     /// @param buf Source line buffer.
     /// @param off Token starting offset.
     /// @param len Token byte length.
+    /// @param includeWindow True when UI.COMP compositor is online.
     /// @param dst Output suffix buffer.
     /// @param cap Output suffix capacity.
     /// @returns Suffix length written.
-    private func MatchPrimaryNoun(buf[]uint8, off int32, len int32, dst[]uint8, cap int32) int32 {
+    private func MatchPrimaryNoun(buf[]uint8, off int32, len int32, includeWindow bool, dst[]uint8, cap int32) int32 {
         var n = MatchLiteralPrefix("system", buf, off, len, dst, cap)
         if n > 0 {
             return n
@@ -139,9 +161,11 @@ public shared class CommandCompleter {
         if n > 0 {
             return n
         }
-        n = MatchLiteralPrefix("window", buf, off, len, dst, cap)
-        if n > 0 {
-            return n
+        if includeWindow {
+            n = MatchLiteralPrefix("window", buf, off, len, dst, cap)
+            if n > 0 {
+                return n
+            }
         }
         n = MatchLiteralPrefix("cap", buf, off, len, dst, cap)
         if n > 0 {
@@ -172,6 +196,7 @@ public shared class CommandCompleter {
     /// @param nLen Noun length.
     /// @param vOff Verb prefix offset.
     /// @param vLen Verb prefix length.
+    /// @param includeWindow True when UI.COMP compositor is online.
     /// @param dst Output suffix buffer.
     /// @param cap Output suffix capacity.
     /// @returns Suffix length written.
@@ -181,6 +206,7 @@ public shared class CommandCompleter {
         nLen int32,
         vOff int32,
         vLen int32,
+        includeWindow bool,
         dst[]uint8,
         cap int32
     ) int32 {
@@ -202,6 +228,14 @@ public shared class CommandCompleter {
                 return n
             }
             n = MatchLiteralPrefix("compat", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("keymap", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("user", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n
             }
@@ -261,6 +295,18 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("mount", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("unmount", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             n = MatchLiteralPrefix("sync", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n
@@ -308,9 +354,21 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("stat", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("view", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("edit", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             return MatchLiteralPrefix("open", buf, vOff, vLen, dst, cap)
         }
-        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
+        if includeWindow && TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
             var n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n
@@ -357,6 +415,14 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("sync", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("search", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             n = MatchLiteralPrefix("install", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n
@@ -384,7 +450,11 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
-            return MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
+            n = MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("time", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "install") {
             var n = MatchLiteralPrefix("status", buf, vOff, vLen, dst, cap)
@@ -406,7 +476,7 @@ public shared class CommandCompleter {
             return MatchLiteralPrefix("rollback", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "help") {
-            return MatchPrimaryNoun(buf, vOff, vLen, dst, cap)
+            return MatchPrimaryNoun(buf, vOff, vLen, includeWindow, dst, cap)
         }
         return 0
     }

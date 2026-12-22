@@ -324,7 +324,7 @@ public shared class Win64ModuleProjector {
     /// @param runDllMainDirect True when called from runtime LoadLibrary* to run pending DllMain(DLL_PROCESS_ATTACH) callbacks immediately in topological order.
     /// @returns Mapped PE32+ base address, or 0 on failure.
     public func ResolveOrLoadModule(dllNamePtr uint64, runDllMainDirect bool) uint64 {
-        if dllNamePtr < 0x10000UL {
+        if dllNamePtr < 0x10000UL || (runDllMainDirect && !PicoVmSpace.IsValidGuestBuffer(dllNamePtr, 1UL)) {
             return 0UL
         }
         let leafPtr = StripDirectoryPrefixAscii(dllNamePtr)
@@ -367,7 +367,12 @@ public shared class Win64ModuleProjector {
         }
 
         var vfsSlot int32 = -1
-        if PicoVfsClient.Open(leafPtr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
+        let openSt = if runDllMainDirect {
+            PicoVfsClient.Open(leafPtr, 0UL, true, out vfsSlot)
+        } else {
+            PicoVfsClient.OpenHostPath(leafPtr, 0UL, true, out vfsSlot)
+        }
+        if openSt != 0L || vfsSlot < 0 {
             return 0UL
         }
         var rawBase uint64 = 0UL

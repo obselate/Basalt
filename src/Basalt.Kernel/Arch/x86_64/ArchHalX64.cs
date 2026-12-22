@@ -80,6 +80,92 @@ namespace Basalt.Kernel.Arch
         /// <summary>Enables interrupts, halts for one interrupt, and disables interrupts.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
 
+        /// <summary>Enables bare-metal x86_64 Hardware P-States (HWP) on the current logical processor with strict EPP capability gating.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle()
+        {
+            if (!HwpPowerPolicy.ShouldConfigureBareMetalHwp(CpuIdFloor.HasHwp, CpuIdFloor.IsHypervisorPresent))
+            {
+                return;
+            }
+            CpuNative.WriteMsr(HwpPowerPolicy.MsrPmEnable, 1UL);
+            ulong capabilities = CpuNative.ReadMsr(HwpPowerPolicy.MsrHwpCapabilities);
+            ulong existingRequest = CpuNative.ReadMsr(HwpPowerPolicy.MsrHwpRequest);
+            ulong updatedRequest = HwpPowerPolicy.ComputeAutonomousHwpRequest(existingRequest, capabilities, CpuIdFloor.HasHwpEpp);
+            CpuNative.WriteMsr(HwpPowerPolicy.MsrHwpRequest, updatedRequest);
+        }
+
+        /// <summary>Gets the bitmask of detected x86_64 CPU hardware crypto and vector instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags
+        {
+            get
+            {
+                ulong flags = 0UL;
+                if (CpuIdFloor.HasAesNi)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64AesNi;
+                }
+                if (CpuIdFloor.HasPclmul)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Pclmul;
+                }
+                if (CpuIdFloor.HasAvx2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Avx2;
+                }
+                if (CpuIdFloor.HasBmi2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Bmi2;
+                }
+                if (CpuIdFloor.HasAdx)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Adx;
+                }
+                if (CpuIdFloor.HasShaNi)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64ShaNi;
+                }
+                return flags;
+            }
+        }
+
+        /// <summary>Gets the bitmask of detected x86_64 CPU hardware RNG instructions (RDRAND and RDSEED).</summary>
+        internal static uint HardwareEntropyFlags
+        {
+            get
+            {
+                uint flags = 0u;
+                if (CpuIdFloor.HasRdRand)
+                {
+                    flags |= UefiEntropyAndTime.EntropySourceCpuRng;
+                }
+                if (CpuIdFloor.HasRdSeed)
+                {
+                    flags |= UefiEntropyAndTime.EntropySourceCpuRdSeed;
+                }
+                return flags;
+            }
+        }
+
+        /// <summary>Attempts to sample one 64-bit hardware random word via RDSEED (preferred) or RDRAND on x86_64.</summary>
+        /// <param name="value">Receives the sampled 64-bit word on success, or 0 otherwise.</param>
+        /// <returns>True when a hardware random word was produced.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value)
+        {
+            ulong sampled = 0UL;
+            if (CpuIdFloor.HasRdSeed && CpuNative.TryRdSeed64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            if (CpuIdFloor.HasRdRand && CpuNative.TryRdRand64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            value = 0UL;
+            return false;
+        }
+
         /// <summary>Verifies the baseline x86-64-v1 CPUID floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory x86_64 baseline features and ACPI RSDP are valid.</returns>
@@ -118,6 +204,200 @@ namespace Basalt.Kernel.Arch
         internal static bool InitializeSmp(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             return SmpBoot.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
+        }
+
+        /// <summary>Initializes per-core PCID tag caches and builds the minimal higher-half KPTI template when required by CPUID RDCL_NO or boot options.</summary>
+        /// <param name="forceKpti">True when boot configuration forces KPTI active on Meltdown-immune x86_64 processors.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti)
+        {
+            uint online = OnlineCpuCount;
+            ContextTagCache.Reset(online);
+
+            bool enableKpti = CpuIdFloor.NeedsKpti || forceKpti;
+            if (enableKpti)
+            {
+                if (!PageTables.InitializeKptiTemplate())
+                {
+                    KernelPlatform.Panic("KPTI template PML4 allocation failed");
+                    return;
+                }
+                ulong kptiTextStart = CpuNative.GetKptiTextStart();
+                ulong kptiTextEnd = CpuNative.GetKptiTextEnd();
+                ulong rxFlags = PageTables.PtePresent | PageTables.PteGlobal;
+                ulong roNxFlags = PageTables.PtePresent | PageTables.PteGlobal | PageTables.PteNx;
+                ulong rwNxFlags = PageTables.PtePresent | PageTables.PteWrite | PageTables.PteGlobal | PageTables.PteNx;
+
+                bool ok = kptiTextEnd > kptiTextStart &&
+                          PageTables.MapKptiHigherHalfRange4K(kptiTextStart, kptiTextEnd - kptiTextStart, rxFlags) &&
+                          PageTables.MapKptiPage4K(PageTables.HigherHalfBase + DescriptorTables.IdtPhys, DescriptorTables.IdtPhys, roNxFlags) &&
+                          PageTables.MapKptiPage4K(PageTables.HigherHalfBase + CpuLocal.BspMetaPhys, CpuLocal.BspMetaPhys, rwNxFlags);
+
+                if (ok)
+                {
+                    PageTables.SetKernelRangeGlobal4K(kptiTextStart, kptiTextEnd - kptiTextStart);
+                    PageTables.SetKernelPageGlobal4K(PageTables.HigherHalfBase + DescriptorTables.IdtPhys);
+                    PageTables.SetKernelPageGlobal4K(PageTables.HigherHalfBase + CpuLocal.BspMetaPhys);
+                }
+
+                if (ok && CpuLocal.ApCpusPhys != 0UL)
+                {
+                    ok = PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApCpusPhys, CpuLocal.ApCpusBytes, rwNxFlags) &&
+                         PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApGdtsPhys, CpuLocal.ApGdtsBytes, rwNxFlags) &&
+                         PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApTssesPhys, CpuLocal.ApTssesBytes, rwNxFlags);
+                    if (ok)
+                    {
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApCpusPhys, CpuLocal.ApCpusBytes);
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApGdtsPhys, CpuLocal.ApGdtsBytes);
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApTssesPhys, CpuLocal.ApTssesBytes);
+                    }
+                }
+
+                for (uint c = 0u; ok && c < online; c++)
+                {
+                    CpuLocalData* slot = CpuLocal.GetCpuSlot(c);
+                    if (slot == null)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    ulong rsp0Page = (slot->KernelRsp0 - 1UL) & ~(PageTables.Page4K - 1UL);
+                    ulong ist1Page = slot->Ist1Top & ~(PageTables.Page4K - 1UL);
+                    ulong ist2Page = slot->Ist2Top & ~(PageTables.Page4K - 1UL);
+                    ok = PageTables.MapKptiPage4K(rsp0Page, rsp0Page - PageTables.HigherHalfBase, rwNxFlags) &&
+                         PageTables.MapKptiPage4K(ist1Page, ist1Page - PageTables.HigherHalfBase, rwNxFlags) &&
+                         PageTables.MapKptiPage4K(ist2Page, ist2Page - PageTables.HigherHalfBase, rwNxFlags);
+                    if (ok)
+                    {
+                        PageTables.SetKernelPageGlobal4K(rsp0Page);
+                        PageTables.SetKernelPageGlobal4K(ist1Page);
+                        PageTables.SetKernelPageGlobal4K(ist2Page);
+                    }
+                }
+
+                if (!ok || PageTables.AuditKptiTemplate() != 0UL)
+                {
+                    KernelPlatform.Panic("KPTI minimal template construction or isolation audit failed");
+                    return;
+                }
+            }
+            else
+            {
+                PageTables.EnableGlobalOnKernelHigherHalf();
+            }
+            CpuNative.WriteCr3(CpuNative.ReadCr3());
+
+            Telemetry.Begin("smp", "context_isolation", "pass");
+            Telemetry.FieldDec("pcid", CpuIdFloor.HasPcid ? 1UL : 0UL);
+            Telemetry.FieldDec("invpcid", CpuIdFloor.HasInvpcid ? 1UL : 0UL);
+            Telemetry.FieldDec("rdcl_no", CpuIdFloor.HasRdclNo ? 1UL : 0UL);
+            Telemetry.FieldDec("kpti", PageTables.KptiEnabled ? 1UL : 0UL);
+            Telemetry.FieldDec("tag_slots", (ulong)ContextTagCache.SlotsPerCore);
+            Telemetry.End();
+        }
+
+        /// <summary>Prepares epoch-checked PCID and optional KPTI CR3 state on <paramref name="cpu"/> prior to Ring-3 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>Encoded CR3 value passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            bool hit = ContextTagCache.PrepareDispatch(cpu->CpuId, taskId, taskGen, taskPml4Phys, mutationEpoch, out ushort tag);
+            if (!CpuIdFloor.HasPcid)
+            {
+                cpu->ActivePcid = 0;
+                cpu->ActiveUserPcid = 0;
+                if (PageTables.KptiEnabled)
+                {
+                    ulong userRoot = PageTables.GetTaskUserPml4Physical(taskPml4Phys);
+                    cpu->KptiKernelCr3 = taskPml4Phys;
+                    cpu->KptiUserCr3 = userRoot;
+                    return userRoot;
+                }
+                cpu->KptiKernelCr3 = 0UL;
+                cpu->KptiUserCr3 = 0UL;
+                return taskPml4Phys;
+            }
+
+            ushort kPcid = tag;
+            ulong noFlush = hit ? ContextTagCache.X64Cr3NoFlushBit : 0UL;
+            if (PageTables.KptiEnabled)
+            {
+                ushort uPcid = ContextTagCache.ComputeKptiUserPcid(kPcid);
+                ulong userRoot = PageTables.GetTaskUserPml4Physical(taskPml4Phys);
+                if (!hit)
+                {
+                    if (CpuIdFloor.HasInvpcid)
+                    {
+                        CpuNative.Invpcid(1UL, kPcid, 0UL);
+                    }
+                    else
+                    {
+                        CpuNative.WriteCr3(taskPml4Phys | kPcid);
+                    }
+                }
+                cpu->ActivePcid = kPcid;
+                cpu->ActiveUserPcid = uPcid;
+                cpu->KptiKernelCr3 = taskPml4Phys | kPcid | ContextTagCache.X64Cr3NoFlushBit;
+                cpu->KptiUserCr3 = userRoot | uPcid | ContextTagCache.X64Cr3NoFlushBit;
+                return userRoot | uPcid | noFlush;
+            }
+
+            cpu->ActivePcid = kPcid;
+            cpu->ActiveUserPcid = 0;
+            cpu->KptiKernelCr3 = 0UL;
+            cpu->KptiUserCr3 = 0UL;
+            return taskPml4Phys | kPcid | noFlush;
+        }
+
+        /// <summary>Clears active PCID and KPTI CR3 tracking fields on <paramref name="cpu"/> upon returning to kernel scheduler context.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu)
+        {
+            cpu->KptiKernelCr3 = 0UL;
+            cpu->KptiUserCr3 = 0UL;
+            cpu->ActivePcid = 0;
+            cpu->ActiveUserPcid = 0;
+        }
+
+        /// <summary>Returns the root kernel CR3 value used when unwinding back into the Ring-0 scheduler loop.</summary>
+        /// <returns>Kernel PML4 physical address tagged with PCID 0 and CR3_NOFLUSH when PCID is enabled.</returns>
+        internal static ulong GetKernelSchedulerCr3()
+        {
+            return CpuIdFloor.HasPcid
+                ? (PageTables.Pml4Physical | ContextTagCache.X64Cr3NoFlushBit)
+                : PageTables.Pml4Physical;
+        }
+
+        /// <summary>Flushes all non-global TLB contexts on the executing x86_64 processor.</summary>
+        internal static void FlushTlbLocalAll()
+        {
+            if (CpuIdFloor.HasInvpcid)
+            {
+                CpuNative.Invpcid(2UL, 0UL, 0UL);
+            }
+            else
+            {
+                CpuNative.WriteCr3(CpuNative.ReadCr3());
+            }
+            if (CpuLocal.IsInitialized)
+            {
+                ContextTagCache.InvalidateAllForCpu(CpuLocal.Current()->CpuId);
+            }
+        }
+
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached PCID slot coherent for both kernel and user translations.</summary>
+        /// <returns>True when INVPCID is present or KPTI is inactive.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown()
+        {
+            return CpuIdFloor.HasInvpcid || !PageTables.KptiEnabled;
         }
 
         /// <summary>Discovers PCIe endpoints and initializes VT-d or AMD-Vi hardware IOMMUs.</summary>
@@ -334,12 +614,12 @@ namespace Basalt.Kernel.Arch
             ulong restoredRflags = (frame->UserRflags & PicoTrap.SanitizedRflagsMask) | ThreadManager.InitialUserRflags;
             context->Rax = (ulong)(long)returnStatus;
             context->Rcx = frame->UserRip;
-            context->Rdx = 0;
+            context->Rdx = (long)returnStatus < 0L ? 0UL : frame->OutValue0;
             context->Rbx = frame->Rbx;
             context->Rbp = frame->Rbp;
             context->Rsi = frame->Arg1;
             context->Rdi = frame->Arg0;
-            context->R8 = 0;
+            context->R8 = (long)returnStatus < 0L ? 0UL : frame->OutValue1;
             context->R9 = 0;
             context->R10 = 0;
             context->R11 = restoredRflags;
@@ -636,6 +916,11 @@ namespace Basalt.Kernel.Arch
         /// <param name="buffer">Pointer to ASCII bytes.</param>
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => SerialCom1.WriteAsciiBuffer(buffer, length);
+
+        /// <summary>Attempts a non-blocking single-byte read from COM1.</summary>
+        /// <param name="value">Receives the dequeued byte on success, or 0 otherwise.</param>
+        /// <returns>True when a byte was read from COM1.</returns>
+        internal static bool TryReadSerialByte(out byte value) => SerialCom1.TryReadByte(out value);
 
         /// <summary>Writes a single byte directly to COM1 while the caller holds the serial lock.</summary>
         /// <param name="value">Byte to emit.</param>

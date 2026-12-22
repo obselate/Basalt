@@ -69,6 +69,20 @@ namespace Basalt.Kernel.Arch
         /// <summary>Enables maskable interrupts, halts until the next interrupt arrives, and clears interrupts on return.</summary>
         internal static void EnableIrqsAndHaltOnce() => ArchHalBackend.EnableIrqsAndHaltOnce();
 
+        /// <summary>Configures architecture-native autonomous hardware idle and frequency scaling on the executing logical processor.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle() => ArchHalBackend.ConfigureCurrentCoreAutonomousIdle();
+
+        /// <summary>Gets the bitmask of detected CPU hardware crypto and vector instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags => ArchHalBackend.CpuCryptoFeatureFlags;
+
+        /// <summary>Gets the bitmask of CPU hardware random number instructions detected on this processor.</summary>
+        internal static uint HardwareEntropyFlags => ArchHalBackend.HardwareEntropyFlags;
+
+        /// <summary>Attempts to sample one 64-bit hardware random word using CPU RDRAND/RDSEED (x86_64) or RNDR (ARM64).</summary>
+        /// <param name="value">Receives the 64-bit hardware random word on success, or 0 when unavailable.</param>
+        /// <returns>True when a verified hardware random word was sampled.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value) => ArchHalBackend.TryReadHardwareRandom64(out value);
+
         /// <summary>Verifies the baseline 64-bit processor and firmware ACPI floor prior to ExitBootServices.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory architecture features and firmware tables are present.</returns>
@@ -98,6 +112,42 @@ namespace Basalt.Kernel.Arch
         /// <param name="descriptorSize">Stride in bytes between consecutive UEFI memory descriptors.</param>
         /// <returns>True when all discovered processors are online.</returns>
         internal static bool InitializeSmp(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize) => ArchHalBackend.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
+
+        /// <summary>Initializes per-core PCID/ASID tag caches and conditional x86_64 KPTI templates once all processors are online.</summary>
+        /// <param name="forceKpti">True when boot configuration forces KPTI active on x86_64.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti) => ArchHalBackend.InitializeContextIsolationAfterSmp(forceKpti);
+
+        /// <summary>Prepares epoch-checked PCID/ASID and optional KPTI dispatch root state for an incoming Ring-3 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side root page table.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>Encoded CR3 or TTBR0_EL1 word passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            return ArchHalBackend.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskPml4Phys, mutationEpoch);
+        }
+
+        /// <summary>Clears active per-CPU PCID/ASID and KPTI dispatch tracking fields upon returning to kernel scheduler context.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu) => ArchHalBackend.ClearTaskDispatchCr3(cpu);
+
+        /// <summary>Returns the encoded kernel root CR3 or TTBR0_EL1 word passed to <see cref="CpuNative.ReturnToCpuScheduler"/>.</summary>
+        /// <returns>Encoded kernel root table register word.</returns>
+        internal static ulong GetKernelSchedulerCr3() => ArchHalBackend.GetKernelSchedulerCr3();
+
+        /// <summary>Flushes all non-global TLB translations on the executing processor and invalidates its cached context tags.</summary>
+        internal static void FlushTlbLocalAll() => ArchHalBackend.FlushTlbLocalAll();
+
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached context tag coherent for both kernel and user translations.</summary>
+        /// <returns>True when local context-tag preservation after a range shootdown is architecturally exact.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown() => ArchHalBackend.CanPreserveLocalContextTagAfterRangeShootdown();
 
         /// <summary>Discovers PCIe endpoints and initializes hardware IOMMU default-deny isolation after SMP bring-up.</summary>
         internal static void InitializeIommuAfterSmp() => ArchHalBackend.InitializeIommuAfterSmp();
@@ -290,6 +340,11 @@ namespace Basalt.Kernel.Arch
         /// <param name="buffer">Pointer to ASCII bytes.</param>
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => ArchHalBackend.SerialWriteAsciiBuffer(buffer, length);
+
+        /// <summary>Attempts a non-blocking single-byte read from the active platform UART.</summary>
+        /// <param name="value">Receives the dequeued UART byte on success, or 0 otherwise.</param>
+        /// <returns>True when a byte was available and read.</returns>
+        internal static bool TryReadSerialByte(out byte value) => ArchHalBackend.TryReadSerialByte(out value);
 
         /// <summary>Writes a single byte directly to serial output while the caller holds the serial lock.</summary>
         /// <param name="value">Byte to emit.</param>

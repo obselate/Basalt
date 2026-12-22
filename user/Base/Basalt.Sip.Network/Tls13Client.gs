@@ -2,7 +2,7 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, Ed25519 X.509v3 certificate verification, TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
+/// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, WebPKI X.509v3 certificate chain verification (Ed25519, ECDSA P-256, ECDSA P-384, RSA-PSS), TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
 public shared class Tls13Client {
     /// Virtual mapping base for the 64 KB TLS record and handshake staging VMO.
     private const WorkVaddr uint64 = 0x0000008001060000UL
@@ -16,20 +16,17 @@ public shared class Tls13Client {
     /// Offset inside WorkVaddr for outbound TLS record assembly (20 KB).
     private const OffTxBuf uint64 = 0x5000UL
 
-    /// Offset inside WorkVaddr for reassembled server handshake messages (24 KB).
+    /// Offset inside WorkVaddr for reassembled server handshake messages (16 KB, disjoint from HttpScratchVaddr at 0xE000).
     private const OffHsBuf uint64 = 0xA000UL
 
-    /// Maximum reassembled server handshake buffer capacity in bytes.
-    private const HsBufMax uint32 = 24576U
+    /// Maximum reassembled server handshake buffer capacity in bytes (16 KB).
+    private const HsBufMax uint32 = 16384U
 
     /// Negotiated TLS 1.3 cipher suite (0x1303 = ChaCha20-Poly1305, 0x1301 = AES-128-GCM).
     public var NegotiatedCipher uint16 = 0U
 
     /// Backing 64 KB TLS working VMO handle.
     private var _workVmo uint64 = 0UL
-
-    /// Monotonic entropy counter mixed into ClientHello random and X25519 ephemeral key generation.
-    private var _rngCounter uint64 = 1UL
 
     /// Active server read traffic key (16 or 32 bytes).
     private var _readKey[]uint8 = [32]uint8{}
@@ -67,6 +64,120 @@ public shared class Tls13Client {
     /// Remaining unread decrypted application data bytes in OffRecBuf.
     private var _appUnreadLen uint32 = 0U
 
+    /// Reusable 5-byte inbound TLS record AAD buffer.
+    private var _rxAad[]uint8 = [5]uint8{}
+
+    /// Reusable 16-byte inbound TLS record authentication tag buffer.
+    private var _rxTag[]uint8 = [16]uint8{}
+
+    /// Reusable 12-byte inbound TLS record AEAD nonce buffer.
+    private var _rxNonce[]uint8 = [12]uint8{}
+
+    /// Reusable 5-byte outbound TLS record AAD buffer.
+    private var _txAad[]uint8 = [5]uint8{}
+
+    /// Reusable 16-byte outbound TLS record authentication tag buffer.
+    private var _txTag[]uint8 = [16]uint8{}
+
+    /// Reusable 12-byte outbound TLS record AEAD nonce buffer.
+    private var _txNonce[]uint8 = [12]uint8{}
+
+    /// Reusable 16-byte HKDF secret label buffer.
+    private var _hkdfLbl[]uint8 = [16]uint8{}
+
+    /// Immutable 1-byte empty context buffer for HKDF-Expand-Label calls.
+    private var _hkdfEmpty[]uint8 = [1]uint8{}
+
+    /// Reusable 3-byte HKDF key label buffer.
+    private var _hkdfKeyLbl[]uint8 = [3]uint8{}
+
+    /// Reusable 2-byte HKDF IV label buffer.
+    private var _hkdfIvLbl[]uint8 = [2]uint8{}
+
+    /// Reusable 8-byte HKDF finished label buffer.
+    private var _hkdfFinLbl[]uint8 = [8]uint8{}
+
+    /// Reusable 98-byte CertificateVerify signed context prefix buffer.
+    private var _cvPrefix[]uint8 = [98]uint8{}
+
+    /// Reusable 32-byte ephemeral client X25519 private key buffer.
+    private var _clientPriv[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte ephemeral client X25519 public key buffer.
+    private var _clientPub[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte ClientHello random buffer.
+    private var _clientRandom[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte ClientHello legacy session ID buffer.
+    private var _sessionId[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte ServerHello X25519 public key share buffer.
+    private var _serverPub[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte X25519 shared secret buffer.
+    private var _sharedSecret[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte SHA-256 transcript hash through ServerHello.
+    private var _thSh[]uint8 = [32]uint8{}
+
+    /// Immutable all-zero 32-byte secret buffer for TLS 1.3 key schedule derivation.
+    private var _zero32[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte SHA-256 digest of the empty byte sequence.
+    private var _emptyHash[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte TLS 1.3 early secret buffer.
+    private var _earlySecret[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte TLS 1.3 first derived secret buffer.
+    private var _derived1[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte TLS 1.3 handshake secret buffer.
+    private var _hsSecret[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte TLS 1.3 second derived secret buffer.
+    private var _derived2[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte TLS 1.3 master secret buffer.
+    private var _masterSecret[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte client handshake traffic secret buffer.
+    private var _cHsTraffic[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte server handshake traffic secret buffer.
+    private var _sHsTraffic[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte SHA-256 transcript hash through Certificate.
+    private var _thCert[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte SHA-256 transcript hash through CertificateVerify.
+    private var _thCv[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte server finished MAC key buffer.
+    private var _finKey[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte expected server Finished verify data buffer.
+    private var _expFin[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte received server Finished verify data buffer.
+    private var _gotFinBytes[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte SHA-256 transcript hash through server Finished.
+    private var _thSfin[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte client finished MAC key buffer.
+    private var _cFinKey[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte client Finished verify data buffer.
+    private var _cFinMac[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte client application traffic secret buffer.
+    private var _cAppTraffic[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte server application traffic secret buffer.
+    private var _sAppTraffic[]uint8 = [32]uint8{}
+
     /// Ensures the 64 KB TLS working VMO is created and mapped.
     /// @returns True when mapped cleanly.
     public func EnsureInitialized() bool {
@@ -101,13 +212,13 @@ public shared class Tls13Client {
         }
     }
 
-    /// Connects TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with X.509v3 Ed25519 chain and SAN verification.
+    /// Connects IPv4 TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with WebPKI X.509v3 chain and SAN verification.
     /// @param dstIp Destination IPv4 address.
     /// @param dstPort Destination TCP port (e.g. 443).
     /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
     /// @param sniLen Exact byte length of the SNI hostname (1..253).
-    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key.
-    /// @param flags Optional InputNetworkProtocol.NetFlagForce* cipher selection flags.
+    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key (fallback or explicit pin).
+    /// @param flags Optional InputNetworkProtocol.NetFlag* selection flags.
     /// @returns RpcOk on verified handshake, or RpcErrTlsUntrustedCert / RpcErrTlsHostnameMismatch / RpcErrTlsHandshakeFailed / RpcErrIo.
     public func ConnectHandshake(
         dstIp uint32,
@@ -120,6 +231,46 @@ public shared class Tls13Client {
         if !EnsureInitialized() || sniLen == 0U || sniLen > 253U {
             return SipServiceProtocol.RpcErrInvalid
         }
+        if !TcpConnection.Connect(dstIp, IpStackState.AllocEphemeralPort(), dstPort) {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return RunConnectedHandshake(sniAddr, sniLen, rootCaPub, flags)
+    }
+
+    /// Connects IPv6 TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with WebPKI X.509v3 chain and SAN verification.
+    /// @param dstHi Upper 64 bits of destination IPv6 address.
+    /// @param dstLo Lower 64 bits of destination IPv6 address.
+    /// @param dstPort Destination TCP port (e.g. 443).
+    /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
+    /// @param sniLen Exact byte length of the SNI hostname (1..253).
+    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key (fallback or explicit pin).
+    /// @param flags Optional InputNetworkProtocol.NetFlag* selection flags.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    public func ConnectHandshakeIpv6(
+        dstHi uint64,
+        dstLo uint64,
+        dstPort uint16,
+        sniAddr uint64,
+        sniLen uint32,
+        rootCaPub[]uint8,
+        flags uint32
+    ) int32 {
+        if !EnsureInitialized() || sniLen == 0U || sniLen > 253U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if !TcpConnection.ConnectIpv6(dstHi, dstLo, IpStackState.AllocEphemeralPort(), dstPort) {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return RunConnectedHandshake(sniAddr, sniLen, rootCaPub, flags)
+    }
+
+    /// Executes the RFC 8446 TLS 1.3 handshake over an already-connected slot-0 TCP stream.
+    /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
+    /// @param sniLen Exact byte length of the SNI hostname.
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags controlling cipher suite selection and Root CA pinning.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    private func RunConnectedHandshake(sniAddr uint64, sniLen uint32, rootCaPub[]uint8, flags uint32) int32 {
         NegotiatedCipher = 0U
         _readSeq = 0UL
         _writeSeq = 0UL
@@ -129,25 +280,20 @@ public shared class Tls13Client {
         _appUnreadOff = 0U
         _appUnreadLen = 0U
 
-        if !TcpConnection.Connect(dstIp, IpStackState.AllocEphemeralPort(), dstPort) {
-            return SipServiceProtocol.RpcErrIo
+        if !GenerateEntropy32(0x4B455931UL, _clientPriv) ||
+            !GenerateEntropy32(0x524E4431UL, _clientRandom) ||
+            !GenerateEntropy32(0x53494431UL, _sessionId) {
+            TcpConnection.Close()
+            return SipServiceProtocol.RpcErrNoEntropy
         }
-
-        let clientPriv = [32]uint8{}
-        let clientPub = [32]uint8{}
-        let clientRandom = [32]uint8{}
-        let sessionId = [32]uint8{}
-        GenerateEntropy32(0x4B455931UL, clientPriv)
-        GenerateEntropy32(0x524E4431UL, clientRandom)
-        GenerateEntropy32(0x53494431UL, sessionId)
-        if !Curve25519AndEd25519.X25519Base(clientPriv, clientPub) {
+        if !Curve25519AndEd25519.X25519Base(_clientPriv, _clientPub) {
             TcpConnection.Close()
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
 
         Sha256And512.TranscriptInit()
         let chAddr = WorkVaddr + OffTxBuf + 5UL
-        let chLen = BuildClientHello(chAddr, clientRandom, sessionId, clientPub, sniAddr, sniLen, flags)
+        let chLen = BuildClientHello(chAddr, _clientRandom, _sessionId, _clientPub, sniAddr, sniLen, flags)
         Sha256And512.TranscriptUpdateAddr(chAddr, chLen)
         if !SendPlainRecord(22U, chAddr, chLen) {
             TcpConnection.Close()
@@ -157,13 +303,25 @@ public shared class Tls13Client {
         var hsLen uint32 = 0U
         var recType uint8 = 0U
         var recLen uint32 = 0U
+        var ccsCount uint32 = 0U
+        var shRecCount uint32 = 0U
         while true {
+            shRecCount = shRecCount + 1U
+            if shRecCount > 16U {
+                TcpConnection.Close()
+                return SipServiceProtocol.RpcErrTlsHandshakeFailed
+            }
             let rSt = ReadNextRecord(out recType, out recLen)
             if rSt != SipServiceProtocol.RpcOk {
                 TcpConnection.Close()
                 return rSt
             }
             if recType == 20U {
+                ccsCount = ccsCount + 1U
+                if ccsCount > 8U {
+                    TcpConnection.Close()
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
                 continue
             }
             if recType != 22U || recLen < 4U {
@@ -190,9 +348,8 @@ public shared class Tls13Client {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         let shMsgLen = 4U + ReadBe24Addr(shAddr + 1UL)
-        let serverPub = [32]uint8{}
         var cipherSuite uint16 = 0U
-        if !ParseServerHello(shAddr, shMsgLen, flags, out cipherSuite, serverPub) {
+        if !ParseServerHello(shAddr, shMsgLen, flags, out cipherSuite, _serverPub) {
             TcpConnection.Close()
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
@@ -204,37 +361,24 @@ public shared class Tls13Client {
         }
         Sha256And512.TranscriptUpdateAddr(shAddr, shMsgLen)
 
-        let sharedSecret = [32]uint8{}
-        if !Curve25519AndEd25519.X25519(clientPriv, serverPub, sharedSecret) {
+        if !Curve25519AndEd25519.X25519(_clientPriv, _serverPub, _sharedSecret) {
             TcpConnection.Close()
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
 
-        let thSh = [32]uint8{}
-        Sha256And512.TranscriptSnapshot(thSh)
-        let zero32 = [32]uint8{}
-        let emptyHash = [32]uint8{}
-        let emptyArr = [1]uint8{}
-        Sha256And512.Sha256Array(emptyArr, 0, 0, emptyHash)
+        Sha256And512.TranscriptSnapshot(_thSh)
+        Sha256And512.Sha256Array(_hkdfEmpty, 0, 0, _emptyHash)
 
-        let earlySecret = [32]uint8{}
-        let derived1 = [32]uint8{}
-        let hsSecret = [32]uint8{}
-        let derived2 = [32]uint8{}
-        let masterSecret = [32]uint8{}
-        let cHsTraffic = [32]uint8{}
-        let sHsTraffic = [32]uint8{}
+        Sha256And512.HkdfExtractSha256(_zero32, 32, _zero32, 32, _earlySecret)
+        DeriveSecretLabel(_earlySecret, 1U, _emptyHash, _derived1)
+        Sha256And512.HkdfExtractSha256(_derived1, 32, _sharedSecret, 32, _hsSecret)
+        DeriveSecretLabel(_hsSecret, 2U, _thSh, _cHsTraffic)
+        DeriveSecretLabel(_hsSecret, 3U, _thSh, _sHsTraffic)
+        DeriveSecretLabel(_hsSecret, 1U, _emptyHash, _derived2)
+        Sha256And512.HkdfExtractSha256(_derived2, 32, _zero32, 32, _masterSecret)
 
-        Sha256And512.HkdfExtractSha256(zero32, 32, zero32, 32, earlySecret)
-        DeriveSecretLabel(earlySecret, 1U, emptyHash, derived1)
-        Sha256And512.HkdfExtractSha256(derived1, 32, sharedSecret, 32, hsSecret)
-        DeriveSecretLabel(hsSecret, 2U, thSh, cHsTraffic)
-        DeriveSecretLabel(hsSecret, 3U, thSh, sHsTraffic)
-        DeriveSecretLabel(hsSecret, 1U, emptyHash, derived2)
-        Sha256And512.HkdfExtractSha256(derived2, 32, zero32, 32, masterSecret)
-
-        DeriveTrafficKeyIv(sHsTraffic, _readKey, _readIv, _keyLen)
-        DeriveTrafficKeyIv(cHsTraffic, _writeKey, _writeIv, _keyLen)
+        DeriveTrafficKeyIv(_sHsTraffic, _readKey, _readIv, _keyLen)
+        DeriveTrafficKeyIv(_cHsTraffic, _writeKey, _writeIv, _keyLen)
         _readSeq = 0UL
         _writeSeq = 0UL
         _readEncrypted = true
@@ -244,7 +388,6 @@ public shared class Tls13Client {
         var gotCert = false
         var gotCv = false
         var gotFin = false
-        let leafPub = [32]uint8{}
         var bufOff uint32 = 0U
         var bufLen uint32 = 0U
 
@@ -271,14 +414,26 @@ public shared class Tls13Client {
 
             let msgAddr = WorkVaddr + OffHsBuf + uint64(bufOff)
             if msgType == 8U {
-                gotEe = true
-                Sha256And512.TranscriptUpdateAddr(msgAddr, totalMsg)
-            } else if msgType == 11U {
-                if !gotEe {
+                if gotEe {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
-                let certSt = ProcessCertificateMsg(msgAddr + 4UL, bodyLen, rootCaPub, sniAddr, sniLen, leafPub)
+                gotEe = true
+                Sha256And512.TranscriptUpdateAddr(msgAddr, totalMsg)
+            } else if msgType == 11U {
+                if !gotEe || gotCert {
+                    TcpConnection.Close()
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
+                let forcePinned = (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U
+                let certSt = X509WebPkiVerifier.VerifyTlsCertificateList(
+                    msgAddr + 4UL,
+                    bodyLen,
+                    rootCaPub,
+                    forcePinned,
+                    sniAddr,
+                    sniLen
+                )
                 if certSt != SipServiceProtocol.RpcOk {
                     TcpConnection.Close()
                     return certSt
@@ -286,13 +441,12 @@ public shared class Tls13Client {
                 gotCert = true
                 Sha256And512.TranscriptUpdateAddr(msgAddr, totalMsg)
             } else if msgType == 15U {
-                if !gotCert {
+                if !gotCert || gotCv {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
-                let thCert = [32]uint8{}
-                Sha256And512.TranscriptSnapshot(thCert)
-                if !VerifyCertificateVerify(msgAddr + 4UL, bodyLen, leafPub, thCert) {
+                Sha256And512.TranscriptSnapshot(_thCert)
+                if !VerifyCertificateVerify(msgAddr + 4UL, bodyLen, _thCert) {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
@@ -303,19 +457,15 @@ public shared class Tls13Client {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
-                let thCv = [32]uint8{}
-                Sha256And512.TranscriptSnapshot(thCv)
-                let finKey = [32]uint8{}
-                let expFin = [32]uint8{}
-                let gotFinBytes = [32]uint8{}
-                DeriveFinishedKey(sHsTraffic, finKey)
-                Sha256And512.HmacSha256(finKey, 32, thCv, 0, 32, expFin)
+                Sha256And512.TranscriptSnapshot(_thCv)
+                DeriveFinishedKey(_sHsTraffic, _finKey)
+                Sha256And512.HmacSha256(_finKey, 32, _thCv, 0, 32, _expFin)
                 var fi int32 = 0
                 while fi < 32 {
-                    gotFinBytes[fi] = SipAbi.ReadU8(msgAddr + 4UL + uint64(fi))
+                    _gotFinBytes[fi] = SipAbi.ReadU8(msgAddr + 4UL + uint64(fi))
                     fi = fi + 1
                 }
-                if !Sha256And512.ConstantTimeEquals(expFin, gotFinBytes, 32) {
+                if !Sha256And512.ConstantTimeEquals(_expFin, _gotFinBytes, 32) {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
@@ -328,13 +478,10 @@ public shared class Tls13Client {
             bufOff = bufOff + totalMsg
         }
 
-        let thSfin = [32]uint8{}
-        Sha256And512.TranscriptSnapshot(thSfin)
+        Sha256And512.TranscriptSnapshot(_thSfin)
 
-        let cFinKey = [32]uint8{}
-        let cFinMac = [32]uint8{}
-        DeriveFinishedKey(cHsTraffic, cFinKey)
-        Sha256And512.HmacSha256(cFinKey, 32, thSfin, 0, 32, cFinMac)
+        DeriveFinishedKey(_cHsTraffic, _cFinKey)
+        Sha256And512.HmacSha256(_cFinKey, 32, _thSfin, 0, 32, _cFinMac)
         let cFinMsg = WorkVaddr + OffTxBuf + 1024UL
         SipAbi.WriteU8(cFinMsg + 0UL, 20U)
         SipAbi.WriteU8(cFinMsg + 1UL, 0U)
@@ -342,7 +489,7 @@ public shared class Tls13Client {
         SipAbi.WriteU8(cFinMsg + 3UL, 32U)
         var cf int32 = 0
         while cf < 32 {
-            SipAbi.WriteU8(cFinMsg + 4UL + uint64(cf), cFinMac[cf])
+            SipAbi.WriteU8(cFinMsg + 4UL + uint64(cf), _cFinMac[cf])
             cf = cf + 1
         }
         if !SendEncryptedRecord(22U, cFinMsg, 36U) {
@@ -350,12 +497,10 @@ public shared class Tls13Client {
             return SipServiceProtocol.RpcErrIo
         }
 
-        let cAppTraffic = [32]uint8{}
-        let sAppTraffic = [32]uint8{}
-        DeriveSecretLabel(masterSecret, 4U, thSfin, cAppTraffic)
-        DeriveSecretLabel(masterSecret, 5U, thSfin, sAppTraffic)
-        DeriveTrafficKeyIv(sAppTraffic, _readKey, _readIv, _keyLen)
-        DeriveTrafficKeyIv(cAppTraffic, _writeKey, _writeIv, _keyLen)
+        DeriveSecretLabel(_masterSecret, 4U, _thSfin, _cAppTraffic)
+        DeriveSecretLabel(_masterSecret, 5U, _thSfin, _sAppTraffic)
+        DeriveTrafficKeyIv(_sAppTraffic, _readKey, _readIv, _keyLen)
+        DeriveTrafficKeyIv(_cAppTraffic, _writeKey, _writeIv, _keyLen)
         _readSeq = 0UL
         _writeSeq = 0UL
         return SipServiceProtocol.RpcOk
@@ -403,6 +548,7 @@ public shared class Tls13Client {
         if _eof {
             return SipServiceProtocol.RpcOk
         }
+        var skipCount uint32 = 0U
         while true {
             var recType uint8 = 0U
             var recLen uint32 = 0U
@@ -414,6 +560,10 @@ public shared class Tls13Client {
                 return st
             }
             if recType == 20U || recType == 22U {
+                skipCount = skipCount + 1U
+                if skipCount > 16U {
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
                 continue
             }
             if recType == 21U {
@@ -425,6 +575,10 @@ public shared class Tls13Client {
             }
             if recType == 23U {
                 if recLen == 0U {
+                    skipCount = skipCount + 1U
+                    if skipCount > 16U {
+                        return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                    }
                     continue
                 }
                 let take = if recLen <= maxLen {
@@ -469,6 +623,7 @@ public shared class Tls13Client {
             bufOff = 0U
             bufLen = 0U
         }
+        var ccsCount uint32 = 0U
         while true {
             var recType uint8 = 0U
             var recLen uint32 = 0U
@@ -476,6 +631,10 @@ public shared class Tls13Client {
                 return false
             }
             if recType == 20U {
+                ccsCount = ccsCount + 1U
+                if ccsCount > 8U {
+                    return false
+                }
                 continue
             }
             if recType != 22U || (bufLen + recLen) > HsBufMax {
@@ -565,10 +724,14 @@ public shared class Tls13Client {
         pos = pos + 8U
 
         IpStackState.WriteBe16(dst + uint64(pos), 0x000DU)
-        IpStackState.WriteBe16(dst + uint64(pos + 2U), 4U)
-        IpStackState.WriteBe16(dst + uint64(pos + 4U), 2U)
+        IpStackState.WriteBe16(dst + uint64(pos + 2U), 12U)
+        IpStackState.WriteBe16(dst + uint64(pos + 4U), 10U)
         IpStackState.WriteBe16(dst + uint64(pos + 6U), 0x0807U)
-        pos = pos + 8U
+        IpStackState.WriteBe16(dst + uint64(pos + 8U), 0x0403U)
+        IpStackState.WriteBe16(dst + uint64(pos + 10U), 0x0503U)
+        IpStackState.WriteBe16(dst + uint64(pos + 12U), 0x0804U)
+        IpStackState.WriteBe16(dst + uint64(pos + 14U), 0x0805U)
+        pos = pos + 16U
 
         IpStackState.WriteBe16(dst + uint64(pos), 0x002BU)
         IpStackState.WriteBe16(dst + uint64(pos + 2U), 3U)
@@ -619,16 +782,32 @@ public shared class Tls13Client {
             return false
         }
         var pos uint32 = 4U
+        if IpStackState.ReadBe16(shAddr + uint64(pos)) != 0x0303U {
+            return false
+        }
         pos = pos + 2U
+        let rand0 = IpStackState.ReadBe64(shAddr + uint64(pos))
+        let rand1 = IpStackState.ReadBe64(shAddr + uint64(pos + 8U))
+        let rand3 = IpStackState.ReadBe64(shAddr + uint64(pos + 24U))
+        if rand0 == 0xCF21AD74E59A6111UL && rand1 == 0xBE1D8C021E65B891UL {
+            return false
+        }
+        if rand3 == 0x444F574E47524401UL || rand3 == 0x444F574E47524400UL {
+            return false
+        }
         pos = pos + 32U
         let sidLen = uint32(SipAbi.ReadU8(shAddr + uint64(pos)))
+        if sidLen > 32U {
+            return false
+        }
         pos = pos + 1U + sidLen
         if (pos + 5U) > shLen {
             return false
         }
         let cs = IpStackState.ReadBe16(shAddr + uint64(pos))
+        let compMethod = SipAbi.ReadU8(shAddr + uint64(pos + 2U))
         pos = pos + 3U
-        if cs != 0x1303U && cs != 0x1301U {
+        if compMethod != 0U || (cs != 0x1303U && cs != 0x1301U) {
             return false
         }
         let forceAes = (flags & InputNetworkProtocol.NetFlagForceAes128Gcm) != 0U
@@ -642,7 +821,7 @@ public shared class Tls13Client {
 
         let extTotal = uint32(IpStackState.ReadBe16(shAddr + uint64(pos)))
         pos = pos + 2U
-        if (pos + extTotal) > shLen {
+        if (pos + extTotal) != shLen {
             return false
         }
         let extEnd = pos + extTotal
@@ -656,140 +835,90 @@ public shared class Tls13Client {
             if (pos + eLen) > extEnd {
                 return false
             }
-            if eType == 0x002BU && eLen == 2U {
-                if IpStackState.ReadBe16(shAddr + uint64(pos)) == 0x0304U {
-                    sawTls13 = true
+            if eType == 0x002BU {
+                if sawTls13 || eLen != 2U || IpStackState.ReadBe16(shAddr + uint64(pos)) != 0x0304U {
+                    return false
                 }
-            } else if eType == 0x0033U && eLen == 36U {
+                sawTls13 = true
+            } else if eType == 0x0033U {
+                if sawKeyShare || eLen != 36U {
+                    return false
+                }
                 let grp = IpStackState.ReadBe16(shAddr + uint64(pos))
                 let kLen = uint32(IpStackState.ReadBe16(shAddr + uint64(pos + 2U)))
-                if grp == 0x001DU && kLen == 32U {
-                    var i int32 = 0
-                    while i < 32 {
-                        outServerPub[i] = SipAbi.ReadU8(shAddr + uint64(pos + 4U) + uint64(i))
-                        i = i + 1
-                    }
-                    sawKeyShare = true
+                if grp != 0x001DU || kLen != 32U {
+                    return false
                 }
+                var i int32 = 0
+                while i < 32 {
+                    outServerPub[i] = SipAbi.ReadU8(shAddr + uint64(pos + 4U) + uint64(i))
+                    i = i + 1
+                }
+                sawKeyShare = true
             }
             pos = pos + eLen
+        }
+        if pos != extEnd {
+            return false
         }
         outCipher = cs
         return sawTls13 && sawKeyShare
     }
 
-    /// Parses the TLS 1.3 Certificate message body and verifies the leaf X.509v3 certificate against <paramref name="rootCaPub"/> and <paramref name="sniAddr"/>.
-    /// @param bodyAddr Virtual address of the Certificate message body (after 4-byte handshake header).
-    /// @param bodyLen Byte length of the Certificate message body.
-    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key.
-    /// @param sniAddr Expected SNI hostname address.
-    /// @param sniLen Expected SNI hostname length.
-    /// @param outLeafPub 32-byte destination array for the verified leaf public key.
-    /// @returns RpcOk, RpcErrTlsUntrustedCert, or RpcErrTlsHostnameMismatch.
-    private func ProcessCertificateMsg(
-        bodyAddr uint64,
-        bodyLen uint32,
-        rootCaPub[]uint8,
-        sniAddr uint64,
-        sniLen uint32,
-        outLeafPub[]uint8
-    ) int32 {
-        if bodyLen < 10U {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let ctxLen = uint32(SipAbi.ReadU8(bodyAddr))
-        var pos = 1U + ctxLen
-        if (pos + 3U) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let listLen = ReadBe24Addr(bodyAddr + uint64(pos))
-        pos = pos + 3U
-        if listLen < 5U || (pos + listLen) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let certLen = ReadBe24Addr(bodyAddr + uint64(pos))
-        pos = pos + 3U
-        if certLen < 64U || (pos + certLen + 2U) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        return X509Ed25519Verifier.VerifyLeafCert(
-            bodyAddr + uint64(pos),
-            certLen,
-            rootCaPub,
-            sniAddr,
-            sniLen,
-            outLeafPub
-        )
-    }
-
-    /// Verifies the RFC 8446 Section 4.4.3 Ed25519 CertificateVerify signature over the handshake transcript hash <paramref name="thCert"/>.
+    /// Verifies the RFC 8446 Section 4.4.3 CertificateVerify signature (Ed25519, ECDSA P-256/P-384, or RSA-PSS) over the handshake transcript hash <paramref name="thCert"/>.
     /// @param bodyAddr Virtual address of CertificateVerify body (after 4-byte handshake header).
     /// @param bodyLen Byte length of CertificateVerify body.
-    /// @param leafPub 32-byte verified leaf Ed25519 public key.
     /// @param thCert 32-byte SHA-256 transcript hash through Certificate.
-    /// @returns True when the Ed25519 CertificateVerify signature is valid.
-    private func VerifyCertificateVerify(bodyAddr uint64, bodyLen uint32, leafPub[]uint8, thCert[]uint8) bool {
-        if bodyLen != 68U {
+    /// @returns True when the CertificateVerify signature matches the verified leaf certificate key.
+    private func VerifyCertificateVerify(bodyAddr uint64, bodyLen uint32, thCert[]uint8) bool {
+        if bodyLen < 6U {
             return false
         }
         let scheme = IpStackState.ReadBe16(bodyAddr + 0UL)
-        let sigLen = IpStackState.ReadBe16(bodyAddr + 2UL)
-        if scheme != 0x0807U || sigLen != 64U {
+        let sigLen = uint32(IpStackState.ReadBe16(bodyAddr + 2UL))
+        if sigLen == 0U || (4U + sigLen) != bodyLen {
             return false
         }
-        let sig = [64]uint8{}
         var i int32 = 0
         while i < 64 {
-            sig[i] = SipAbi.ReadU8(bodyAddr + 4UL + uint64(i))
+            _cvPrefix[i] = 0x20U
             i = i + 1
         }
-        let prefix = [98]uint8{}
-        i = 0
-        while i < 64 {
-            prefix[i] = 0x20U
-            i = i + 1
-        }
-        let ctxBytes = [34]uint8{}
-        ctxBytes[0] = 0x54U
-        ctxBytes[1] = 0x4CU
-        ctxBytes[2] = 0x53U
-        ctxBytes[3] = 0x20U
-        ctxBytes[4] = 0x31U
-        ctxBytes[5] = 0x2EU
-        ctxBytes[6] = 0x33U
-        ctxBytes[7] = 0x2CU
-        ctxBytes[8] = 0x20U
-        ctxBytes[9] = 0x73U
-        ctxBytes[10] = 0x65U
-        ctxBytes[11] = 0x72U
-        ctxBytes[12] = 0x76U
-        ctxBytes[13] = 0x65U
-        ctxBytes[14] = 0x72U
-        ctxBytes[15] = 0x20U
-        ctxBytes[16] = 0x43U
-        ctxBytes[17] = 0x65U
-        ctxBytes[18] = 0x72U
-        ctxBytes[19] = 0x74U
-        ctxBytes[20] = 0x69U
-        ctxBytes[21] = 0x66U
-        ctxBytes[22] = 0x69U
-        ctxBytes[23] = 0x63U
-        ctxBytes[24] = 0x61U
-        ctxBytes[25] = 0x74U
-        ctxBytes[26] = 0x65U
-        ctxBytes[27] = 0x56U
-        ctxBytes[28] = 0x65U
-        ctxBytes[29] = 0x72U
-        ctxBytes[30] = 0x69U
-        ctxBytes[31] = 0x66U
-        ctxBytes[32] = 0x79U
-        ctxBytes[33] = 0x00U
-        i = 0
-        while i < 34 {
-            prefix[64 + i] = ctxBytes[i]
-            i = i + 1
-        }
-        return Curve25519AndEd25519.Ed25519VerifyTwoParts(leafPub, prefix, 98, thCert, 32, sig)
+        _cvPrefix[64] = 0x54U
+        _cvPrefix[65] = 0x4CU
+        _cvPrefix[66] = 0x53U
+        _cvPrefix[67] = 0x20U
+        _cvPrefix[68] = 0x31U
+        _cvPrefix[69] = 0x2EU
+        _cvPrefix[70] = 0x33U
+        _cvPrefix[71] = 0x2CU
+        _cvPrefix[72] = 0x20U
+        _cvPrefix[73] = 0x73U
+        _cvPrefix[74] = 0x65U
+        _cvPrefix[75] = 0x72U
+        _cvPrefix[76] = 0x76U
+        _cvPrefix[77] = 0x65U
+        _cvPrefix[78] = 0x72U
+        _cvPrefix[79] = 0x20U
+        _cvPrefix[80] = 0x43U
+        _cvPrefix[81] = 0x65U
+        _cvPrefix[82] = 0x72U
+        _cvPrefix[83] = 0x74U
+        _cvPrefix[84] = 0x69U
+        _cvPrefix[85] = 0x66U
+        _cvPrefix[86] = 0x69U
+        _cvPrefix[87] = 0x63U
+        _cvPrefix[88] = 0x61U
+        _cvPrefix[89] = 0x74U
+        _cvPrefix[90] = 0x65U
+        _cvPrefix[91] = 0x56U
+        _cvPrefix[92] = 0x65U
+        _cvPrefix[93] = 0x72U
+        _cvPrefix[94] = 0x69U
+        _cvPrefix[95] = 0x66U
+        _cvPrefix[96] = 0x79U
+        _cvPrefix[97] = 0x00U
+        return X509WebPkiVerifier.VerifyLeafTlsCertificateVerify(scheme, _cvPrefix, thCert, bodyAddr + 4UL, sigLen)
     }
 
     /// Reads one TLS record from TCP into <see cref="OffRecBuf"/>, decrypting AEAD ciphertext and stripping inner padding when encryption is active.
@@ -809,7 +938,12 @@ public shared class Tls13Client {
         }
         let recType = SipAbi.ReadU8(hdrAddr + 0UL)
         let recLen = uint32(IpStackState.ReadBe16(hdrAddr + 3UL))
-        if recLen == 0U || recLen > 18000U {
+        let maxRecLen uint32 = if !_readEncrypted || recType == 20U {
+            16384U
+        } else {
+            16640U
+        }
+        if recLen == 0U || recLen > maxRecLen {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         if !TcpConnection.ReadExact(WorkVaddr + OffRecBuf, recLen, 3000UL) {
@@ -817,35 +951,53 @@ public shared class Tls13Client {
         }
 
         if !_readEncrypted || recType == 20U {
+            if recType == 20U && (recLen != 1U || SipAbi.ReadU8(WorkVaddr + OffRecBuf) != 1U) {
+                return SipServiceProtocol.RpcErrTlsHandshakeFailed
+            }
             outType = recType
             outLen = recLen
             return SipServiceProtocol.RpcOk
         }
-        if recType != 23U || recLen < 17U {
+        if recType != 23U || recLen < 17U || _readSeq >= 0xFFFFFFFFFFFFFFFEUL {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
 
-        let aad = [5]uint8{}
         var i int32 = 0
         while i < 5 {
-            aad[i] = SipAbi.ReadU8(hdrAddr + uint64(i))
+            _rxAad[i] = SipAbi.ReadU8(hdrAddr + uint64(i))
             i = i + 1
         }
         let ctLen = recLen - 16U
-        let tag = [16]uint8{}
         i = 0
         while i < 16 {
-            tag[i] = SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(ctLen) + uint64(i))
+            _rxTag[i] = SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(ctLen) + uint64(i))
             i = i + 1
         }
-        let nonce = [12]uint8{}
-        BuildRecordNonce(_readIv, _readSeq, nonce)
+        BuildRecordNonce(_readIv, _readSeq, _rxNonce)
         _readSeq = _readSeq + 1UL
 
         let decOk = if NegotiatedCipher == 0x1301U {
-            Aes128Gcm.Decrypt(_readKey, nonce, aad, 5, WorkVaddr + OffRecBuf, ctLen, tag, WorkVaddr + OffRecBuf)
+            Aes128Gcm.Decrypt(
+                _readKey,
+                _rxNonce,
+                _rxAad,
+                5,
+                WorkVaddr + OffRecBuf,
+                ctLen,
+                _rxTag,
+                WorkVaddr + OffRecBuf
+            )
         } else {
-            ChaCha20Poly1305.Decrypt(_readKey, nonce, aad, 5, WorkVaddr + OffRecBuf, ctLen, tag, WorkVaddr + OffRecBuf)
+            ChaCha20Poly1305.Decrypt(
+                _readKey,
+                _rxNonce,
+                _rxAad,
+                5,
+                WorkVaddr + OffRecBuf,
+                ctLen,
+                _rxTag,
+                WorkVaddr + OffRecBuf
+            )
         }
         if !decOk {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
@@ -855,7 +1007,7 @@ public shared class Tls13Client {
         while end > 0U && SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(end - 1U)) == 0U {
             end = end - 1U
         }
-        if end == 0U {
+        if end == 0U || (end - 1U) > 16384U {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         outType = SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(end - 1U))
@@ -886,6 +1038,9 @@ public shared class Tls13Client {
     /// @param innerLen Plaintext byte length (1..16384).
     /// @returns True when transmitted cleanly.
     private func SendEncryptedRecord(innerType uint8, innerAddr uint64, innerLen uint32) bool {
+        if innerLen > 16384U || _writeSeq >= 0xFFFFFFFFFFFFFFFEUL {
+            return false
+        }
         let recBase = WorkVaddr + OffTxBuf
         let ptBase = recBase + 5UL
         if innerLen > 0U {
@@ -900,26 +1055,23 @@ public shared class Tls13Client {
         SipAbi.WriteU8(recBase + 2UL, 0x03U)
         IpStackState.WriteBe16(recBase + 3UL, uint16(wireLen))
 
-        let aad = [5]uint8{}
-        aad[0] = 23U
-        aad[1] = 0x03U
-        aad[2] = 0x03U
-        aad[3] = uint8((wireLen >> 8) & 0xFFU)
-        aad[4] = uint8(wireLen & 0xFFU)
+        _txAad[0] = 23U
+        _txAad[1] = 0x03U
+        _txAad[2] = 0x03U
+        _txAad[3] = uint8((wireLen >> 8) & 0xFFU)
+        _txAad[4] = uint8(wireLen & 0xFFU)
 
-        let nonce = [12]uint8{}
-        BuildRecordNonce(_writeIv, _writeSeq, nonce)
+        BuildRecordNonce(_writeIv, _writeSeq, _txNonce)
         _writeSeq = _writeSeq + 1UL
 
-        let tag = [16]uint8{}
         if NegotiatedCipher == 0x1301U {
-            Aes128Gcm.Encrypt(_writeKey, nonce, aad, 5, ptBase, plainLen, ptBase, tag)
+            Aes128Gcm.Encrypt(_writeKey, _txNonce, _txAad, 5, ptBase, plainLen, ptBase, _txTag)
         } else {
-            ChaCha20Poly1305.Encrypt(_writeKey, nonce, aad, 5, ptBase, plainLen, ptBase, tag)
+            ChaCha20Poly1305.Encrypt(_writeKey, _txNonce, _txAad, 5, ptBase, plainLen, ptBase, _txTag)
         }
         var i int32 = 0
         while i < 16 {
-            SipAbi.WriteU8(ptBase + uint64(plainLen) + uint64(i), tag[i])
+            SipAbi.WriteU8(ptBase + uint64(plainLen) + uint64(i), _txTag[i])
             i = i + 1
         }
         return TcpConnection.SendAll(recBase, 5U + wireLen)
@@ -951,45 +1103,44 @@ public shared class Tls13Client {
     /// @param hash32 32-byte context hash.
     /// @param out32 32-byte output secret.
     private func DeriveSecretLabel(secret[]uint8, labelKind uint32, hash32[]uint8, out32[]uint8) void {
-        let lbl = [16]uint8{}
         var len int32 = 0
         if labelKind == 1U {
-            lbl[0] = 0x64U
-            lbl[1] = 0x65U
-            lbl[2] = 0x72U
-            lbl[3] = 0x69U
-            lbl[4] = 0x76U
-            lbl[5] = 0x65U
-            lbl[6] = 0x64U
+            _hkdfLbl[0] = 0x64U
+            _hkdfLbl[1] = 0x65U
+            _hkdfLbl[2] = 0x72U
+            _hkdfLbl[3] = 0x69U
+            _hkdfLbl[4] = 0x76U
+            _hkdfLbl[5] = 0x65U
+            _hkdfLbl[6] = 0x64U
             len = 7
         } else {
-            lbl[0] = if labelKind == 2U || labelKind == 4U {
+            _hkdfLbl[0] = if labelKind == 2U || labelKind == 4U {
                 0x63U
             } else {
                 0x73U
             }
-            lbl[1] = 0x20U
-            lbl[2] = if labelKind == 2U || labelKind == 3U {
+            _hkdfLbl[1] = 0x20U
+            _hkdfLbl[2] = if labelKind == 2U || labelKind == 3U {
                 0x68U
             } else {
                 0x61U
             }
-            lbl[3] = if labelKind == 2U || labelKind == 3U {
+            _hkdfLbl[3] = if labelKind == 2U || labelKind == 3U {
                 0x73U
             } else {
                 0x70U
             }
-            lbl[4] = 0x20U
-            lbl[5] = 0x74U
-            lbl[6] = 0x72U
-            lbl[7] = 0x61U
-            lbl[8] = 0x66U
-            lbl[9] = 0x66U
-            lbl[10] = 0x69U
-            lbl[11] = 0x63U
+            _hkdfLbl[4] = 0x20U
+            _hkdfLbl[5] = 0x74U
+            _hkdfLbl[6] = 0x72U
+            _hkdfLbl[7] = 0x61U
+            _hkdfLbl[8] = 0x66U
+            _hkdfLbl[9] = 0x66U
+            _hkdfLbl[10] = 0x69U
+            _hkdfLbl[11] = 0x63U
             len = 12
         }
-        Sha256And512.HkdfExpandLabelSha256(secret, lbl, len, hash32, 32, out32, 32)
+        Sha256And512.HkdfExpandLabelSha256(secret, _hkdfLbl, len, hash32, 32, out32, 32)
     }
 
     /// Derives TLS 1.3 traffic key (16 or 32 bytes) and 12-byte IV from <paramref name="trafficSecret"/>.
@@ -998,62 +1149,36 @@ public shared class Tls13Client {
     /// @param outIv Destination 12-byte IV array.
     /// @param keyLen Symmetric key byte length (16 or 32).
     private func DeriveTrafficKeyIv(trafficSecret[]uint8, outKey[]uint8, outIv[]uint8, keyLen int32) void {
-        let empty = [1]uint8{}
-        let kLbl = [3]uint8{}
-        kLbl[0] = 0x6BU
-        kLbl[1] = 0x65U
-        kLbl[2] = 0x79U
-        let ivLbl = [2]uint8{}
-        ivLbl[0] = 0x69U
-        ivLbl[1] = 0x76U
-        Sha256And512.HkdfExpandLabelSha256(trafficSecret, kLbl, 3, empty, 0, outKey, keyLen)
-        Sha256And512.HkdfExpandLabelSha256(trafficSecret, ivLbl, 2, empty, 0, outIv, 12)
+        _hkdfKeyLbl[0] = 0x6BU
+        _hkdfKeyLbl[1] = 0x65U
+        _hkdfKeyLbl[2] = 0x79U
+        _hkdfIvLbl[0] = 0x69U
+        _hkdfIvLbl[1] = 0x76U
+        Sha256And512.HkdfExpandLabelSha256(trafficSecret, _hkdfKeyLbl, 3, _hkdfEmpty, 0, outKey, keyLen)
+        Sha256And512.HkdfExpandLabelSha256(trafficSecret, _hkdfIvLbl, 2, _hkdfEmpty, 0, outIv, 12)
     }
 
     /// Derives TLS 1.3 finished_key = HKDF-Expand-Label(baseSecret, "finished", "", 32).
     /// @param baseSecret 32-byte handshake traffic secret.
     /// @param outKey 32-byte finished MAC key.
     private func DeriveFinishedKey(baseSecret[]uint8, outKey[]uint8) void {
-        let empty = [1]uint8{}
-        let fLbl = [8]uint8{}
-        fLbl[0] = 0x66U
-        fLbl[1] = 0x69U
-        fLbl[2] = 0x6EU
-        fLbl[3] = 0x69U
-        fLbl[4] = 0x73U
-        fLbl[5] = 0x68U
-        fLbl[6] = 0x65U
-        fLbl[7] = 0x64U
-        Sha256And512.HkdfExpandLabelSha256(baseSecret, fLbl, 8, empty, 0, outKey, 32)
+        _hkdfFinLbl[0] = 0x66U
+        _hkdfFinLbl[1] = 0x69U
+        _hkdfFinLbl[2] = 0x6EU
+        _hkdfFinLbl[3] = 0x69U
+        _hkdfFinLbl[4] = 0x73U
+        _hkdfFinLbl[5] = 0x68U
+        _hkdfFinLbl[6] = 0x65U
+        _hkdfFinLbl[7] = 0x64U
+        Sha256And512.HkdfExpandLabelSha256(baseSecret, _hkdfFinLbl, 8, _hkdfEmpty, 0, outKey, 32)
     }
 
-    /// Generates 32 bytes of per-handshake entropy via SHA-256 over TSC, NIC MAC, local IP, domain tag, and monotonic counter.
+    /// Generates 32 cryptographically strong bytes from the hardware-seeded fast-key-erasure ChaCha20 CSPRNG.
     /// @param domainTag 64-bit domain separation constant.
     /// @param out32 32-byte output array.
-    private func GenerateEntropy32(domainTag uint64, out32[]uint8) void {
-        let seed = [32]uint8{}
-        let t = SipAbi.ReadTsc()
-        let c = _rngCounter
-        _rngCounter = _rngCounter + 1UL
-        let m = NetLinkManager.Mac48 ^ (uint64(IpStackState.LocalIpv4) << 16)
-        WriteU64Arr(seed, 0, t)
-        WriteU64Arr(seed, 8, domainTag)
-        WriteU64Arr(seed, 16, m)
-        WriteU64Arr(seed, 24, c)
-        Sha256And512.Sha256Array(seed, 0, 32, out32)
-    }
-
-    /// Writes a 64-bit little-endian integer into <paramref name="arr"/> at <paramref name="off"/>.
-    /// @param arr Destination byte array.
-    /// @param off Byte offset.
-    /// @param val 64-bit integer value.
-    private func WriteU64Arr(arr[]uint8, off int32, val uint64) void {
-        var i int32 = 0
-        while i < 8 {
-            arr[off + i] = uint8((val >> (i * 8)) & 0xFFUL)
-            i = i + 1
-        }
-    }
+    /// @returns True when 32 random bytes were generated from seeded hardware entropy.
+    private func GenerateEntropy32(domainTag uint64, out32[]uint8) bool ->
+    HardwareCsprng.TryFillBytes32(domainTag, out32)
 
     /// Reads a 24-bit big-endian integer from mapped memory at <paramref name="addr"/>.
     /// @param addr Source virtual address.

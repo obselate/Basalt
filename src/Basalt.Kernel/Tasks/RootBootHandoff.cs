@@ -81,9 +81,11 @@ namespace Basalt.Kernel.Tasks
             uint deviceTableOffset = (uint)sizeof(BasaltBootInfoHeader);
             uint imageTableOffset = deviceTableOffset + (activeDevCount * (uint)sizeof(BasaltBootDeviceEntry));
             ulong rawBootInfoBytes = (ulong)imageTableOffset + ((ulong)stagedImgCount * (ulong)sizeof(BasaltBootImageEntry));
-            ulong bootInfoVmoBytes = rawBootInfoBytes <= MinBootInfoVmoBytes
+            ulong platformExtOffset = (rawBootInfoBytes + 63UL) & ~63UL;
+            ulong totalBootInfoBytes = platformExtOffset + (ulong)sizeof(BasaltBootPlatformExt);
+            ulong bootInfoVmoBytes = totalBootInfoBytes <= MinBootInfoVmoBytes
                 ? MinBootInfoVmoBytes
-                : ((rawBootInfoBytes + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL));
+                : ((totalBootInfoBytes + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL));
             ulong resultVirtAddr = BootInfoVirtAddr + bootInfoVmoBytes + 0x10000UL;
 
             if (VmoStore.Create(rootTask, bootInfoVmoBytes, 0, out ulong bootInfoRootVmo) != KernelStatus.Ok ||
@@ -108,9 +110,11 @@ namespace Basalt.Kernel.Tasks
             hdr.BootFlags = (byte)((config.AutoHalt & 1u) |
                 ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
                 ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
-                ((uint)(UefiSipImageReader.ActiveBootSlot & 1u) << 3) |
+                ((UefiSipImageReader.ActiveBootSlot == 1 ? 1u : 0u) << 3) |
                 ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4) |
-                ((uint)(config.HardwareCompat & 1u) << 5));
+                ((uint)(config.HardwareCompat & 1u) << 5) |
+                ((UefiSipImageReader.ActiveBootSlot == 2 ? 1u : 0u) << 6) |
+                ((UefiSipImageReader.SlotLifecycleState == (byte)BootSlotLifecycleState.Promoting ? 1u : 0u) << 7));
             hdr.DeviceTableOffset = deviceTableOffset;
             hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;
@@ -230,7 +234,34 @@ namespace Basalt.Kernel.Tasks
             uint bootInfoGen = HandleCodec.GetGeneration(bootInfoRootVmo);
             hdr.BootInfoVmoHandle = HandleCodec.Pack(bootInfoGen, BootRoRights, ObjectKind.Vmo, bootInfoSlot);
 
-            if (VmoStore.WriteBytes(rootTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok ||
+            BasaltBootPlatformExt platformExt = default;
+            platformExt.Magic = BasaltBootPlatformExt.ExpectedMagic;
+            platformExt.StructBytes = (uint)sizeof(BasaltBootPlatformExt);
+            platformExt.EntropySourceFlags = UefiEntropyAndTime.EntropySourceFlags;
+            platformExt.BootUtcSeconds = UefiEntropyAndTime.BootUtcSeconds;
+            platformExt.BootCycleAnchor = UefiEntropyAndTime.BootCycleAnchor;
+            platformExt.UtcSourceFlags = UefiEntropyAndTime.UtcSourceFlags;
+            platformExt.CpuFeatureFlags = ArchHal.CpuCryptoFeatureFlags;
+            UefiEntropyAndTime.CopySeedToBuffer(platformExt.BootEntropySeed);
+            if (ArchHal.TryReadHardwareRandom64(out ulong freshHwSeed))
+            {
+                platformExt.BootEntropySeed[0] ^= freshHwSeed;
+                platformExt.EntropySourceFlags |= ArchHal.HardwareEntropyFlags;
+            }
+            byte* bootCfgPtr = UefiSipImageReader.GetBootCfgPtr();
+            nuint bootCfgLen = UefiSipImageReader.StagedBootCfgBytes;
+            if (bootCfgPtr != null && bootCfgLen > 0 && bootCfgLen <= PageTables.Page4K &&
+                VmoStore.Create(rootTask, PageTables.Page4K, 0, out ulong cfgVmoHandle) == KernelStatus.Ok &&
+                VmoStore.WriteBytes(rootTask, cfgVmoHandle, 0UL, bootCfgPtr, (ulong)bootCfgLen) == KernelStatus.Ok &&
+                TaskManager.TryAttenuateHandleRights(rootTask, cfgVmoHandle, ObjectKind.Vmo, BootRoRights, out ulong cfgRoHandle))
+            {
+                platformExt.BootCfgVmoHandle = cfgRoHandle;
+                platformExt.BootCfgBytes = (ulong)bootCfgLen;
+            }
+            ulong actualPlatformExtOffset = (((ulong)hdr.ImageTableOffset + ((ulong)hdr.ImageCount * (ulong)sizeof(BasaltBootImageEntry))) + 63UL) & ~63UL;
+
+            if (VmoStore.WriteBytes(rootTask, bootInfoRootVmo, actualPlatformExtOffset, (byte*)&platformExt, (ulong)sizeof(BasaltBootPlatformExt)) != KernelStatus.Ok ||
+                VmoStore.WriteBytes(rootTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok ||
                 !TaskManager.TryAttenuateHandleRights(rootTask, bootInfoRootVmo, ObjectKind.Vmo, BootRoRights, out ulong attenuatedBootInfo) ||
                 attenuatedBootInfo != hdr.BootInfoVmoHandle)
             {
@@ -357,6 +388,7 @@ namespace Basalt.Kernel.Tasks
             }
             if (cmd == 1UL)
             {
+                IommuDomainStore.DrainPendingDestroyedVmoFlushes();
                 AuditReport rep = KernelAudit.VerifyAll();
                 WriteAuditSnapshot(_persistentResultPtr, in rep);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
@@ -449,10 +481,70 @@ namespace Basalt.Kernel.Tasks
                 ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
                 return;
             }
+            if (cmd == 7UL)
+            {
+                ulong txLen = CpuNative.VolatileReadU64(_persistentResultPtr + 47);
+                if (txLen > 256UL)
+                {
+                    txLen = 256UL;
+                }
+                byte* ioBuf = ((byte*)_persistentResultPtr) + 0x400;
+                ulong rxCount = 0UL;
+                if (txLen > 0UL)
+                {
+                    ArchHal.SerialWriteAsciiBuffer(ioBuf, (int)txLen);
+                }
+                else
+                {
+                    while (rxCount < 24UL && ArchHal.TryReadSerialByte(out byte rxByte))
+                    {
+                        ioBuf[rxCount] = rxByte;
+                        rxCount++;
+                    }
+                }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, rxCount);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
+            if (cmd == 8UL)
+            {
+                ushort targetBdf = (ushort)(CpuNative.VolatileReadU64(_persistentResultPtr + 47) & 0xFFFFUL);
+                byte* ioBuf = ((byte*)_persistentResultPtr) + 0x400;
+                for (int i = 0; i < 20; i++)
+                {
+                    ioBuf[i] = 0;
+                }
+                ulong foundVirtio = 0UL;
+                for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                    if (dev != null && dev->Active != 0 && dev->Bdf == targetBdf)
+                    {
+                        if (dev->VirtioCapFlags != 0)
+                        {
+                            *(uint*)(ioBuf + 0x00) = dev->VirtioCommonOffset;
+                            *(uint*)(ioBuf + 0x04) = dev->VirtioNotifyOffset;
+                            *(uint*)(ioBuf + 0x08) = dev->VirtioNotifyMultiplier;
+                            *(uint*)(ioBuf + 0x0C) = dev->VirtioDeviceCfgOffset;
+                            ioBuf[0x10] = dev->VirtioCommonBar;
+                            ioBuf[0x11] = dev->VirtioNotifyBar;
+                            ioBuf[0x12] = dev->VirtioDeviceCfgBar;
+                            ioBuf[0x13] = dev->VirtioCapFlags;
+                            foundVirtio = 1UL;
+                        }
+                        break;
+                    }
+                }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, foundVirtio);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
             CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
         }
 
-        /// <summary>Writes a structured Ring-0 double-entry audit and hardware counter snapshot into control VMO slots 49 through 66.</summary>
+        /// <summary>Writes a structured Ring-0 double-entry audit and hardware counter snapshot into control VMO slots 49 through 67.</summary>
         /// <param name="resultPtr">Higher-half pointer to the root task control VMO page.</param>
         /// <param name="rep">Completed kernel audit report.</param>
         private static void WriteAuditSnapshot(ulong* resultPtr, in AuditReport rep)
@@ -477,6 +569,7 @@ namespace Basalt.Kernel.Tasks
             ulong hwCounters = (ArchHal.CompletedTlbIpiAcks << 32) | (ArchHal.TotalIommuHardwareFaults & 0xFFFF_FFFFUL);
             CpuNative.VolatileWriteU64(resultPtr + 65, timerCounters);
             CpuNative.VolatileWriteU64(resultPtr + 66, hwCounters);
+            CpuNative.VolatileWriteU64(resultPtr + 67, Scheduler.ReadTotalDirectHandoffs());
         }
 
         /// <summary>Creates a read-only image VMO copy inside <paramref name="rootTask"/> and appends a <see cref="BasaltBootImageEntry"/>.</summary>

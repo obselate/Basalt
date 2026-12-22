@@ -1,0 +1,10 @@
+{
+  "id": "sample.hello-app",
+  "version": "1.0.0",
+  "kind": "app",
+  "profile": "zero-gc",
+  "auto_start": false,
+  "project": "HelloApp.csproj",
+  "output_exe": "HELLOAPP.EXE",
+  "capabilities": ["storage.app"]
+}

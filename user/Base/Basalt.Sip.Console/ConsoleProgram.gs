@@ -30,8 +30,8 @@ public shared class ConsoleProgram {
     /// Virtual base address for the cacheable RAM shadow framebuffer VMO when GOP is active.
     private const ShadowFbBase uint64 = 0x0000008030000000UL
 
-    /// Maximum ASCII characters editable on one console input line.
-    private const MaxInputLen int32 = 160
+    /// Maximum ASCII characters editable on one multi-line wrapping console prompt.
+    private const MaxInputLen int32 = 512
 
     /// Maximum stored previous command lines in history.
     private const MaxHistory int32 = 32
@@ -54,8 +54,8 @@ public shared class ConsoleProgram {
     /// Active integer HiDPI scale factor (1 or 2).
     private var _scale uint32 = 1U
 
-    /// Current console input line ASCII bytes.
-    private var _inputBuf[]uint8 = [160]uint8{}
+    /// Current console input line ASCII bytes (up to 512 chars across wrapped prompt lines).
+    private var _inputBuf[]uint8 = [512]uint8{}
 
     /// Current valid byte length of <see cref="_inputBuf"/>.
     private var _inputLen int32 = 0
@@ -64,7 +64,7 @@ public shared class ConsoleProgram {
     private var _caret int32 = 0
 
     /// Stored command history ring (MaxHistory * MaxInputLen bytes).
-    private var _histBuf[]uint8 = [5120]uint8{}
+    private var _histBuf[]uint8 = [16384]uint8{}
 
     /// Valid lengths per command history slot.
     private var _histLens[]int32 = [32]int32{}
@@ -79,7 +79,7 @@ public shared class ConsoleProgram {
     private var _scrollUp int32 = 0
 
     /// Reusable scratch buffer for echoed console prompt lines.
-    private var _promptTmp[]uint8 = [192]uint8{}
+    private var _promptTmp[]uint8 = [640]uint8{}
 
     /// Reusable scratch buffer for command duration footer badges.
     private var _footTmp[]uint8 = [64]uint8{}
@@ -89,6 +89,21 @@ public shared class ConsoleProgram {
 
     /// Reusable scratch buffer for header status formatting.
     private var _hdrTmp[]uint8 = [160]uint8{}
+
+    /// Reusable VT100/ANSI escape decoder for headless and fallback UART serial console input.
+    private var _uartDecoder UartAnsiDecoder = UartAnsiDecoder()
+
+    /// Interactive built-in file pager (`file view`) and text editor (`file edit`) controller.
+    private var _editor ConsolePagerEditor = ConsolePagerEditor()
+
+    /// True once serial UART input has been observed so console output and prompt lines echo back over UART.
+    private var _uartEchoActive bool = false
+
+    /// Count of console log lines already echoed to the serial UART stream.
+    private var _uartEmittedLines int32 = 0
+
+    /// Reusable 640-byte serial echo scratch buffer.
+    private var _uartTxBuf[]uint8 = [640]uint8{}
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap channel handle in slot 0.
     /// @param childBootEp Packed bootstrap channel endpoint handle connected to Supervisor.
@@ -214,32 +229,88 @@ public shared class ConsoleProgram {
 
         let exec = CommandExecutor(ctx, bootInfoBase, 0UL, 0UL, tscHz, 0UL, 0UL)
         exec.SeedDefaultVolumeIfEmpty()
+        exec.SetHidSession(hidEp, HidRingBase)
 
         let log = ConsoleLineLog()
         let parsed = ParsedCommandLine()
         let cmdResult = ConsoleTable()
 
-        log.PushLiteral("Basalt OS  |  Shippable Base Console (No Compositor)", 0xFF38BDF8U)
-        log.PushLiteral("Grammar: <noun> <verb> [target] [key:value ...] | where | sort | select | take", 0xFF94A3B8U)
-        log.PushLiteral("Nouns: system  service  task  device  volume  file  cap  pkg  net  install", 0xFF94A3B8U)
-        log.PushLiteral(
-            "Install optional desktop or foreign runtime packages into /pkgs using: pkg install",
-            0xFF94A3B8U
-        )
-        log.PushLiteral("", 0xFFE2E8F0U)
+        log.PushLiteral("Basalt OS Base Console (type 'system status' or 'pkg list')", 0xFF94A3B8U)
+        let iommuDisabled = bootInfoBase == 0UL || SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U
+        if iommuDisabled {
+            log.PushLiteral(
+                "Notice: IOMMU disabled (RAMDisk mode, enable VT-d, AMD-Vi, or SMMUv3 for PCIe I/O)",
+                0xFFFBBF24U
+            )
+        }
 
         if _hasGop {
-            RenderAndBlit(exec, log, bootInfoBase)
+            RenderAndBlit(exec, log)
         }
 
         SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
+        if bootInfoBase != 0UL {
+            let bFlags = SipAbi.ReadU8(bootInfoBase + 0x1FUL)
+            if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U {
+                var confirmMsg = ""
+                if InstallCommandHandler.TryConfirmPendingTrialBoot(exec, out confirmMsg) {
+                    log.PushLiteral(confirmMsg, 0xFF34D399U)
+                } else {
+                    log.PushLiteral(confirmMsg, 0xFFF87171U)
+                }
+                if _hasGop {
+                    RenderAndBlit(exec, log)
+                }
+            }
+        }
+
+        _uartEmittedLines = if iommuDisabled {
+            1
+        } else {
+            log.TotalLines
+        }
+        let pollTicks = if tscHz >= 1000UL {
+            tscHz / 100UL
+        } else {
+            20000000UL
+        }
+        var probeCounter uint32 = 0U
+
         while true {
+            var dirty = false
+            let uartGot = PollUartSerialInput(ctx, tscHz, exec, log, parsed, cmdResult, ref dirty)
+
             if hidEp == 0UL {
-                var wIdx uint64 = 0UL
-                let _ = SipAbi.WaitSetWait(0UL, dirEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                probeCounter = probeCounter + 1U
+                if probeCounter >= 50U {
+                    probeCounter = 0U
+                    if ShellServiceConnector.ConnectService(
+                        dirEp,
+                        DirRingBase,
+                        InputNetworkProtocol.ServiceTagHidIn,
+                        HidRingBase,
+                        ctx.AllocReqId(),
+                        out hidEp,
+                        out hidRingVmo
+                    ) {
+                        exec.SetHidSession(hidEp, HidRingBase)
+                    }
+                }
+                if dirty {
+                    if _hasGop {
+                        RenderAndBlit(exec, log)
+                    }
+                    if _uartEchoActive {
+                        FlushUartLogAndPrompt(ctx, exec, log)
+                    }
+                }
+                if !uartGot {
+                    var wIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, pollTicks, out wIdx)
+                }
                 continue
             }
 
@@ -253,7 +324,7 @@ public shared class ConsoleProgram {
                 InputNetworkProtocol.HidOpAwaitEvents,
                 0U,
                 ctx.AllocReqId(),
-                1UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -264,24 +335,196 @@ public shared class ConsoleProgram {
                 out e2,
                 out e3
             )
-            if hSt != SipServiceProtocol.RpcOk {
-                let _ = SipAbi.ThreadYield()
-                continue
+            var hidGot = false
+            if hSt == SipServiceProtocol.RpcOk {
+                let ev0 = uint32(e0 & 0xFFFFFFFFUL)
+                let ev1 = uint32(e0 >> 32)
+                if ev0 != 0U {
+                    hidGot = true
+                    HandleKeyEvent(ev0, tscHz, exec, log, parsed, cmdResult, ref dirty)
+                }
+                if ev1 != 0U {
+                    hidGot = true
+                    HandleKeyEvent(ev1, tscHz, exec, log, parsed, cmdResult, ref dirty)
+                }
             }
-
-            var dirty = false
-            let ev0 = uint32(e0 & 0xFFFFFFFFUL)
-            let ev1 = uint32(e0 >> 32)
-            if ev0 != 0U {
-                HandleKeyEvent(ev0, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            if dirty {
+                if _hasGop {
+                    RenderAndBlit(exec, log)
+                }
+                if _uartEchoActive {
+                    FlushUartLogAndPrompt(ctx, exec, log)
+                }
             }
-            if ev1 != 0U {
-                HandleKeyEvent(ev1, tscHz, exec, log, parsed, cmdResult, ref dirty)
-            }
-            if dirty && _hasGop {
-                RenderAndBlit(exec, log, bootInfoBase)
+            if !uartGot && !hidGot {
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, pollTicks, out wIdx)
             }
         }
+    }
+
+    /// Drains non-blocking serial UART RX bytes through Supervisor's privileged `DirOpConsoleSerialIo` RPC and dispatches decoded VT100/ANSI key events.
+    /// @param ctx Active shell IPC context.
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param exec Active command executor.
+    /// @param log Console output line log.
+    /// @param parsed Reusable parsed command line buffer.
+    /// @param cmdResult Reusable command output table.
+    /// @param dirty Set true when console display or UART echo requires refresh.
+    /// @returns True when at least one UART byte was received.
+    private func PollUartSerialInput(
+        ctx ShellContext,
+        tscHz uint64,
+        exec CommandExecutor,
+        log ConsoleLineLog,
+        parsed ParsedCommandLine,
+        cmdResult ConsoleTable,
+        ref dirty bool
+    ) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpConsoleSerialIo,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            return false
+        }
+        _uartEchoActive = true
+        let count = if r0 > 24UL {
+            24UL
+        } else {
+            r0
+        }
+        var i uint64 = 0UL
+        while i < count {
+            let word = if i < 8UL {
+                r1
+            } else if i < 16UL {
+                r2
+            } else {
+                r3
+            }
+            let shift = int32((i & 7UL) * 8UL)
+            let b = uint8((word >> shift) & 0xFFUL)
+            let ev = _uartDecoder.FeedByte(b)
+            if ev != 0U {
+                HandleKeyEvent(ev, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            }
+            i = i + 1UL
+        }
+        return true
+    }
+
+    /// Emits newly appended console log lines and the current prompt line over UART when serial console echo is active.
+    /// @param ctx Active shell IPC context.
+    /// @param exec Active command executor.
+    /// @param log Console output line log.
+    private func FlushUartLogAndPrompt(ctx ShellContext, exec CommandExecutor, log ConsoleLineLog) void {
+        if log.TotalLines < _uartEmittedLines {
+            _uartEmittedLines = 0
+        }
+        if log.TotalLines - _uartEmittedLines > ConsoleLineLog.MaxLines {
+            _uartEmittedLines = log.TotalLines - ConsoleLineLog.MaxLines
+        }
+        while _uartEmittedLines < log.TotalLines {
+            let slot = _uartEmittedLines % ConsoleLineLog.MaxLines
+            let lineLen = log.Lens[slot]
+            var txLen int32 = 0
+            TextBuf.AppendSlice(_uartTxBuf, ref txLen, 250, log.Chars, slot * ConsoleLineLog.LineCols, lineLen)
+            TextBuf.AppendByte(_uartTxBuf, ref txLen, 256, 13U)
+            TextBuf.AppendByte(_uartTxBuf, ref txLen, 256, 10U)
+            SendUartTxSlice(ctx, _uartTxBuf, txLen)
+            _uartEmittedLines = _uartEmittedLines + 1
+        }
+        if _editor.IsOpen {
+            let stLen = _editor.FormatUartStatusLine(_uartTxBuf, 640)
+            SendUartTxSlice(ctx, _uartTxBuf, stLen)
+            return
+        }
+        var pLen int32 = 0
+        TextBuf.AppendByte(_uartTxBuf, ref pLen, 640, 13U)
+        AppendPromptPrefix(exec, _uartTxBuf, ref pLen, 640)
+        TextBuf.AppendSlice(_uartTxBuf, ref pLen, 640, _inputBuf, 0, _inputLen)
+        TextBuf.AppendByte(_uartTxBuf, ref pLen, 640, 27U)
+        TextBuf.AppendLiteral(_uartTxBuf, ref pLen, 640, "[K")
+        SendUartTxSlice(ctx, _uartTxBuf, pLen)
+    }
+
+    /// Transmits ASCII bytes in up-to-256-byte chunks over Supervisor's privileged `DirOpConsoleSerialIo` channel.
+    /// @param ctx Active shell IPC context.
+    /// @param buf Source ASCII buffer.
+    /// @param len Valid byte count to transmit.
+    private func SendUartTxSlice(ctx ShellContext, buf[]uint8, len int32) void {
+        if len <= 0 {
+            return
+        }
+        var off int32 = 0
+        while off < len {
+            let rem = len - off
+            let sendLen = if rem > 256 {
+                256
+            } else {
+                rem
+            }
+            var i int32 = 0
+            while i < sendLen {
+                SipAbi.WriteU8(ctx.DirRingVaddr + SipServiceProtocol.RingPathOffset + uint64(i), buf[off + i])
+                i = i + 1
+            }
+            SipAbi.MemoryFence()
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                ctx.DirEp,
+                ctx.DirRingVaddr,
+                SipServiceProtocol.DirOpConsoleSerialIo,
+                0U,
+                ctx.AllocReqId(),
+                uint64(sendLen),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            off = off + sendLen
+        }
+    }
+
+    /// Appends the formatted `<user>:<cwd> > ` or `<cwd> > ` console prompt prefix into <paramref name="dst"/>.
+    /// @param exec Active command executor.
+    /// @param dst Destination ASCII buffer.
+    /// @param len Current length updated in place.
+    /// @param cap Maximum capacity of <paramref name="dst"/>.
+    private func AppendPromptPrefix(exec CommandExecutor, dst[]uint8, ref len int32, cap int32) void {
+        if !TextBuf.EqualsIgnoreCase(exec.CurrentUser, 0, exec.CurrentUserLen, "default") && exec.CurrentUserLen > 0 {
+            TextBuf.AppendSlice(dst, ref len, cap, exec.CurrentUser, 0, exec.CurrentUserLen)
+            TextBuf.AppendByte(dst, ref len, cap, 58U)
+        }
+        TextBuf.AppendSlice(dst, ref len, cap, exec.CwdPath, 0, exec.CwdPathLen)
+        TextBuf.AppendLiteral(dst, ref len, cap, " > ")
     }
 
     /// Processes one packed USB HID key event (low 16 bits key code, high 16 bits modifier bitmask).
@@ -301,6 +544,24 @@ public shared class ConsoleProgram {
         cmdResult ConsoleTable,
         ref dirty bool
     ) void {
+        if InputNetworkProtocol.IsHidKeyRelease(packedEvent) {
+            return
+        }
+        let preCode = packedEvent & 0xFFFFU
+        if preCode == InputNetworkProtocol.KeySuper || preCode == InputNetworkProtocol.KeyAlt {
+            return
+        }
+        if _editor.IsOpen {
+            if !_editor.HandleKeyEvent(packedEvent, exec, ref dirty) {
+                if _editor.StatusLen > 0 {
+                    log.PushSlice(_editor.StatusMsg, 0, _editor.StatusLen, 0xFF94A3B8U)
+                }
+                _scrollUp = 0
+                dirty = true
+            }
+            return
+        }
+
         let code = packedEvent & 0xFFFFU
         let mods = packedEvent >> 16
         let ctrlHeld = (mods & InputNetworkProtocol.ModCtrl) != 0U
@@ -315,15 +576,15 @@ public shared class ConsoleProgram {
             _inputLen = 0
             _caret = 0
             _histCursor = -1
+            _scrollUp = 0
             dirty = true
             return
         }
 
         if code == 10U || code == 13U {
             var pLen int32 = 0
-            TextBuf.AppendSlice(_promptTmp, ref pLen, 192, exec.CwdPath, 0, exec.CwdPathLen)
-            TextBuf.AppendLiteral(_promptTmp, ref pLen, 192, " > ")
-            TextBuf.AppendSlice(_promptTmp, ref pLen, 192, _inputBuf, 0, _inputLen)
+            AppendPromptPrefix(exec, _promptTmp, ref pLen, 640)
+            TextBuf.AppendSlice(_promptTmp, ref pLen, 640, _inputBuf, 0, _inputLen)
             log.PushSlice(_promptTmp, 0, pLen, 0xFF7DD3FCU)
 
             if _inputLen > 0 {
@@ -338,6 +599,10 @@ public shared class ConsoleProgram {
                 }
                 if exec.ClearRequested {
                     log.Clear()
+                } else if exec.InteractiveMode != ConsolePagerEditor.ModeNone {
+                    if !_editor.Open(exec, exec.InteractiveMode, exec.InteractivePath, exec.InteractivePathLen) {
+                        log.PushLiteral("Failed to open interactive pager/editor for target file", 0xFFF87171U)
+                    }
                 } else if cmdResult.Kind != ConsoleTable.KindEmpty {
                     log.AppendResult(cmdResult)
                     var fLen int32 = 0
@@ -374,7 +639,7 @@ public shared class ConsoleProgram {
         }
 
         if code == 9U {
-            let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
+            let sLen = CommandCompleter.SuggestSuffixWithMode(_inputBuf, _inputLen, exec.CompEp != 0UL, _sugTmp, 32)
             if sLen > 0 {
                 var i int32 = 0
                 while i < sLen && _inputLen < MaxInputLen {
@@ -383,6 +648,7 @@ public shared class ConsoleProgram {
                     i = i + 1
                 }
                 _caret = _inputLen
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -397,6 +663,7 @@ public shared class ConsoleProgram {
                 }
                 _inputLen = _inputLen - 1
                 _caret = _caret - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -410,6 +677,7 @@ public shared class ConsoleProgram {
                     i = i + 1
                 }
                 _inputLen = _inputLen - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -418,6 +686,7 @@ public shared class ConsoleProgram {
         if code == InputNetworkProtocol.KeyLeft {
             if _caret > 0 {
                 _caret = _caret - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -425,17 +694,20 @@ public shared class ConsoleProgram {
         if code == InputNetworkProtocol.KeyRight {
             if _caret < _inputLen {
                 _caret = _caret + 1
+                _scrollUp = 0
                 dirty = true
             }
             return
         }
         if code == InputNetworkProtocol.KeyHome {
             _caret = 0
+            _scrollUp = 0
             dirty = true
             return
         }
         if code == InputNetworkProtocol.KeyEnd {
             _caret = _inputLen
+            _scrollUp = 0
             dirty = true
             return
         }
@@ -467,6 +739,7 @@ public shared class ConsoleProgram {
                 if _histCursor + 1 < avail {
                     _histCursor = _histCursor + 1
                     LoadHistoryOffset(_histCursor)
+                    _scrollUp = 0
                     dirty = true
                 }
             }
@@ -476,11 +749,13 @@ public shared class ConsoleProgram {
             if _histCursor > 0 {
                 _histCursor = _histCursor - 1
                 LoadHistoryOffset(_histCursor)
+                _scrollUp = 0
                 dirty = true
             } else if _histCursor == 0 {
                 _histCursor = -1
                 _inputLen = 0
                 _caret = 0
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -496,6 +771,7 @@ public shared class ConsoleProgram {
             _inputLen = _inputLen + 1
             _caret = _caret + 1
             _histCursor = -1
+            _scrollUp = 0
             dirty = true
         }
     }
@@ -539,86 +815,100 @@ public shared class ConsoleProgram {
         _caret = cLen
     }
 
-    /// Renders the header bar, scrollable log, and prompt into the shadow VMO and blits to the UEFI GOP framebuffer.
-    /// @param exec Active command executor supplying cwd and telemetry.
+    /// Renders the minimal `BASALT` header, scrollable log, and inline prompt immediately following output into the shadow VMO and blits to the UEFI GOP framebuffer.
+    /// @param exec Active command executor supplying cwd and prompt identity.
     /// @param log Console output line log.
-    /// @param bootInfoBase Mapped read-only BasaltBootInfo v1 address, or 0.
-    private func RenderAndBlit(exec CommandExecutor, log ConsoleLineLog, bootInfoBase uint64) void {
-        let headerH = 34U * _scale
-        let promptH = 36U * _scale
+    private func RenderAndBlit(exec CommandExecutor, log ConsoleLineLog) void {
+        if _editor.IsOpen {
+            _editor.RenderGop(ShadowFbBase, _fbW, _fbH, _scale)
+            BlitShadowToGop()
+            return
+        }
+
+        let headerH = 28U * _scale
         let padX = 12U * _scale
         let lineH = 20U * _scale
+        let glyphW = DesktopFont.GlyphWidth * _scale
+        let maxCols = int32((_fbW - (padX * 2U)) / glyphW)
+        let safeCols = if maxCols > 16 {
+            maxCols
+        } else {
+            16
+        }
 
         DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, _fbH, 0xFF090F1AU)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, headerH, 0xFF111827U)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, headerH, 0xFF0B1120U)
         DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, headerH - _scale, _fbW, _scale, 0xFF334155U)
 
         var hLen int32 = 0
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "BASALT OS BASE")
-        if bootInfoBase != 0UL {
-            let cpus = SipAbi.ReadU32(bootInfoBase + 0x38UL)
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  CPUs: ")
-            TextBuf.AppendU64(_hdrTmp, ref hLen, 160, uint64(cpus))
-        }
-        if exec.CachedTotalFrames > 0UL {
-            let usedFrames = if exec.CachedTotalFrames >= exec.CachedFreeFrames {
-                exec.CachedTotalFrames - exec.CachedFreeFrames
-            } else {
-                0UL
-            }
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  Mem: ")
-            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, usedFrames * 4096UL)
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, " / ")
-            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, exec.CachedTotalFrames * 4096UL)
-        }
-        let maxCols = int32((_fbW - (padX * 2U)) / (DesktopFont.GlyphWidth * _scale))
+        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "BASALT")
         let _ = DesktopFont.DrawBuf(
             ShadowFbBase,
             _fbW,
             _fbH,
             padX,
-            9U * _scale,
+            6U * _scale,
             _hdrTmp,
             0,
             hLen,
             _scale,
             0xFF38BDF8U,
-            maxCols
+            safeCols
         )
 
-        let promptY = if _fbH > promptH {
-            _fbH - promptH
-        } else {
-            headerH
-        }
-        let logTop = headerH + (8U * _scale)
-        let logAreaH = if promptY > logTop + (4U * _scale) {
-            promptY - logTop - (4U * _scale)
+        let bodyTop = headerH + (8U * _scale)
+        let bodyH = if _fbH > bodyTop + (8U * _scale) {
+            _fbH - bodyTop - (8U * _scale)
         } else {
             lineH
         }
-        let visLines = int32(logAreaH / lineH)
+        var visLines = int32(bodyH / lineH)
+        if visLines < 1 {
+            visLines = 1
+        }
+
+        var prefixLen int32 = 0
+        AppendPromptPrefix(exec, _promptTmp, ref prefixLen, 640)
+        let sLen = CommandCompleter.SuggestSuffixWithMode(_inputBuf, _inputLen, exec.CompEp != 0UL, _sugTmp, 32)
+        let totalPromptChars = prefixLen + _inputLen + sLen + 1
+        var promptRows = (totalPromptChars + safeCols - 1) / safeCols
+        if promptRows < 1 {
+            promptRows = 1
+        }
+        if promptRows > 4 {
+            promptRows = 4
+        }
 
         let total = log.Count()
-        var endLine = total - _scrollUp
-        if endLine < 0 {
-            endLine = 0
-        }
-        var startLine = endLine - visLines
-        if startLine < 0 {
-            startLine = 0
-        }
-
         let oldestAbs = if log.TotalLines > ConsoleLineLog.MaxLines {
             log.TotalLines - ConsoleLineLog.MaxLines
         } else {
             0
         }
+
+        var endLine = total - _scrollUp
+        if endLine < 0 {
+            endLine = 0
+        }
+        let maxLogRows = if _scrollUp == 0 {
+            if visLines > promptRows {
+                visLines - promptRows
+            } else {
+                0
+            }
+        } else {
+            visLines
+        }
+        var startLine = endLine - maxLogRows
+        if startLine < 0 {
+            startLine = 0
+        }
+
         var row int32 = 0
         var idx = startLine
-        while idx < endLine && row < visLines {
+        while idx < endLine && row < maxLogRows {
             let slot = (oldestAbs + idx) % ConsoleLineLog.MaxLines
-            let py = logTop + (uint32(row) * lineH)
+            let py = bodyTop + (uint32(row) * lineH)
             let _ = DesktopFont.DrawBuf(
                 ShadowFbBase,
                 _fbW,
@@ -630,54 +920,80 @@ public shared class ConsoleProgram {
                 log.Lens[slot],
                 _scale,
                 log.Colors[slot],
-                maxCols
+                safeCols
             )
             idx = idx + 1
             row = row + 1
         }
 
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, promptH, 0xFF111827U)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, _scale, 0xFF334155U)
-
-        let py = promptY + (9U * _scale)
-        let glyphW = DesktopFont.GlyphWidth * _scale
-        let pDrawn = DesktopFont.DrawBuf(
-            ShadowFbBase,
-            _fbW,
-            _fbH,
-            padX,
-            py,
-            exec.CwdPath,
-            0,
-            exec.CwdPathLen,
-            _scale,
-            0xFF38BDF8U,
-            24
-        )
-        var x = padX + (uint32(pDrawn) * glyphW)
-        x = DesktopFont.DrawLiteral(ShadowFbBase, _fbW, _fbH, x, py, " > ", _scale, 0xFF64748BU)
-
-        let inDrawn = DesktopFont.DrawBuf(
-            ShadowFbBase,
-            _fbW,
-            _fbH,
-            x,
-            py,
-            _inputBuf,
-            0,
-            _inputLen,
-            _scale,
-            0xFFF8FAFCU,
-            maxCols
-        )
-        let caretX = x + (uint32(_caret) * glyphW)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, caretX, py, 2U * _scale, 16U * _scale, 0xFF38BDF8U)
-
-        let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
-        if sLen > 0 {
-            let sugX = x + (uint32(inDrawn) * glyphW)
-            let _ = DesktopFont.DrawBuf(ShadowFbBase, _fbW, _fbH, sugX, py, _sugTmp, 0, sLen, _scale, 0xFF475569U, 32)
+        if _scrollUp > 0 {
+            BlitShadowToGop()
+            return
         }
+
+        var fullLen = prefixLen
+        TextBuf.AppendSlice(_promptTmp, ref fullLen, 640, _inputBuf, 0, _inputLen)
+        let inputEndPos = fullLen
+        TextBuf.AppendSlice(_promptTmp, ref fullLen, 640, _sugTmp, 0, sLen)
+
+        let promptBaseY = bodyTop + (uint32(row) * lineH)
+        var pRow int32 = 0
+        while pRow < promptRows {
+            let rowStart = pRow * safeCols
+            if rowStart >= fullLen {
+                break
+            }
+            var rowEnd = rowStart + safeCols
+            if rowEnd > fullLen {
+                rowEnd = fullLen
+            }
+            let py = promptBaseY + (uint32(pRow) * lineH)
+            var col = rowStart
+            while col < rowEnd {
+                var segEnd = rowEnd
+                var segColor uint32 = 0xFFF8FAFCU
+                if col < prefixLen {
+                    if segEnd > prefixLen {
+                        segEnd = prefixLen
+                    }
+                    segColor = 0xFF38BDF8U
+                } else if col < inputEndPos {
+                    if segEnd > inputEndPos {
+                        segEnd = inputEndPos
+                    }
+                    segColor = 0xFFF8FAFCU
+                } else {
+                    segColor = 0xFF475569U
+                }
+                let segX = padX + (uint32(col - rowStart) * glyphW)
+                let _ = DesktopFont.DrawBuf(
+                    ShadowFbBase,
+                    _fbW,
+                    _fbH,
+                    segX,
+                    py,
+                    _promptTmp,
+                    col,
+                    segEnd - col,
+                    _scale,
+                    segColor,
+                    segEnd - col
+                )
+                col = segEnd
+            }
+            pRow = pRow + 1
+        }
+
+        let absCaret = prefixLen + _caret
+        var caretRow = absCaret / safeCols
+        var caretCol = absCaret % safeCols
+        if caretRow >= promptRows {
+            caretRow = promptRows - 1
+            caretCol = safeCols - 1
+        }
+        let caretX = padX + (uint32(caretCol) * glyphW)
+        let caretY = promptBaseY + (uint32(caretRow) * lineH)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, caretX, caretY, 2U * _scale, 16U * _scale, 0xFF38BDF8U)
 
         BlitShadowToGop()
     }

@@ -10,7 +10,7 @@ namespace Basalt.Sip.Runtime
         /// <summary>Magic sentinel identifying live (0x53495048) vs freed (0x46524545) heap blocks.</summary>
         internal uint Magic;
 
-        /// <summary>Segregated size class index (0..7), 0xFE for medium arena blocks, or 0xFF for dedicated large VMOs.</summary>
+        /// <summary>Segregated size class index (0..11), or 0xFF for dedicated large VMOs.</summary>
         internal uint SizeClass;
 
         /// <summary>Total allocation size in bytes including this 16-byte header.</summary>
@@ -31,12 +31,23 @@ namespace Basalt.Sip.Runtime
         internal HeapBlockHeader Common;
     }
 
-    /// <summary>Static array storage for segregated free-list head pointers across 8 power-of-two size classes.</summary>
+    /// <summary>Static array storage for segregated free-list head pointers across 12 power-of-two size classes.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct FreeListHeads8
+    internal unsafe struct FreeListHeads12
     {
-        /// <summary>Raw pointer slots indexed by size class 0..7 (32 to 4096 bytes).</summary>
-        internal fixed ulong Heads[8];
+        /// <summary>Raw pointer slots indexed by size class 0..11 (32 to 65536 bytes).</summary>
+        internal fixed ulong Heads[12];
+    }
+
+    /// <summary>Free virtual address interval entry tracked in the 4 KB large-VMO VA reuse table.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LargeVaFreeEntry
+    {
+        /// <summary>Page-aligned starting virtual address of the free interval.</summary>
+        internal ulong Base;
+
+        /// <summary>Page-aligned byte length of the free interval.</summary>
+        internal ulong Length;
     }
 
     /// <summary>VMO-backed per-SIP arena and segregated free-list allocator with zero background GC threads and O(1) task-restart reclamation.</summary>
@@ -48,11 +59,14 @@ namespace Basalt.Sip.Runtime
         /// <summary>Magic tag marking a recycled or freed heap block.</summary>
         private const uint FreeMagic = 0x4652_4545u;
 
-        /// <summary>Size class code for medium (4 KB..64 KB) bump-allocated blocks.</summary>
-        private const uint ClassMedium = 0xFEu;
+        /// <summary>Number of segregated power-of-two size classes (32..65536 bytes).</summary>
+        private const int SegregatedClassCount = 12;
 
         /// <summary>Size class code for large (&gt; 64 KB) dedicated-VMO blocks.</summary>
         private const uint ClassLargeVmo = 0xFFu;
+
+        /// <summary>Maximum number of coalesced free VA intervals stored in the 4 KB large-VMO metadata page.</summary>
+        private const int MaxLargeFreeEntries = 256;
 
         /// <summary>Virtual base address reserved for 256 KB per-SIP heap VMO segments.</summary>
         private const ulong SegmentArenaBase = 0x0000_0040_0000_0000UL;
@@ -60,11 +74,17 @@ namespace Basalt.Sip.Runtime
         /// <summary>Byte size of each lazily mapped heap VMO segment (256 KB = 64 pages).</summary>
         private const ulong SegmentBytes = 256UL * 1024UL;
 
-        /// <summary>Maximum number of 256 KB segments per SIP (64 MB total).</summary>
-        private const ulong MaxSegments = 256UL;
+        /// <summary>Maximum number of lazily mapped 256 KB segments per SIP matching the 16 GB arena (0x40_0000_0000..0x44_0000_0000).</summary>
+        private const ulong MaxSegments = 65536UL;
+
+        /// <summary>Virtual base address reserved for the 4 KB large-VMO free-interval metadata page.</summary>
+        private const ulong LargeMetaBase = 0x0000_0044_0000_0000UL;
 
         /// <summary>Virtual base address reserved for large (&gt; 64 KB) dedicated-VMO heap blocks.</summary>
-        private const ulong LargeArenaBase = 0x0000_0044_0000_0000UL;
+        private const ulong LargeArenaBase = 0x0000_0044_0000_1000UL;
+
+        /// <summary>Exclusive upper virtual address bound of the large dedicated-VMO heap arena (16 GB).</summary>
+        private const ulong LargeArenaLimit = 0x0000_0048_0000_0000UL;
 
         /// <summary>Standard 4 KB page size.</summary>
         private const ulong Page4K = 4096UL;
@@ -84,11 +104,17 @@ namespace Basalt.Sip.Runtime
         /// <summary>Next virtual address for large (&gt; 64 KB) dedicated VMO mappings.</summary>
         private static ulong _largeCursor;
 
+        /// <summary>Mapped virtual base address of the 4 KB large-VMO free-interval table, or 0 until initialized.</summary>
+        private static ulong _largeFreeTable;
+
+        /// <summary>Number of active sorted entries inside <see cref="_largeFreeTable"/>.</summary>
+        private static int _largeFreeCount;
+
         /// <summary>Current live allocated bytes tracked across active heap blocks.</summary>
         private static ulong _liveBytes;
 
-        /// <summary>Segregated free-list heads for block sizes 32, 64, 128, 256, 512, 1024, 2048, and 4096 bytes.</summary>
-        private static FreeListHeads8 _freeLists;
+        /// <summary>Segregated free-list heads for power-of-two block sizes 32 through 65536 bytes.</summary>
+        private static FreeListHeads12 _freeLists;
 
         /// <summary>Direct P/Invoke to the Ring-3 6-argument capability syscall stub in sip_abi.S.</summary>
         /// <param name="callId">Capability syscall identifier (0..14).</param>
@@ -175,10 +201,12 @@ namespace Basalt.Sip.Runtime
             _bumpCursor = 0UL;
             _bumpLimit = 0UL;
             _largeCursor = LargeArenaBase;
+            _largeFreeTable = 0UL;
+            _largeFreeCount = 0;
             _liveBytes = 0UL;
-            fixed (FreeListHeads8* fl = &_freeLists)
+            fixed (FreeListHeads12* fl = &_freeLists)
             {
-                for (int i = 0; i < 8; i++)
+                for (int i = 0; i < SegregatedClassCount; i++)
                 {
                     fl->Heads[i] = 0UL;
                 }
@@ -203,14 +231,10 @@ namespace Basalt.Sip.Runtime
 
             AcquireLock();
             byte* result;
-            if (totalNeeded <= 4096UL)
+            if (totalNeeded <= 65536UL)
             {
                 uint sizeClass = SelectSizeClass(totalNeeded, out ulong classBytes);
                 result = AllocFromSizeClassLocked(sizeClass, classBytes);
-            }
-            else if (totalNeeded <= 65536UL)
-            {
-                result = AllocMediumLocked(totalNeeded);
             }
             else
             {
@@ -254,9 +278,9 @@ namespace Basalt.Sip.Runtime
                 _liveBytes = 0UL;
             }
 
-            if (sizeClass < 8u)
+            if (sizeClass < (uint)SegregatedClassCount)
             {
-                fixed (FreeListHeads8* fl = &_freeLists)
+                fixed (FreeListHeads12* fl = &_freeLists)
                 {
                     *(ulong*)ptr = fl->Heads[sizeClass];
                     fl->Heads[sizeClass] = addr;
@@ -271,6 +295,7 @@ namespace Basalt.Sip.Runtime
                 {
                     Syscall6(1UL, 0UL, vmo, vaddr, 0UL, blockSize, 0UL, out _, out _);
                     Syscall6(3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                    ReleaseLargeVaIntervalLocked(vaddr, blockSize);
                 }
             }
 
@@ -293,15 +318,15 @@ namespace Basalt.Sip.Runtime
             return _segmentCount;
         }
 
-        /// <summary>Maps a requested total block size onto segregated size class 0..7 (32..4096 bytes).</summary>
+        /// <summary>Maps a requested total block size onto segregated size class 0..11 (32..65536 bytes).</summary>
         /// <param name="totalBytes">Total size including the 16-byte header.</param>
         /// <param name="classBytes">Receives the exact power-of-two class byte size.</param>
-        /// <returns>Zero-based size class index (0..7).</returns>
+        /// <returns>Zero-based size class index (0..11).</returns>
         private static uint SelectSizeClass(ulong totalBytes, out ulong classBytes)
         {
             ulong size = 32UL;
             uint cls = 0u;
-            while (size < totalBytes && cls < 7u)
+            while (size < totalBytes && cls < (uint)(SegregatedClassCount - 1))
             {
                 size <<= 1;
                 cls++;
@@ -311,12 +336,12 @@ namespace Basalt.Sip.Runtime
         }
 
         /// <summary>Allocates a zeroed block from segregated size class <paramref name="sizeClass"/> while holding <see cref="_heapLock"/>.</summary>
-        /// <param name="sizeClass">Size class index (0..7).</param>
+        /// <param name="sizeClass">Size class index (0..11).</param>
         /// <param name="classBytes">Exact byte size of the class including 16-byte header.</param>
         /// <returns>Zeroed payload pointer, or null on OOM.</returns>
         private static byte* AllocFromSizeClassLocked(uint sizeClass, ulong classBytes)
         {
-            fixed (FreeListHeads8* fl = &_freeLists)
+            fixed (FreeListHeads12* fl = &_freeLists)
             {
                 ulong head = fl->Heads[sizeClass];
                 if (head != 0UL)
@@ -345,22 +370,145 @@ namespace Basalt.Sip.Runtime
             return (byte*)(blockBase + (ulong)sizeof(HeapBlockHeader));
         }
 
-        /// <summary>Allocates a medium (4 KB..64 KB) zeroed block from the active 256 KB segment while holding <see cref="_heapLock"/>.</summary>
-        /// <param name="totalBytes">Total 8-byte-aligned size including 16-byte header.</param>
-        /// <returns>Zeroed payload pointer, or null on OOM.</returns>
-        private static byte* AllocMediumLocked(ulong totalBytes)
+        /// <summary>Maps the 4 KB large-VMO free-interval metadata page lazily while holding <see cref="_heapLock"/>.</summary>
+        /// <returns>True when <see cref="_largeFreeTable"/> is mapped and ready.</returns>
+        private static bool EnsureLargeFreeTableLocked()
         {
-            ulong blockBase = BumpAllocLocked(totalBytes);
-            if (blockBase == 0UL)
+            if (_largeFreeTable != 0UL)
             {
-                return null;
+                return true;
             }
-            HeapBlockHeader* hdr = (HeapBlockHeader*)blockBase;
-            hdr->Magic = LiveMagic;
-            hdr->SizeClass = ClassMedium;
-            hdr->BlockSize = totalBytes;
-            _liveBytes += totalBytes;
-            return (byte*)(blockBase + (ulong)sizeof(HeapBlockHeader));
+            if (Syscall6(0UL, Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, out ulong vmoHandle, out _) != 0L || vmoHandle == 0UL)
+            {
+                return false;
+            }
+            if (Syscall6(1UL, 0UL, vmoHandle, LargeMetaBase, 0UL, Page4K, 3UL, out ulong mapped, out _) != 0L)
+            {
+                Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                return false;
+            }
+            _largeFreeTable = mapped;
+            _largeFreeCount = 0;
+            return true;
+        }
+
+        /// <summary>Reserves a page-aligned virtual address window from the coalesced free-interval table or tail cursor.</summary>
+        /// <param name="vmoBytes">Page-aligned byte length required.</param>
+        /// <returns>Reserved virtual base address, or 0 when the 16 GB arena is exhausted.</returns>
+        private static ulong ReserveLargeVaIntervalLocked(ulong vmoBytes)
+        {
+            if (_largeFreeTable != 0UL && _largeFreeCount > 0)
+            {
+                LargeVaFreeEntry* entries = (LargeVaFreeEntry*)_largeFreeTable;
+                for (int i = 0; i < _largeFreeCount; i++)
+                {
+                    if (entries[i].Length >= vmoBytes)
+                    {
+                        ulong baseVa = entries[i].Base;
+                        if (entries[i].Length == vmoBytes)
+                        {
+                            _largeFreeCount--;
+                            for (int j = i; j < _largeFreeCount; j++)
+                            {
+                                entries[j] = entries[j + 1];
+                            }
+                        }
+                        else
+                        {
+                            entries[i].Base += vmoBytes;
+                            entries[i].Length -= vmoBytes;
+                        }
+                        return baseVa;
+                    }
+                }
+            }
+
+            ulong targetVaddr = _largeCursor;
+            if (targetVaddr < LargeArenaBase || vmoBytes > (LargeArenaLimit - targetVaddr))
+            {
+                return 0UL;
+            }
+            _largeCursor = targetVaddr + vmoBytes;
+            return targetVaddr;
+        }
+
+        /// <summary>Returns an unmapped large-VMO virtual address range to the tail cursor or coalesced free-interval table.</summary>
+        /// <param name="baseVa">Page-aligned starting virtual address.</param>
+        /// <param name="length">Page-aligned byte length released.</param>
+        private static void ReleaseLargeVaIntervalLocked(ulong baseVa, ulong length)
+        {
+            if (baseVa < LargeArenaBase || length == 0UL || baseVa > LargeArenaLimit || length > (LargeArenaLimit - baseVa))
+            {
+                return;
+            }
+            if ((baseVa + length) == _largeCursor)
+            {
+                _largeCursor = baseVa;
+                if (_largeFreeTable != 0UL)
+                {
+                    LargeVaFreeEntry* tailEntries = (LargeVaFreeEntry*)_largeFreeTable;
+                    while (_largeFreeCount > 0)
+                    {
+                        int last = _largeFreeCount - 1;
+                        if ((tailEntries[last].Base + tailEntries[last].Length) == _largeCursor)
+                        {
+                            _largeCursor = tailEntries[last].Base;
+                            _largeFreeCount--;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+            if (!EnsureLargeFreeTableLocked())
+            {
+                return;
+            }
+
+            LargeVaFreeEntry* entries = (LargeVaFreeEntry*)_largeFreeTable;
+            int idx = 0;
+            while (idx < _largeFreeCount && entries[idx].Base < baseVa)
+            {
+                idx++;
+            }
+
+            bool mergePrev = idx > 0 && (entries[idx - 1].Base + entries[idx - 1].Length) == baseVa;
+            bool mergeNext = idx < _largeFreeCount && (baseVa + length) == entries[idx].Base;
+            if (mergePrev && mergeNext)
+            {
+                entries[idx - 1].Length += length + entries[idx].Length;
+                _largeFreeCount--;
+                for (int j = idx; j < _largeFreeCount; j++)
+                {
+                    entries[j] = entries[j + 1];
+                }
+                return;
+            }
+            if (mergePrev)
+            {
+                entries[idx - 1].Length += length;
+                return;
+            }
+            if (mergeNext)
+            {
+                entries[idx].Base = baseVa;
+                entries[idx].Length += length;
+                return;
+            }
+            if (_largeFreeCount >= MaxLargeFreeEntries)
+            {
+                return;
+            }
+            for (int j = _largeFreeCount; j > idx; j--)
+            {
+                entries[j] = entries[j - 1];
+            }
+            entries[idx].Base = baseVa;
+            entries[idx].Length = length;
+            _largeFreeCount++;
         }
 
         /// <summary>Allocates a large (&gt; 64 KB) zeroed block backed by a dedicated VMO while holding <see cref="_heapLock"/>.</summary>
@@ -375,19 +523,25 @@ namespace Basalt.Sip.Runtime
                 return null;
             }
 
-            if (Syscall6(0UL, vmoBytes, 0UL, 0UL, 0UL, 0UL, 0UL, out ulong vmoHandle, out _) != 0L || vmoHandle == 0UL)
+            ulong targetVaddr = ReserveLargeVaIntervalLocked(vmoBytes);
+            if (targetVaddr == 0UL)
             {
                 return null;
             }
 
-            ulong targetVaddr = _largeCursor;
+            if (Syscall6(0UL, vmoBytes, 0UL, 0UL, 0UL, 0UL, 0UL, out ulong vmoHandle, out _) != 0L || vmoHandle == 0UL)
+            {
+                ReleaseLargeVaIntervalLocked(targetVaddr, vmoBytes);
+                return null;
+            }
+
             if (Syscall6(1UL, 0UL, vmoHandle, targetVaddr, 0UL, vmoBytes, 3UL, out ulong mappedVaddr, out _) != 0L)
             {
                 Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                ReleaseLargeVaIntervalLocked(targetVaddr, vmoBytes);
                 return null;
             }
 
-            _largeCursor = targetVaddr + vmoBytes;
             LargeBlockHeader* lhdr = (LargeBlockHeader*)mappedVaddr;
             lhdr->VmoHandle = vmoHandle;
             lhdr->Reserved = 0UL;

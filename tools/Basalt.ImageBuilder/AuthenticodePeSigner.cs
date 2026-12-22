@@ -77,8 +77,27 @@ namespace Basalt.ImageBuilder
         /// <summary>Cached deterministic Key Exchange Key (KEK) RSA-2048 parameters.</summary>
         private static readonly RSAParameters KekKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-KEK-2026-v1");
 
-        /// <summary>Cached deterministic Release Signature Database (DB) RSA-2048 parameters.</summary>
-        private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+        /// <summary>Cached deterministic development Release Signature Database (DB) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters DevDbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+
+        /// <summary>Cached deterministic development self-signed X.509v3 DER certificate for DB signing.</summary>
+        private static readonly byte[] DevDbCertDer = BuildX509CertDer(
+            "Basalt OS Release DB 2026",
+            "Basalt OS Release DB 2026",
+            0x20260003UL,
+            DevDbKey,
+            DevDbKey,
+            isCa: false,
+            codeSigning: true);
+
+        /// <summary>Active DB RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        private static RSAParameters DbKey = DevDbKey;
+
+        /// <summary>Active DB X.509v3 DER certificate (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        public static byte[] DbCertDer = DevDbCertDer;
+
+        /// <summary>When true, <see cref="SignPeFileInPlace"/> leaves PE32+ outputs deterministically unsigned for external signing.</summary>
+        private static bool _unsignedOnly;
 
         /// <summary>Cached deterministic self-signed X.509v3 DER certificate for PK.</summary>
         public static readonly byte[] PkCertDer = BuildX509CertDer(
@@ -100,17 +119,41 @@ namespace Basalt.ImageBuilder
             isCa: true,
             codeSigning: false);
 
-        /// <summary>Cached deterministic self-signed X.509v3 DER certificate for DB release signing.</summary>
-        public static readonly byte[] DbCertDer = BuildX509CertDer(
-            "Basalt OS Release DB 2026",
-            "Basalt OS Release DB 2026",
-            0x20260003UL,
-            DbKey,
-            DbKey,
-            isCa: false,
-            codeSigning: true);
+        /// <summary>Replaces the active DB RSA-2048 signing key and DER certificate with validated external release credentials.</summary>
+        /// <param name="dbKey">External 2048-bit RSA private key parameters.</param>
+        /// <param name="dbCertDer">Matching X.509v3 DER certificate bytes.</param>
+        internal static void SetActiveDbSigningKey(RSAParameters dbKey, byte[] dbCertDer)
+        {
+            DbKey = dbKey;
+            DbCertDer = (byte[])dbCertDer.Clone();
+        }
 
-        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the Basalt OS Release DB key.</summary>
+        /// <summary>Enables or disables unsigned-only PE output mode.</summary>
+        /// <param name="unsignedOnly">True to skip in-place Authenticode signing.</param>
+        internal static void SetUnsignedOnly(bool unsignedOnly)
+        {
+            _unsignedOnly = unsignedOnly;
+        }
+
+        /// <summary>Restores the deterministic development DB key and certificate.</summary>
+        internal static void ResetToDevSigning()
+        {
+            DbKey = DevDbKey;
+            DbCertDer = DevDbCertDer;
+            _unsignedOnly = false;
+        }
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the deterministic development DB key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDevDbPublicModulus256()
+        {
+            byte[] copy = new byte[256];
+            byte[] src = DevDbKey.Modulus ?? throw new InvalidOperationException("Missing development DB RSA modulus");
+            Buffer.BlockCopy(src, 0, copy, 256 - src.Length, src.Length);
+            return copy;
+        }
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the active Basalt OS DB key.</summary>
         /// <returns>256-byte big-endian modulus array.</returns>
         public static byte[] GetDbPublicModulus256()
         {
@@ -120,10 +163,27 @@ namespace Basalt.ImageBuilder
             return copy;
         }
 
-        /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature.</summary>
+        /// <summary>Signs raw bytes using RSASSA-PKCS1-v1_5 with SHA-256 and the active DB signing key.</summary>
+        /// <param name="data">Exact payload bytes to sign.</param>
+        /// <returns>256-byte RSA-2048 signature.</returns>
+        public static byte[] SignSha256Pkcs1v15(byte[] data)
+        {
+            if (_unsignedOnly)
+            {
+                throw new InvalidOperationException("Cannot sign payload while --unsigned-only mode is active");
+            }
+            using RSA rsa = RSA.Create(DbKey);
+            return rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+
+        /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature unless unsigned-only mode is active.</summary>
         /// <param name="pePath">Absolute path to the PE32+ image to sign.</param>
         public static void SignPeFileInPlace(string pePath)
         {
+            if (_unsignedOnly)
+            {
+                return;
+            }
             byte[] raw = File.ReadAllBytes(pePath);
             byte[] signed = SignPeBytes(raw);
             File.WriteAllBytes(pePath, signed);
@@ -204,41 +264,106 @@ namespace Basalt.ImageBuilder
             try
             {
                 AsnReader outer = new AsnReader(pkcs7Mem, AsnEncodingRules.DER);
+                int outerLen = outer.PeekEncodedValue().Length;
+                int trailingPad = pkcs7Mem.Length - outerLen;
+                if (trailingPad < 0 || trailingPad >= 8)
+                {
+                    return false;
+                }
+                for (int p = outerLen; p < pkcs7Mem.Length; p++)
+                {
+                    if (pkcs7Mem.Span[p] != 0)
+                    {
+                        return false;
+                    }
+                }
                 AsnReader ci = outer.ReadSequence();
                 if (ci.ReadObjectIdentifier() != OidPkcs7SignedData)
                 {
                     return false;
                 }
                 AsnReader sdWrap = ci.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                if (ci.HasData)
+                {
+                    return false;
+                }
                 AsnReader sd = sdWrap.ReadSequence();
-                sd.ReadInteger();
-                sd.ReadSetOf();
+                if (sdWrap.HasData || !sd.TryReadInt32(out int sdVer) || sdVer != 1)
+                {
+                    return false;
+                }
+                AsnReader digestAlgs = sd.ReadSetOf();
+                if (!ReadAndVerifyAlgId(digestAlgs, OidSha256) || digestAlgs.HasData)
+                {
+                    return false;
+                }
                 AsnReader encap = sd.ReadSequence();
                 if (encap.ReadObjectIdentifier() != OidSpcIndirectData)
                 {
                     return false;
                 }
                 AsnReader spcWrap = encap.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                if (encap.HasData)
+                {
+                    return false;
+                }
                 ReadOnlyMemory<byte> spcContentValue = spcWrap.PeekContentBytes();
                 AsnReader spc = spcWrap.ReadSequence();
-                spc.ReadSequence();
+                if (spcWrap.HasData)
+                {
+                    return false;
+                }
+                AsnReader spcData = spc.ReadSequence();
+                if (spcData.ReadObjectIdentifier() != OidSpcPeImageData)
+                {
+                    return false;
+                }
                 AsnReader digestInfo = spc.ReadSequence();
-                digestInfo.ReadSequence();
+                if (spc.HasData || !ReadAndVerifyAlgId(digestInfo, OidSha256))
+                {
+                    return false;
+                }
                 byte[] embeddedDigest = digestInfo.ReadOctetString();
-                if (!CryptographicOperations.FixedTimeEquals(expectedDigest, embeddedDigest))
+                if (digestInfo.HasData || !CryptographicOperations.FixedTimeEquals(expectedDigest, embeddedDigest))
                 {
                     return false;
                 }
 
                 if (sd.HasData && sd.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
                 {
-                    sd.ReadEncodedValue();
+                    AsnReader certWrap = sd.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                    ReadOnlyMemory<byte> certBytes = certWrap.ReadEncodedValue();
+                    if (certWrap.HasData || !certBytes.Span.SequenceEqual(DbCertDer))
+                    {
+                        return false;
+                    }
                 }
                 AsnReader signerInfos = sd.ReadSetOf();
+                if (sd.HasData)
+                {
+                    return false;
+                }
                 AsnReader si = signerInfos.ReadSequence();
-                si.ReadInteger();
-                si.ReadSequence();
-                si.ReadSequence();
+                if (signerInfos.HasData || !si.TryReadInt32(out int siVer) || siVer != 1)
+                {
+                    return false;
+                }
+                AsnReader issuerAndSerial = si.ReadSequence();
+                AsnReader issuerDn = issuerAndSerial.ReadSequence();
+                AsnReader issuerRdn = issuerDn.ReadSetOf();
+                AsnReader issuerAtv = issuerRdn.ReadSequence();
+                if (issuerAtv.ReadObjectIdentifier() != OidCommonName ||
+                    issuerAtv.ReadCharacterString(UniversalTagNumber.UTF8String) != "Basalt OS Release DB 2026" ||
+                    issuerAtv.HasData || issuerRdn.HasData || issuerDn.HasData ||
+                    !issuerAndSerial.TryReadUInt64(out ulong serial) || serial != 0x20260003UL ||
+                    issuerAndSerial.HasData)
+                {
+                    return false;
+                }
+                if (!ReadAndVerifyAlgId(si, OidSha256))
+                {
+                    return false;
+                }
                 ReadOnlyMemory<byte> authAttrEncoded = si.PeekEncodedValue();
                 AsnReader authAttrSet = si.ReadSetOf(new Asn1Tag(TagClass.ContextSpecific, 0));
                 byte[] expectedContentHash = SHA256.HashData(spcContentValue.Span);
@@ -248,10 +373,22 @@ namespace Basalt.ImageBuilder
                     AsnReader attr = authAttrSet.ReadSequence();
                     string oid = attr.ReadObjectIdentifier();
                     AsnReader vals = attr.ReadSetOf();
+                    if (attr.HasData)
+                    {
+                        return false;
+                    }
                     if (oid == OidAttrMessageDigest)
                     {
+                        if (foundDigestAttr)
+                        {
+                            return false;
+                        }
                         byte[] md = vals.ReadOctetString();
-                        foundDigestAttr = CryptographicOperations.FixedTimeEquals(expectedContentHash, md);
+                        if (vals.HasData || !CryptographicOperations.FixedTimeEquals(expectedContentHash, md))
+                        {
+                            return false;
+                        }
+                        foundDigestAttr = true;
                     }
                 }
                 if (!foundDigestAttr)
@@ -259,8 +396,15 @@ namespace Basalt.ImageBuilder
                     return false;
                 }
 
-                si.ReadSequence();
+                if (!ReadAndVerifyAlgId(si, OidRsaEncryption))
+                {
+                    return false;
+                }
                 byte[] sigBytes = si.ReadOctetString();
+                if (si.HasData)
+                {
+                    return false;
+                }
                 byte[] setToVerify = authAttrEncoded.ToArray();
                 setToVerify[0] = 0x31;
 
@@ -271,6 +415,21 @@ namespace Basalt.ImageBuilder
             {
                 return false;
             }
+        }
+
+        /// <summary>Reads an ASN.1 AlgorithmIdentifier sequence and verifies its OID equals <paramref name="expectedOid"/> with a canonical NULL parameter.</summary>
+        /// <param name="parent">Parent ASN.1 reader positioned at the AlgorithmIdentifier sequence.</param>
+        /// <param name="expectedOid">Required algorithm object identifier string.</param>
+        /// <returns>True when the AlgorithmIdentifier matches <paramref name="expectedOid"/> with a NULL parameter and no trailing data.</returns>
+        private static bool ReadAndVerifyAlgId(AsnReader parent, string expectedOid)
+        {
+            AsnReader alg = parent.ReadSequence();
+            if (alg.ReadObjectIdentifier() != expectedOid)
+            {
+                return false;
+            }
+            alg.ReadNull();
+            return !alg.HasData;
         }
 
         /// <summary>Computes the Microsoft PE32+ Authenticode SHA-256 digest over <paramref name="peBytes"/>.</summary>

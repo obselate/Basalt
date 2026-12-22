@@ -5,3 +5,4 @@ bin/
 obj/
 *.user
 Review/
+/docs/perf-baseline.json

@@ -1,5 +1,6 @@
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch
 {
@@ -75,8 +76,30 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical address of the root kernel L0 translation table loaded in TTBR1_EL1.</summary>
         internal static ulong Pml4Physical;
 
+        /// <summary>Always false on ARM64 because hardware split TTBR0_EL1 and TTBR1_EL1 tables already isolate EL0 from EL1.</summary>
+        internal static bool KptiEnabled => false;
+
+        /// <summary>Always 0 on ARM64 because separate software KPTI template tables are not needed.</summary>
+        internal static ulong KptiPml4Physical => 0UL;
+
         /// <summary>Exact count of 4 KB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
+
+        /// <summary>Number of 4 KB root frames allocated per task address space on ARM64 (always 1).</summary>
+        internal static ulong TaskRootFrameCount => 1UL;
+
+        /// <summary>Returns 0 on ARM64 because software KPTI templates are not used.</summary>
+        /// <returns>Zero.</returns>
+        internal static ulong AuditKptiTemplate() => 0UL;
+
+        /// <summary>Returns 0 on ARM64 because TTBR0_EL1 and TTBR1_EL1 are isolated in hardware.</summary>
+        /// <param name="taskRootPhys">Unused task root physical address.</param>
+        /// <returns>Zero.</returns>
+        internal static ulong AuditKptiUserRoot(ulong taskRootPhys)
+        {
+            _ = taskRootPhys;
+            return 0UL;
+        }
 
         /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
         internal const uint UserTablePruneThreshold = 512u;
@@ -491,6 +514,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to broadcast TLB invalidation for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
         /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True when the page was mapped cleanly.</returns>
         internal static bool MapUser4K(
             ulong taskRootPhys,
@@ -500,7 +524,8 @@ namespace Basalt.Kernel.Arch
             bool executable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if (writable && executable)
             {
@@ -515,7 +540,7 @@ namespace Basalt.Kernel.Arch
             {
                 attrs |= PteUxn;
             }
-            bool ok = MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount);
+            bool ok = MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount, quotaGroupId);
             if (ok && executable)
             {
                 CpuNative.SyncInstructionCachePage(KernelPlatform.PhysToVirt(phys & AddrMask));
@@ -531,6 +556,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
         /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True when mapped cleanly.</returns>
         internal static bool MapUserMmio4K(
             ulong taskRootPhys,
@@ -539,14 +565,15 @@ namespace Basalt.Kernel.Arch
             bool writable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             ulong attrs = AttrDeviceMmio | PteApUser | PteAf | PteNg | PtePxn | PteUxn;
             if (!writable)
             {
                 attrs |= PteApReadOnly;
             }
-            return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount);
+            return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount, quotaGroupId);
         }
 
         /// <summary>Maps one 4 KB Normal Non-Cacheable (Write-Combining) page into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
@@ -557,6 +584,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
         /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True when mapped cleanly.</returns>
         internal static bool MapUserWc4K(
             ulong taskRootPhys,
@@ -565,14 +593,15 @@ namespace Basalt.Kernel.Arch
             bool writable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             ulong attrs = AttrNormalNc | PteApUser | PteShInner | PteAf | PteNg | PtePxn | PteUxn;
             if (!writable)
             {
                 attrs |= PteApReadOnly;
             }
-            return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount);
+            return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount, quotaGroupId);
         }
 
         /// <summary>Maps one 2 MB Normal Non-Cacheable (Write-Combining) block into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
@@ -583,6 +612,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
         /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True when mapped cleanly.</returns>
         internal static bool MapUserWc2M(
             ulong taskRootPhys,
@@ -591,7 +621,8 @@ namespace Basalt.Kernel.Arch
             bool writable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if (taskRootPhys == 0 ||
                 userVirt < UserVirtMin ||
@@ -608,8 +639,8 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
-            if (!EnsureUserTable(taskRootPhys, l0Idx, userTableFrameCount, out ulong l1Phys) ||
-                !EnsureUserTable(l1Phys, l1Idx, userTableFrameCount, out ulong l2Phys))
+            if (!EnsureUserTable(taskRootPhys, l0Idx, userTableFrameCount, quotaGroupId, out ulong l1Phys) ||
+                !EnsureUserTable(l1Phys, l1Idx, userTableFrameCount, quotaGroupId, out ulong l2Phys))
             {
                 return false;
             }
@@ -643,6 +674,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
         /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True when installed cleanly.</returns>
         private static bool MapUserLeaf4K(
             ulong taskRootPhys,
@@ -651,7 +683,8 @@ namespace Basalt.Kernel.Arch
             ulong attrs,
             bool flushLocalTlb,
             ulong* mutationEpoch,
-            uint* userTableFrameCount)
+            uint* userTableFrameCount,
+            uint quotaGroupId)
         {
             if (taskRootPhys == 0 ||
                 userVirt < UserVirtMin ||
@@ -669,14 +702,20 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
-            if (!EnsureUserTable(taskRootPhys, l0Idx, userTableFrameCount, out ulong l1Phys) ||
-                !EnsureUserTable(l1Phys, l1Idx, userTableFrameCount, out ulong l2Phys) ||
-                !EnsureUserTable(l2Phys, l2Idx, userTableFrameCount, out ulong l3Phys))
+            if (!EnsureUserTable(taskRootPhys, l0Idx, userTableFrameCount, quotaGroupId, out ulong l1Phys) ||
+                !EnsureUserTable(l1Phys, l1Idx, userTableFrameCount, quotaGroupId, out ulong l2Phys) ||
+                !EnsureUserTable(l2Phys, l2Idx, userTableFrameCount, quotaGroupId, out ulong l3Phys))
             {
                 return false;
             }
             ulong* l3 = TableVirt(l3Phys);
-            l3[l3Idx] = (phys & AddrMask) | (attrs & ~0x3UL) | DescValid | DescTableOrPage;
+            ulong oldPte = l3[l3Idx];
+            ulong newPte = (phys & AddrMask) | (attrs & ~0x3UL) | DescValid | DescTableOrPage;
+            if (oldPte == newPte)
+            {
+                return true;
+            }
+            l3[l3Idx] = newPte;
             if (mutationEpoch != null)
             {
                 (*mutationEpoch)++;
@@ -692,9 +731,10 @@ namespace Basalt.Kernel.Arch
         /// <param name="parentPhys">Physical address of the parent table.</param>
         /// <param name="idx">Zero-based slot index.</param>
         /// <param name="userTableFrameCount">Optional counter incremented when a new table frame is allocated.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating a new intermediate page-table frame.</param>
         /// <param name="childPhys">Receives the physical address of the child table.</param>
         /// <returns>True when the child table exists or was allocated.</returns>
-        private static bool EnsureUserTable(ulong parentPhys, int idx, uint* userTableFrameCount, out ulong childPhys)
+        private static bool EnsureUserTable(ulong parentPhys, int idx, uint* userTableFrameCount, uint quotaGroupId, out ulong childPhys)
         {
             ulong* parent = TableVirt(parentPhys);
             ulong entry = parent[idx];
@@ -708,9 +748,18 @@ namespace Basalt.Kernel.Arch
                 childPhys = 0;
                 return false;
             }
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                childPhys = 0;
+                return false;
+            }
             childPhys = PhysicalAllocator.AllocZeroFrame4K();
             if (childPhys == 0)
             {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
                 return false;
             }
             if (userTableFrameCount != null)

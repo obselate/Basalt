@@ -27,13 +27,13 @@ public class BasaltFsVolume {
     public const InodeVolumes uint32 = 6U
 
     /// Virtual base address for the client-owned 4 KB block-service session ring.
-    private const BlkRingBase uint64 = 0x0000008003030000UL
+    private let BlkRingBase uint64
 
     /// Virtual base address for the 4 KB internal UTF-8 path and name scratch VMO.
-    private const PathScratchBase uint64 = 0x0000008003040000UL
+    private let PathScratchBase uint64
 
     /// Virtual base address for the 2 MB DMA staging and metadata cache VMO (512 pages).
-    private const DmaStagingBase uint64 = 0x0000008003400000UL
+    private let DmaStagingBase uint64
 
     /// Total byte length of the DMA staging and metadata cache VMO (2 MB = 512 pages).
     private const DmaStagingBytes uint64 = 2097152UL
@@ -48,7 +48,19 @@ public class BasaltFsVolume {
     private const MaxTransferChunkBlocks4K uint32 = 128U
 
     /// Virtual scratch window for mapping caller file/list/stream VMOs (64 MB window).
-    private const ClientScratchBase uint64 = 0x0000008004000000UL
+    private let ClientScratchBase uint64
+
+    /// Virtual base address for an optional RAM-backed block device VMO mapping (up to 16 MB).
+    private let _ramMapBase uint64
+
+    /// Optional caller-transferred RAM block device VMO handle for secondary RAM mounts, or 0 for `BLK.*`.
+    private var _ramVmo uint64
+
+    /// Byte length of <see cref="_ramVmo"/> when non-zero (4 KB-aligned).
+    private let _ramBytes uint64
+
+    /// True when this mounted volume enforces strict read-only access.
+    private let _readOnly bool
 
     /// Maximum single-VMO whole-file byte size supported by FsOpWriteFile and FsOpReadFileRoVmo (64 MB).
     private const MaxWholeFileBytes uint64 = 67108864UL
@@ -128,11 +140,72 @@ public class BasaltFsVolume {
     /// Next circular FIFO eviction cursor inside <see cref="_cacheInode"/>.
     private var _cacheFifoNext int32
 
-    /// Initializes a new unmounted BasaltFS v2 volume manager bound to the Supervisor directory channel.
+    /// Initializes a new unmounted root BasaltFS v2 volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
     /// @param preferredBackendTag Preferred block service tag (BLK.AHCI, BLK.USB, or 0 for BLK.NVME).
     public init(dirEp uint64, dirRingVaddr uint64, preferredBackendTag uint64) {
+        BlkRingBase = 0x0000008003030000UL
+        PathScratchBase = 0x0000008003040000UL
+        DmaStagingBase = 0x0000008003400000UL
+        ClientScratchBase = 0x0000008004000000UL
+        _ramMapBase = 0x0000008008000000UL
+        _ramVmo = 0UL
+        _ramBytes = 0UL
+        _readOnly = false
+        _dirEp = dirEp
+        _dirRingVaddr = dirRingVaddr
+        _backendServiceTag = if preferredBackendTag != 0UL {
+            preferredBackendTag
+        } else {
+            SipServiceProtocol.ServiceTagBlockNvme
+        }
+        _backendSerial = 0UL
+        _nextReqId = 1UL
+        _blkEp = 0UL
+        _blkRingVmo = 0UL
+        _dmaVmo = 0UL
+        _pathScratchVmo = 0UL
+        _dmaBufSlot = 0UL
+        _backendBlocks4K = 0UL
+        _generation = 0UL
+        _metaCache = MetadataBlockCache(this, DmaStagingBase)
+        _alloc = AllocationGroupAllocator(_metaCache)
+        _inodes = InodeTree(_metaCache, _alloc)
+        _dirs = DirectoryTree(_metaCache, _alloc)
+        _streams = FsWriteStreamTable()
+        _cacheInode = [128]uint32{}
+        _cacheVmo = [128]uint64{}
+        _cacheHash = [256]int32{}
+        _cacheFifoNext = 0
+    }
+
+    /// Initializes a secondary mounted BasaltFS v2 volume manager isolated at slot offset <paramref name="slotIndex"/> (`1..4`).
+    /// @param dirEp Supervisor directory channel endpoint handle.
+    /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
+    /// @param preferredBackendTag Preferred block service tag (BLK.NVME, BLK.AHCI, BLK.USB, or 0 for RAM VMO).
+    /// @param slotIndex Disjoint virtual-address slot index (`1..4`).
+    /// @param ramVmo Optional caller-transferred RAM block device VMO handle, or 0 for `BLK.*`.
+    /// @param ramBytes Byte length of <paramref name="ramVmo"/> (4 KB-aligned), or 0.
+    /// @param readOnly True to enforce strict read-only mount semantics.
+    public init(
+        dirEp uint64,
+        dirRingVaddr uint64,
+        preferredBackendTag uint64,
+        slotIndex int32,
+        ramVmo uint64,
+        ramBytes uint64,
+        readOnly bool
+    ) {
+        let slotOff = uint64(slotIndex) * 0x10000000UL
+        BlkRingBase = 0x0000008003030000UL + slotOff
+        PathScratchBase = 0x0000008003040000UL + slotOff
+        DmaStagingBase = 0x0000008003400000UL + slotOff
+        ClientScratchBase = 0x0000008004000000UL + slotOff
+        _ramMapBase = 0x0000008008000000UL + slotOff
+        _ramVmo = ramVmo
+        _ramBytes = ramBytes
+        _readOnly = readOnly
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
         _backendServiceTag = if preferredBackendTag != 0UL {
@@ -162,7 +235,12 @@ public class BasaltFsVolume {
 
     /// Allocates internal VMOs, connects to the authorized block driver, and mounts or auto-formats BasaltFS v2.
     /// @returns True when the volume is mounted and ready for filesystem operations.
-    public func InitializeAndMount() bool {
+    public func InitializeAndMount() bool -> InitializeSecondaryMount(true)
+
+    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS v2 with optional initial format.
+    /// @param allowFormat True to format a clean BasaltFS v2 volume when neither superblock is valid and the mount is writable.
+    /// @returns True when the volume is mounted and ready for filesystem operations.
+    public func InitializeSecondaryMount(allowFormat bool) bool {
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(DmaStagingBytes, out _dmaVmo) != 0L || SipAbi.VmoMap(
             0UL,
@@ -189,7 +267,28 @@ public class BasaltFsVolume {
         if !ConnectBlockService() {
             return false
         }
-        return MountOrFormatInternal(true)
+        return MountOrFormatInternal(allowFormat && !_readOnly)
+    }
+
+    /// Returns true when this volume was mounted read-only.
+    /// @returns True if read-only.
+    public func IsReadOnly() bool -> _readOnly
+
+    /// Returns the active block service tag backing this volume.
+    /// @returns 8-byte ASCII block service tag.
+    public func GetBackendTag() uint64 -> _backendServiceTag
+
+    /// Returns true when at least one uncommitted write stream is open on this volume.
+    /// @returns True if any write stream slot is active.
+    public func HasActiveStreams() bool {
+        var i int32 = 0
+        while i < FsWriteStreamTable.MaxStreams {
+            if _streams.Active[i] != 0U {
+                return true
+            }
+            i = i + 1
+        }
+        return false
     }
 
     /// Checks whether <paramref name="inodeId"/> is an active directory inside <paramref name="scopedRootInode"/>.
@@ -225,6 +324,20 @@ public class BasaltFsVolume {
         if _streams.AbortClientStreams(clientSlot, _metaCache, _alloc) {
             let _ = CommitMetadataAtomic()
         }
+    }
+
+    /// Aborts one uncommitted write stream owned by <paramref name="clientSlot"/> and reclaims its deferred extents.
+    /// @param clientSlot Calling client session slot index.
+    /// @param streamId One-based write stream identifier.
+    /// @returns RpcOk when aborted cleanly, or RpcErrInvalid when the stream is not owned by the caller.
+    public func AbortWriteStream(clientSlot int32, streamId uint64) int32 {
+        let s = _streams.ValidateOwner(streamId, clientSlot)
+        if s < 0 {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        _streams.AbortSlot(s, _metaCache, _alloc)
+        let _ = CommitMetadataAtomic()
+        return SipServiceProtocol.RpcOk
     }
 
     /// Discards all cached VMOs and metadata cache blocks, aborts uncommitted streams, and remounts strictly from disk.
@@ -488,6 +601,47 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Queries the 40-bit created and modified UTC timestamps, inode kind, and byte length for <paramref name="inodeId"/> inside <paramref name="scopedRoot"/>.
+    /// @param scopedRoot Caller's allowed subtree root directory inode.
+    /// @param inodeId Target inode identifier.
+    /// @param outCreatedUtc Receives 40-bit created Unix UTC seconds.
+    /// @param outModifiedUtc Receives 40-bit modified Unix UTC seconds.
+    /// @param outKind Receives inode kind (KindDirectory or KindFile).
+    /// @param outByteLen Receives byte length (file size or directory child count).
+    /// @returns RpcOk on success, RpcErrDenied outside subtree, or RpcErrNotFound if free.
+    public func QueryTimestamps(
+        scopedRoot uint32,
+        inodeId uint32,
+        out outCreatedUtc uint64,
+        out outModifiedUtc uint64,
+        out outKind uint64,
+        out outByteLen uint64
+    ) int32 {
+        outCreatedUtc = 0UL
+        outModifiedUtc = 0UL
+        outKind = 0UL
+        outByteLen = 0UL
+        if !_inodes.IsWithinSubtree(inodeId, scopedRoot) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let rec = [16]uint64{}
+        if !_inodes.CopyInodeOut(inodeId, rec) {
+            SipHeap.Release(rec)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let kind = uint32(rec[1] & 0xFFFFFFFFUL)
+        if kind == InodeTree.KindFree {
+            SipHeap.Release(rec)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        outCreatedUtc = _inodes.GetCreatedUtc(rec)
+        outModifiedUtc = _inodes.GetModifiedUtc(rec)
+        outKind = uint64(kind)
+        outByteLen = rec[3]
+        SipHeap.Release(rec)
+        return SipServiceProtocol.RpcOk
+    }
+
     /// Creates a new subdirectory under <paramref name="parentInodeId"/> and commits via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync).
@@ -577,6 +731,15 @@ public class BasaltFsVolume {
                 let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
                 return SipServiceProtocol.RpcErrExists
             }
+            let protCheck = [16]uint64{}
+            let isProtected = _inodes.CopyInodeOut(existingId, protCheck) &&
+                (uint32(protCheck[1] >> 32) & InodeTree.FlagSystemProtected) != 0U
+            SipHeap.Release(protCheck)
+            if isProtected {
+                SipHeap.Release(parentRec)
+                let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
         }
 
         let mapBytes = if byteLen == 0UL {
@@ -637,10 +800,12 @@ public class BasaltFsVolume {
         }
 
         var targetId = existingId
+        var prevCreatedUtc uint64 = 0UL
         if exists {
             InvalidateCachedInode(existingId)
             let oldRec = [16]uint64{}
             if _inodes.CopyInodeOut(existingId, oldRec) {
+                prevCreatedUtc = _inodes.GetCreatedUtc(oldRec)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, oldRec)
             }
             SipHeap.Release(oldRec)
@@ -654,12 +819,18 @@ public class BasaltFsVolume {
             }
         }
 
-        newRec[0] = uint64(targetId)
+        let nowUtc = UtcWallClock.NowUnixSeconds()
+        let createdUtc = if exists && prevCreatedUtc > 0UL {
+            prevCreatedUtc
+        } else {
+            nowUtc
+        }
         newRec[1] = uint64(InodeTree.KindFile)
         newRec[2] = uint64(parentInodeId)
         newRec[3] = byteLen
         newRec[4] = blocksNeeded
         newRec[5] = contentHash
+        _inodes.SetTimestamps(newRec, targetId, createdUtc, nowUtc)
 
         if !_inodes.WriteInodeCow(targetId, newRec) {
             ExtentMap.DeferFreeAll(_metaCache, _alloc, newRec)
@@ -679,6 +850,7 @@ public class BasaltFsVolume {
             }
             parentRec[3] = parentRec[3] + 1UL
             parentRec[5] = dirRoot
+            _inodes.SetModifiedUtc(parentRec, nowUtc)
             if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
                 SipHeap.Release(newRec)
                 SipHeap.Release(parentRec)
@@ -885,10 +1057,12 @@ public class BasaltFsVolume {
         let contentHash = _streams.RunningHash[slot]
 
         var targetId = existingId
+        var prevCreatedUtc uint64 = 0UL
         if exists {
             InvalidateCachedInode(existingId)
             let oldRec = [16]uint64{}
             if _inodes.CopyInodeOut(existingId, oldRec) {
+                prevCreatedUtc = _inodes.GetCreatedUtc(oldRec)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, oldRec)
             }
             SipHeap.Release(oldRec)
@@ -902,11 +1076,17 @@ public class BasaltFsVolume {
             }
         }
 
-        newRec[0] = uint64(targetId)
+        let nowUtc = UtcWallClock.NowUnixSeconds()
+        let createdUtc = if exists && prevCreatedUtc > 0UL {
+            prevCreatedUtc
+        } else {
+            nowUtc
+        }
         newRec[1] = uint64(InodeTree.KindFile)
         newRec[2] = uint64(parentInodeId)
         newRec[3] = totalBytes
         newRec[5] = contentHash
+        _inodes.SetTimestamps(newRec, targetId, createdUtc, nowUtc)
 
         if !_inodes.WriteInodeCow(targetId, newRec) {
             SipHeap.Release(newRec)
@@ -925,6 +1105,7 @@ public class BasaltFsVolume {
             }
             parentRec[3] = parentRec[3] + 1UL
             parentRec[5] = dirRoot
+            _inodes.SetModifiedUtc(parentRec, nowUtc)
             if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
                 SipHeap.Release(newRec)
                 SipHeap.Release(parentRec)
@@ -1327,10 +1508,18 @@ public class BasaltFsVolume {
                 SipHeap.Release(targetRec)
                 return SipServiceProtocol.RpcErrExists
             }
-            InvalidateCachedInode(existId)
             let repRec = [16]uint64{}
             if _inodes.CopyInodeOut(existId, repRec) {
+                if (uint32(repRec[1] >> 32) & InodeTree.FlagSystemProtected) != 0U {
+                    SipHeap.Release(repRec)
+                    SipHeap.Release(dstRec)
+                    SipHeap.Release(targetRec)
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                InvalidateCachedInode(existId)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, repRec)
+            } else {
+                InvalidateCachedInode(existId)
             }
             var q int32 = 0
             while q < 16 {
@@ -1779,8 +1968,15 @@ public class BasaltFsVolume {
 
     /// Flushes any pending writes, closes cached VMOs, disconnects the block driver, and releases internal resources cleanly.
     public func Shutdown() void {
-        let _ = SyncVolume()
+        if !_readOnly {
+            let _ = SyncVolume()
+        }
         InvalidateAllCaches()
+        if _ramVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes)
+            let _ = SipAbi.CapRevoke(_ramVmo, 1UL)
+            _ramVmo = 0UL
+        }
         if _blkEp != 0UL {
             var r0 uint64 = 0UL
             var r1 uint64 = 0UL
@@ -1888,9 +2084,10 @@ public class BasaltFsVolume {
         }
 
         let rootRec = [16]uint64{}
-        rootRec[0] = uint64(InodeRoot)
+        let fmtNowUtc = UtcWallClock.NowUnixSeconds()
         rootRec[1] = (uint64(InodeTree.FlagSystemProtected) << 32) | uint64(InodeTree.KindDirectory)
         rootRec[2] = uint64(InodeRoot)
+        _inodes.SetTimestamps(rootRec, InodeRoot, fmtNowUtc, fmtNowUtc)
         if !_inodes.WriteInodeCow(InodeRoot, rootRec) {
             SipHeap.Release(rootRec)
             return false
@@ -2027,9 +2224,10 @@ public class BasaltFsVolume {
         }
 
         let newRec = [16]uint64{}
-        newRec[0] = uint64(newId)
+        let dirNowUtc = UtcWallClock.NowUnixSeconds()
         newRec[1] = (uint64(flagsBits) << 32) | uint64(InodeTree.KindDirectory)
         newRec[2] = uint64(parentInodeId)
+        _inodes.SetTimestamps(newRec, newId, dirNowUtc, dirNowUtc)
         if !_inodes.WriteInodeCow(newId, newRec) {
             SipHeap.Release(newRec)
             SipHeap.Release(parentRec)
@@ -2044,6 +2242,7 @@ public class BasaltFsVolume {
         }
         parentRec[3] = parentRec[3] + 1UL
         parentRec[5] = dirRoot
+        _inodes.SetModifiedUtc(parentRec, dirNowUtc)
         if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
             SipHeap.Release(parentRec)
             return SipServiceProtocol.RpcErrIo
@@ -2122,14 +2321,21 @@ public class BasaltFsVolume {
         }
         let gen = SipAbi.ReadU64(sbVaddr + 0x08UL)
         let total = SipAbi.ReadU64(sbVaddr + 0x10UL)
+        let allocated = SipAbi.ReadU64(sbVaddr + 0x18UL)
+        let nextInodeId = SipAbi.ReadU64(sbVaddr + 0x28UL)
         let inodeRoot = SipAbi.ReadU64(sbVaddr + 0x30UL)
         let groupRoot = SipAbi.ReadU64(sbVaddr + 0x38UL)
         let groups = SipAbi.ReadU64(sbVaddr + 0x40UL)
         let stored = SipAbi.ReadU64(sbVaddr + 0xFF8UL)
         if gen == 0UL ||
             total < 32UL ||
+            (_backendBlocks4K > 0UL && total > _backendBlocks4K) ||
+            allocated > total ||
+            nextInodeId < 2UL ||
             inodeRoot < 2UL ||
+            inodeRoot >= total ||
             groupRoot < 2UL ||
+            groupRoot >= total ||
             groups == 0UL ||
             groups > AllocationGroupAllocator.MaxGroups {
             return false
@@ -2154,9 +2360,10 @@ public class BasaltFsVolume {
         outLen = 0U
         if (flags & SipServiceProtocol.FsFlagRingPath) != 0U {
             if name0 < SipServiceProtocol.RingPathOffset ||
+                name0 >= 4096UL ||
                 name1 == 0UL ||
                 name1 > uint64(SipServiceProtocol.RingPathMaxBytes) ||
-                (name0 + name1) > 4096UL {
+                name1 > (4096UL - name0) {
                 return false
             }
             SipAbi.MemCopy(PathScratchBase, ringVaddr + name0, name1)
@@ -2226,6 +2433,23 @@ public class BasaltFsVolume {
     /// Connects to the authorized block driver via Supervisor and registers the 2 MB DMA staging VMO.
     /// @returns True when connected, geometry queried, and DMA VMO registered.
     private func ConnectBlockService() bool {
+        if _ramVmo != 0UL {
+            if _ramBytes < 65536UL || _ramBytes > 16777216UL || (_ramBytes & 4095UL) != 0UL {
+                return false
+            }
+            let prot = if _readOnly {
+                SipAbi.ProtRead
+            } else {
+                SipAbi.ProtReadWrite
+            }
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes, prot, out mapped) != 0L {
+                return false
+            }
+            _backendBlocks4K = _ramBytes / 4096UL
+            _backendSerial = SipServiceProtocol.RamDiskSerialMagic
+            return true
+        }
         var attempt int32 = 0
         while attempt < 32 {
             DisconnectBlockSession()
@@ -2234,42 +2458,44 @@ public class BasaltFsVolume {
             var mapped uint64 = 0UL
             var clientEp uint64 = 0UL
             var serverEp uint64 = 0UL
-            var serverRingGrant uint64 = 0UL
-            let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-            if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-                0UL,
+            var clientRingGrant uint64 = 0UL
+            let clientRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+            if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(
                 ringVmo,
-                BlkRingBase,
-                0UL,
-                4096UL,
-                SipAbi.ProtReadWrite,
-                out mapped
+                clientRights,
+                out clientRingGrant
             ) != 0L ||
-                SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L || SipAbi.VmoGrant(
-                ringVmo,
-                ringRights,
-                out serverRingGrant
-            ) != 0L {
+                SipAbi.VmoMap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+                SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L {
                 if serverEp != 0UL {
                     let _ = SipAbi.CapRevoke(serverEp, 0UL)
                 }
                 if clientEp != 0UL {
                     let _ = SipAbi.CapRevoke(clientEp, 0UL)
                 }
+                if clientRingGrant != 0UL {
+                    let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                    let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
+                }
                 if ringVmo != 0UL {
-                    let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
                     let _ = SipAbi.CapRevoke(ringVmo, 1UL)
                 }
                 return false
             }
 
             SipServiceProtocol.InitSessionRing(BlkRingBase, 1U)
-            if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-                _dirEp,
-                serverRingGrant
-            ) {
+            if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                return false
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
                 return false
             }
@@ -2297,8 +2523,8 @@ public class BasaltFsVolume {
             )
             if connSt != SipServiceProtocol.RpcOk {
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
                 if _backendServiceTag == SipServiceProtocol.ServiceTagBlockUsb && attempt >= 2 {
                     _backendServiceTag = SipServiceProtocol.ServiceTagBlockNvme
                 }
@@ -2308,7 +2534,7 @@ public class BasaltFsVolume {
             }
 
             _blkEp = clientEp
-            _blkRingVmo = ringVmo
+            _blkRingVmo = clientRingGrant
 
             let geoSt = SipServiceProtocol.CallSessionBlocking(
                 _blkEp,
@@ -2335,8 +2561,9 @@ public class BasaltFsVolume {
             _backendSerial = r3
             _backendBlocks4K = r0 >> 3
 
+            let dmaRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
             var dmaGrant uint64 = 0UL
-            if SipAbi.VmoGrant(_dmaVmo, ringRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            if SipAbi.VmoGrant(_dmaVmo, dmaRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
                 _blkEp,
                 dmaGrant
             ) {
@@ -2395,6 +2622,29 @@ public class BasaltFsVolume {
         startBlock4K uint64,
         blockCount uint32
     ) bool {
+        if _ramVmo != 0UL {
+            if blockCount == 0U {
+                return true
+            }
+            let byteOff = startBlock4K * 4096UL
+            let byteLen = uint64(blockCount) * 4096UL
+            if byteOff > _ramBytes || byteLen > (_ramBytes - byteOff) {
+                return false
+            }
+            let stagingAddr = DmaStagingBase + (stagingPage * 4096UL)
+            if opCode == SipServiceProtocol.BlkOpReadBlocks {
+                SipAbi.MemCopy(stagingAddr, _ramMapBase + byteOff, byteLen)
+                return true
+            }
+            if opCode == SipServiceProtocol.BlkOpWriteBlocks {
+                if _readOnly {
+                    return false
+                }
+                SipAbi.MemCopy(_ramMapBase + byteOff, stagingAddr, byteLen)
+                return true
+            }
+            return false
+        }
         var attempt int32 = 0
         while attempt < 4 {
             if _blkEp == 0UL && !ConnectBlockService() {
@@ -2440,6 +2690,10 @@ public class BasaltFsVolume {
     /// Issues BlkOpFlush to the connected block driver with automatic reconnect on driver respawn.
     /// @returns True when flush completed cleanly.
     private func FlushDisk() bool {
+        if _ramVmo != 0UL {
+            SipAbi.MemoryFence()
+            return true
+        }
         var attempt int32 = 0
         while attempt < 3 {
             if _blkEp == 0UL && !ConnectBlockService() {

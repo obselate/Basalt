@@ -18,6 +18,9 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>PL011 Control Register offset.</summary>
         private const ulong RegCr = 0x30UL;
 
+        /// <summary>PL011 Flag Register bit 4 indicating RX FIFO empty.</summary>
+        private const uint FlagRxEmpty = 1u << 4;
+
         /// <summary>PL011 Flag Register bit 5 indicating TX FIFO full.</summary>
         private const uint FlagTxFull = 1u << 5;
 
@@ -36,7 +39,7 @@ namespace Basalt.Kernel.Arch.Arm64
             UartBasePhys = DefaultPl011BasePhys;
             IsPresent = true;
             uint cr = KernelPlatform.ReadMmioU32(UartBasePhys + RegCr);
-            if ((cr & 0x0101u) != 0x0101u)
+            if ((cr & 0x0301u) != 0x0301u)
             {
                 KernelPlatform.WriteMmioU32(UartBasePhys + RegCr, cr | 0x0301u);
             }
@@ -216,6 +219,29 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 IrqSpinLock.Release(lk, tok);
             }
+        }
+        /// <summary>Attempts a non-blocking single-byte read from the PL011 RX FIFO under <see cref="SerialLock"/>.</summary>
+        /// <param name="value">Receives the dequeued byte on success, or 0 when the RX FIFO is empty.</param>
+        /// <returns>True when a byte was dequeued from the PL011 UART.</returns>
+        internal static bool TryReadByte(out byte value)
+        {
+            value = 0;
+            if (!IsPresent || UartBasePhys == 0UL)
+            {
+                return false;
+            }
+            bool got = false;
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                if ((KernelPlatform.ReadMmioU32(UartBasePhys + RegFr) & FlagRxEmpty) == 0u)
+                {
+                    value = (byte)(KernelPlatform.ReadMmioU32(UartBasePhys + RegDr) & 0xFFu);
+                    got = true;
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+            return got;
         }
     }
 }

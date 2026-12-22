@@ -84,6 +84,59 @@ namespace Basalt.Kernel.Arch
         /// <summary>Unmasks IRQ, waits for one interrupt via WFI, and re-masks IRQ before returning.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
 
+        /// <summary>Relies on ARMv8.0-A autonomous hardware idle via tickless WFI once the local Generic Timer is disarmed.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle()
+        {
+        }
+
+        /// <summary>Gets the bitmask of detected ARM64 CPU hardware crypto instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags
+        {
+            get
+            {
+                ulong flags = 0UL;
+                if (Arm64CpuFloor.HasAes)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Aes;
+                }
+                if (Arm64CpuFloor.HasPmull)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Pmull;
+                }
+                if (Arm64CpuFloor.HasSha2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha2;
+                }
+                if (Arm64CpuFloor.HasSha512)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha512;
+                }
+                if (Arm64CpuFloor.HasSha3)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha3;
+                }
+                return flags;
+            }
+        }
+
+        /// <summary>Gets the bitmask of detected ARM64 CPU hardware RNG instructions (FEAT_RNG RNDR).</summary>
+        internal static uint HardwareEntropyFlags => Arm64CpuFloor.HasRndr ? UefiEntropyAndTime.EntropySourceCpuRng : 0u;
+
+        /// <summary>Attempts to sample one 64-bit hardware random word via ARMv8.5-RNG RNDR when FEAT_RNG is present.</summary>
+        /// <param name="value">Receives the sampled 64-bit word on success, or 0 otherwise.</param>
+        /// <returns>True when RNDR succeeded.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value)
+        {
+            ulong sampled = 0UL;
+            if (Arm64CpuFloor.HasRndr && CpuNative.TryRndr64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            value = 0UL;
+            return false;
+        }
+
         /// <summary>Verifies the baseline ARMv8.0-A 4 KB granule floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory ARM64 features and ACPI RSDP are valid.</returns>
@@ -127,6 +180,71 @@ namespace Basalt.Kernel.Arch
         {
             return Arm64SmpBoot.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
         }
+
+        /// <summary>Initializes per-core ARM64 ASID context-tag caches once all secondary CPUs are online.</summary>
+        /// <param name="forceKpti">Unused on ARM64 because hardware split TTBR0_EL1/TTBR1_EL1 already provides EL0/EL1 isolation.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti)
+        {
+            _ = forceKpti;
+            ContextTagCache.Reset(OnlineCpuCount);
+
+            Telemetry.Begin("smp", "context_isolation", "pass");
+            Telemetry.FieldDec("asid16", Arm64CpuFloor.Has16BitAsid ? 1UL : 0UL);
+            Telemetry.FieldDec("kpti", 0UL);
+            Telemetry.FieldDec("tag_slots", (ulong)ContextTagCache.SlotsPerCore);
+            Telemetry.End();
+        }
+
+        /// <summary>Prepares an epoch-checked ARM64 ASID-tagged TTBR0_EL1 value prior to EL0 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's EL0 root translation table.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>ASID-tagged TTBR0_EL1 value passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            bool hit = ContextTagCache.PrepareDispatch(cpu->CpuId, taskId, taskGen, taskPml4Phys, mutationEpoch, out ushort asid);
+            ulong asidShifted = ((ulong)asid) << 48;
+            if (!hit)
+            {
+                CpuNative.TlbiAsidLocal(asidShifted);
+            }
+            return (taskPml4Phys & PageTables.AddrMask) | asidShifted;
+        }
+
+        /// <summary>No-op hook on ARM64 because TTBR0_EL1 ASID state does not require separate per-CPU KPTI CR3 slots.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu)
+        {
+            _ = cpu;
+        }
+
+        /// <summary>Returns the kernel root TTBR0_EL1 value (ASID 0) used when unwinding to the EL1 scheduler.</summary>
+        /// <returns>Kernel root translation table physical address with ASID 0.</returns>
+        internal static ulong GetKernelSchedulerCr3()
+        {
+            return PageTables.Pml4Physical & PageTables.AddrMask;
+        }
+
+        /// <summary>Broadcasts a full Inner-Shareable TLB invalidation and invalidates cached ASIDs on the executing processor.</summary>
+        internal static void FlushTlbLocalAll()
+        {
+            CpuNative.TlbiAllIs();
+            if (CpuLocal.IsInitialized)
+            {
+                ContextTagCache.InvalidateAllForCpu(CpuLocal.Current()->CpuId);
+            }
+        }
+
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached ASID slot coherent.</summary>
+        /// <returns>Always true on ARM64 because TLBI VAALE1IS invalidates all ASIDs across the Inner Shareable domain.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown() => true;
 
         /// <summary>Discovers PCIe endpoints, initializes GICv3 ITS and SMMUv3 hardware units, and installs default-deny STEs.</summary>
         internal static void InitializeIommuAfterSmp() => SmmuV3Hardware.InitializeAfterSmp();
@@ -276,8 +394,8 @@ namespace Basalt.Kernel.Arch
             ulong* extra = (ulong*)frame->SavedXmm0To5;
             *context = default;
             context->X0 = (ulong)(long)returnStatus;
-            context->X1 = 0UL;
-            context->X2 = 0UL;
+            context->X1 = (long)returnStatus < 0L ? 0UL : frame->OutValue0;
+            context->X2 = (long)returnStatus < 0L ? 0UL : frame->OutValue1;
             context->X18 = extra[0];
             context->X19 = frame->Rbx;
             context->X20 = frame->R12;
@@ -413,6 +531,11 @@ namespace Basalt.Kernel.Arch
         /// <param name="buffer">Pointer to ASCII bytes.</param>
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => SerialPl011.WriteAsciiBuffer(buffer, length);
+
+        /// <summary>Attempts a non-blocking single-byte read from PL011.</summary>
+        /// <param name="value">Receives the dequeued byte on success, or 0 otherwise.</param>
+        /// <returns>True when a byte was read from PL011.</returns>
+        internal static bool TryReadSerialByte(out byte value) => SerialPl011.TryReadByte(out value);
 
         /// <summary>Writes a single byte directly to PL011 while the caller holds the serial lock.</summary>
         /// <param name="value">Byte to emit.</param>

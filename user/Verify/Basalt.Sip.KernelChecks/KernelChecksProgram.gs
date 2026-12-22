@@ -26,6 +26,15 @@ public shared class KernelChecksProgram {
     /// Profile identifier running 10M ABI fuzzing, 1,000x mid-DMA kills, FreezeOnFault inspector, latency profiling, and V1 compat checks.
     public const ProfileAbiChaos uint32 = 7U
 
+    /// Profile identifier running hierarchical subtree resource quota and adversarial cycle-accounted wakeup fairness checks.
+    public const ProfileQuotaFairness uint32 = 8U
+
+    /// Profile identifier running Phase A live Ring-0 adversarial trap, exception, SMP race, and direct-handoff isolation checks.
+    public const ProfileAdversarialR0 uint32 = 9U
+
+    /// Profile identifier running the unified Ring-0 and Pico load-tier performance benchmark suite (idle, light, heavy).
+    public const ProfilePerfSuite uint32 = 12U
+
     /// Profile identifier running all verification suites sequentially in one boot.
     public const ProfileAllChecks uint32 = 99U
 
@@ -76,11 +85,19 @@ public shared class KernelChecksProgram {
             passed = IommuDmaIsolationCheck.Run(bootInfoVaddr, seed)
         } else if profile == ProfileAbiChaos {
             passed = RunAbiChaosSuite(bootInfoVaddr, seed, isArm64)
+        } else if profile == ProfileQuotaFairness {
+            passed = QuotaAndFairnessCheck.Run(bootInfoVaddr)
+        } else if profile == ProfileAdversarialR0 {
+            passed = Ring0AdversarialCheck.Run(bootInfoVaddr, seed)
+        } else if profile == ProfilePerfSuite {
+            passed = LoadTierPerfBenchmark.Run(bootInfoVaddr)
         } else if profile == ProfileAllChecks {
             passed = VirtualMemoryCapabilityCheck.Run(seed) && MulticorePreemptionTlbCheck.Run(bootInfoVaddr) &&
                 IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) &&
                 RunPicoSuite(bootInfoVaddr, isArm64) &&
-                IommuDmaIsolationCheck.Run(bootInfoVaddr, seed) && RunAbiChaosSuite(bootInfoVaddr, seed, isArm64)
+                IommuDmaIsolationCheck.Run(bootInfoVaddr, seed) &&
+                RunAbiChaosSuite(bootInfoVaddr, seed, isArm64) &&
+                QuotaAndFairnessCheck.Run(bootInfoVaddr) && Ring0AdversarialCheck.Run(bootInfoVaddr, seed)
         } else {
             KernelTelemetryClient.FailAndHalt("kernel_checks", "dispatch", uint64(profile))
             return
@@ -138,6 +155,15 @@ public shared class KernelChecksProgram {
         }
         if profile == ProfileAbiChaos {
             return "abi_chaos"
+        }
+        if profile == ProfileQuotaFairness {
+            return "quota_fairness"
+        }
+        if profile == ProfileAdversarialR0 {
+            return "adversarial_r0"
+        }
+        if profile == ProfilePerfSuite {
+            return "perf_r0"
         }
         return "all_checks"
     }

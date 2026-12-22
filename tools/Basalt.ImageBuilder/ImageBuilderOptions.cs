@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 
 namespace Basalt.ImageBuilder
@@ -16,6 +17,11 @@ namespace Basalt.ImageBuilder
         /// <param name="customOutArm64Efi">Optional alternate output path for BOOTAA64.EFI.</param>
         /// <param name="targetArch">Target architecture selector: x64, arm64, or all.</param>
         /// <param name="baseOnly">True to repack only the Shippable Base OS ESP image.</param>
+        /// <param name="iwlwifiUcodePath">Optional path to an Intel AX211 `.ucode` firmware file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
+        /// <param name="iwlwifiPnvmPath">Optional path to an Intel AX211 `.pnvm` calibration file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
+        /// <param name="releaseSigning">True to enforce fail-closed external production signing keys.</param>
+        /// <param name="releaseKeysDir">Path to an external directory outside the repository holding release signing keys.</param>
+        /// <param name="unsignedOnly">True to emit deterministic unsigned PE32+ outputs for offline signing.</param>
         internal ImageBuilderOptions(
             string bootCfgText,
             bool repackCfgOnly,
@@ -23,7 +29,12 @@ namespace Basalt.ImageBuilder
             string? customOutEfi,
             string? customOutArm64Efi,
             string targetArch,
-            bool baseOnly)
+            bool baseOnly,
+            string? iwlwifiUcodePath = null,
+            string? iwlwifiPnvmPath = null,
+            bool releaseSigning = false,
+            string? releaseKeysDir = null,
+            bool unsignedOnly = false)
         {
             BootCfgText = bootCfgText;
             RepackCfgOnly = repackCfgOnly;
@@ -32,6 +43,11 @@ namespace Basalt.ImageBuilder
             CustomOutArm64Efi = customOutArm64Efi;
             TargetArch = targetArch;
             BaseOnly = baseOnly;
+            IwlwifiUcodePath = iwlwifiUcodePath;
+            IwlwifiPnvmPath = iwlwifiPnvmPath;
+            ReleaseSigning = releaseSigning;
+            ReleaseKeysDir = releaseKeysDir;
+            UnsignedOnly = unsignedOnly;
         }
 
         /// <summary>Gets the ASCII configuration text placed in \EFI\BASALT\BOOT.CFG.</summary>
@@ -55,6 +71,21 @@ namespace Basalt.ImageBuilder
         /// <summary>Gets a value indicating whether config-only repacking targets the Shippable Base OS ESP.</summary>
         internal bool BaseOnly { get; }
 
+        /// <summary>Gets an optional host file path to an Intel AX211 `.ucode` firmware file embedded into `basalt.iwlwifi-1.0.0.bpkg`.</summary>
+        internal string? IwlwifiUcodePath { get; }
+
+        /// <summary>Gets an optional host file path to an Intel AX211 `.pnvm` calibration file embedded into `basalt.iwlwifi-1.0.0.bpkg`.</summary>
+        internal string? IwlwifiPnvmPath { get; }
+
+        /// <summary>Gets a value indicating whether fail-closed external production signing is active.</summary>
+        internal bool ReleaseSigning { get; }
+
+        /// <summary>Gets the external directory path holding production signing credentials when <see cref="ReleaseSigning"/> is set.</summary>
+        internal string? ReleaseKeysDir { get; }
+
+        /// <summary>Gets a value indicating whether PE32+ outputs are left deterministically unsigned for external offline signing.</summary>
+        internal bool UnsignedOnly { get; }
+
         /// <summary>Parses command-line arguments into an <see cref="ImageBuilderOptions"/> instance.</summary>
         /// <param name="args">Command-line argument vector.</param>
         /// <param name="options">Receives the parsed options when parsing succeeds.</param>
@@ -69,6 +100,11 @@ namespace Basalt.ImageBuilder
             string? customOutArm64Efi = null;
             string? explicitArch = null;
             bool baseOnly = false;
+            string? iwlwifiUcodePath = null;
+            string? iwlwifiPnvmPath = null;
+            bool releaseSigning = false;
+            string? releaseKeysDir = null;
+            bool unsignedOnly = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -107,12 +143,49 @@ namespace Basalt.ImageBuilder
                 {
                     baseOnly = true;
                 }
+                else if (args[i] == "--iwlwifi-ucode" && i + 1 < args.Length)
+                {
+                    iwlwifiUcodePath = args[++i];
+                }
+                else if (args[i] == "--iwlwifi-pnvm" && i + 1 < args.Length)
+                {
+                    iwlwifiPnvmPath = args[++i];
+                }
+                else if (args[i] == "--release-signing")
+                {
+                    releaseSigning = true;
+                }
+                else if (args[i] == "--release-keys-dir" && i + 1 < args.Length)
+                {
+                    releaseKeysDir = args[++i];
+                }
+                else if (args[i] == "--unsigned-only")
+                {
+                    unsignedOnly = true;
+                }
                 else
                 {
                     options = null;
                     error = $"Unknown image builder argument: {args[i]}";
                     return false;
                 }
+            }
+
+            if (releaseSigning && unsignedOnly)
+            {
+                options = null;
+                error = "--release-signing cannot be combined with --unsigned-only";
+                return false;
+            }
+            if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
+            {
+                releaseKeysDir = Environment.GetEnvironmentVariable("BASALT_RELEASE_KEYS_DIR");
+            }
+            if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
+            {
+                options = null;
+                error = "--release-signing requires --release-keys-dir or BASALT_RELEASE_KEYS_DIR";
+                return false;
             }
 
             string targetArch = explicitArch ?? (customOutArm64Efi != null
@@ -125,7 +198,12 @@ namespace Basalt.ImageBuilder
                 customOutEfi,
                 customOutArm64Efi,
                 targetArch,
-                baseOnly);
+                baseOnly,
+                iwlwifiUcodePath,
+                iwlwifiPnvmPath,
+                releaseSigning,
+                releaseKeysDir,
+                unsignedOnly);
             error = null;
             return true;
         }

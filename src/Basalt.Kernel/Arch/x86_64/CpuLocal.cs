@@ -5,8 +5,8 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x6F]) with SWAPGS isolation.</summary>
-    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x97]) with SWAPGS and KPTI CR3 isolation.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
     internal struct CpuLocalData
     {
         /// <summary>Self-referential higher-half pointer read by <c>mov rax, gs:[0]</c>.</summary>
@@ -53,6 +53,10 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
 
+        /// <summary>Non-zero when a timer or reschedule interrupt arrived while this processor was in Ring 0 and must preempt before returning to Ring 3.</summary>
+        [FieldOffset(0x49)]
+        internal byte ReschedPending;
+
         /// <summary>Cumulative count of Local APIC timer interrupts handled on this core.</summary>
         [FieldOffset(0x50)]
         internal ulong TimerIrqCount;
@@ -76,17 +80,29 @@ namespace Basalt.Kernel.Arch
         /// <summary>Top of this core's 16 KB IST2 NMI stack.</summary>
         [FieldOffset(0x78)]
         internal ulong Ist2Top;
+
+        /// <summary>Full kernel CR3 value (with kernel PCID and NOFLUSH bit) loaded on Ring-3 to Ring-0 KPTI entry, or 0 when KPTI is inactive.</summary>
+        [FieldOffset(0x80)]
+        internal ulong KptiKernelCr3;
+
+        /// <summary>Paired KPTI user CR3 value (with user PCID and optional NOFLUSH bit) loaded on Ring-0 to Ring-3 exit, or 0 when KPTI is inactive.</summary>
+        [FieldOffset(0x88)]
+        internal ulong KptiUserCr3;
+
+        /// <summary>Active kernel-side 12-bit PCID loaded on this processor, or 0 when running the kernel root or without PCID.</summary>
+        [FieldOffset(0x90)]
+        internal ushort ActivePcid;
+
+        /// <summary>Active KPTI user-side 12-bit PCID loaded for Ring-3 execution, or 0 when KPTI or PCID is inactive.</summary>
+        [FieldOffset(0x92)]
+        internal ushort ActiveUserPcid;
+
+        /// <summary>Reserved alignment padding.</summary>
+        [FieldOffset(0x94)]
+        internal uint KptiPad;
     }
 
-    /// <summary>Fixed 192-byte storage providing a 64-byte cache-line-aligned 128-byte BSP <see cref="CpuLocalData"/> slot.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct BspCpuAlignedStorage
-    {
-        /// <summary>Raw byte backing store guaranteeing a 64-byte-aligned 128-byte window.</summary>
-        internal fixed byte Bytes[192];
-    }
-
-    /// <summary>Fixed 24-slot early boot ledger holding BSP boot and kernel stack frame physical addresses prior to SMP discovery.</summary>
+    /// <summary>Fixed 24-slot early boot ledger holding BSP boot, descriptor, and kernel stack frame physical addresses prior to SMP discovery.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct BspStackFramesStorage
     {
@@ -139,32 +155,43 @@ namespace Basalt.Kernel.Arch
         /// <summary>Number of recorded physical stack frame addresses tracked for <see cref="Audit.KernelAudit"/>.</summary>
         internal static uint AllocatedStackFrameCount;
 
-        /// <summary>Dedicated cache-line-aligned BSP <see cref="CpuLocalData"/> storage remaining at a stable address across SMP bring-up.</summary>
-        private static BspCpuAlignedStorage _bspCpu;
-
-        /// <summary>Dedicated BSP Global Descriptor Table.</summary>
-        private static GdtStorage _bspGdt;
-
-        /// <summary>Dedicated BSP 64-bit Task State Segment.</summary>
-        private static Tss64 _bspTss;
+        /// <summary>Dedicated 4 KB physical frame holding BSP <see cref="CpuLocalData"/>, <see cref="GdtStorage"/>, and <see cref="Tss64"/> isolated from kernel .bss globals.</summary>
+        internal static ulong BspMetaPhys;
 
         /// <summary>Early BSP stack-frame ledger holding up to 24 physical 4 KB frame addresses.</summary>
         private static BspStackFramesStorage _bspStackFrames;
 
         /// <summary>Physical base address of the permanently carved AP <see cref="CpuLocalData"/> array (slots 1..N-1).</summary>
-        private static ulong _apCpusPhys;
+        internal static ulong ApCpusPhys;
+
+        /// <summary>Byte length of the carved AP <see cref="CpuLocalData"/> array.</summary>
+        internal static ulong ApCpusBytes;
 
         /// <summary>Physical base address of the permanently carved AP <see cref="GdtStorage"/> array (slots 1..N-1).</summary>
-        private static ulong _apGdtsPhys;
+        internal static ulong ApGdtsPhys;
+
+        /// <summary>Byte length of the carved AP <see cref="GdtStorage"/> array.</summary>
+        internal static ulong ApGdtsBytes;
 
         /// <summary>Physical base address of the permanently carved AP <see cref="Tss64"/> array (slots 1..N-1).</summary>
-        private static ulong _apTssesPhys;
+        internal static ulong ApTssesPhys;
+
+        /// <summary>Byte length of the carved AP <see cref="Tss64"/> array.</summary>
+        internal static ulong ApTssesBytes;
 
         /// <summary>Physical base address of the permanently carved full stack-frame ledger once SMP expands past 1 CPU.</summary>
         private static ulong _stackLedgerPhys;
 
         /// <summary>Maximum number of physical stack-frame entries stored in <see cref="_stackLedgerPhys"/>.</summary>
         private static uint _stackLedgerCapacity;
+
+        /// <summary>Records one dedicated 4 KB core infrastructure frame (such as IDT or BSP metadata) for <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="phys">4 KB-aligned physical address of the allocated frame.</param>
+        internal static void RecordOwnedCoreFrame(ulong phys)
+        {
+            AllocatedFrameCount++;
+            RecordStackFrames(phys, 1u);
+        }
 
         /// <summary>Permanently carves dynamic AP per-CPU tables sized exactly to <paramref name="totalCpuCount"/> discovered processors.</summary>
         /// <param name="totalCpuCount">Total discovered logical processor count (1 to <see cref="MaxCpus"/>).</param>
@@ -180,7 +207,7 @@ namespace Basalt.Kernel.Arch
             {
                 totalCpuCount = (uint)MaxCpus;
             }
-            if (CapacityCpuCount >= totalCpuCount && _apCpusPhys != 0UL)
+            if (CapacityCpuCount >= totalCpuCount && ApCpusPhys != 0UL)
             {
                 return true;
             }
@@ -189,14 +216,16 @@ namespace Basalt.Kernel.Arch
             ulong apCpusBytes = (ulong)apCount * (ulong)sizeof(CpuLocalData);
             ulong apGdtsBytes = (ulong)apCount * (ulong)sizeof(GdtStorage);
             ulong apTssesBytes = (ulong)apCount * (ulong)sizeof(Tss64);
-            uint ledgerEntries = (totalCpuCount * 20u) + 8u;
+            uint ledgerEntries = (totalCpuCount * 20u) + 16u;
             ulong ledgerBytes = (ulong)ledgerEntries * 8UL;
 
             ulong cpusPhys = PhysicalAllocator.CarvePermanentArenaBytes(apCpusBytes);
             ulong gdtsPhys = PhysicalAllocator.CarvePermanentArenaBytes(apGdtsBytes);
             ulong tssesPhys = PhysicalAllocator.CarvePermanentArenaBytes(apTssesBytes);
             ulong ledgerPhys = PhysicalAllocator.CarvePermanentArenaBytes(ledgerBytes);
-            if (cpusPhys == 0UL || gdtsPhys == 0UL || tssesPhys == 0UL || ledgerPhys == 0UL)
+            if (cpusPhys == 0UL || gdtsPhys == 0UL || tssesPhys == 0UL || ledgerPhys == 0UL ||
+                !ContextTagCache.EnsureCapacityForCpus(totalCpuCount) ||
+                !PhysicalAllocator.EnsureMagazinesForCpus(totalCpuCount))
             {
                 return false;
             }
@@ -211,9 +240,12 @@ namespace Basalt.Kernel.Arch
                 }
             }
 
-            _apCpusPhys = cpusPhys;
-            _apGdtsPhys = gdtsPhys;
-            _apTssesPhys = tssesPhys;
+            ApCpusPhys = cpusPhys;
+            ApCpusBytes = apCpusBytes;
+            ApGdtsPhys = gdtsPhys;
+            ApGdtsBytes = apGdtsBytes;
+            ApTssesPhys = tssesPhys;
+            ApTssesBytes = apTssesBytes;
             _stackLedgerPhys = ledgerPhys;
             _stackLedgerCapacity = ledgerEntries;
             CapacityCpuCount = totalCpuCount;
@@ -281,17 +313,13 @@ namespace Basalt.Kernel.Arch
         {
             if (cpuId == 0u)
             {
-                fixed (BspCpuAlignedStorage* bsp = &_bspCpu)
-                {
-                    ulong aligned = ((ulong)bsp->Bytes + 63UL) & ~63UL;
-                    return (CpuLocalData*)aligned;
-                }
+                return BspMetaPhys != 0UL ? (CpuLocalData*)PhysicalAllocator.PhysToVirt(BspMetaPhys) : null;
             }
-            if (_apCpusPhys == 0UL || cpuId >= CapacityCpuCount)
+            if (ApCpusPhys == 0UL || cpuId >= CapacityCpuCount)
             {
                 return null;
             }
-            return ((CpuLocalData*)PhysicalAllocator.PhysToVirt(_apCpusPhys)) + (cpuId - 1u);
+            return ((CpuLocalData*)PhysicalAllocator.PhysToVirt(ApCpusPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns a pointer to the <see cref="GdtStorage"/> slot for <paramref name="cpuId"/>.</summary>
@@ -301,16 +329,13 @@ namespace Basalt.Kernel.Arch
         {
             if (cpuId == 0u)
             {
-                fixed (GdtStorage* bsp = &_bspGdt)
-                {
-                    return bsp;
-                }
+                return BspMetaPhys != 0UL ? (GdtStorage*)(PhysicalAllocator.PhysToVirt(BspMetaPhys) + 0x100UL) : null;
             }
-            if (_apGdtsPhys == 0UL || cpuId >= CapacityCpuCount)
+            if (ApGdtsPhys == 0UL || cpuId >= CapacityCpuCount)
             {
                 return null;
             }
-            return ((GdtStorage*)PhysicalAllocator.PhysToVirt(_apGdtsPhys)) + (cpuId - 1u);
+            return ((GdtStorage*)PhysicalAllocator.PhysToVirt(ApGdtsPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns a pointer to the <see cref="Tss64"/> slot for <paramref name="cpuId"/>.</summary>
@@ -320,16 +345,13 @@ namespace Basalt.Kernel.Arch
         {
             if (cpuId == 0u)
             {
-                fixed (Tss64* bsp = &_bspTss)
-                {
-                    return bsp;
-                }
+                return BspMetaPhys != 0UL ? (Tss64*)(PhysicalAllocator.PhysToVirt(BspMetaPhys) + 0x200UL) : null;
             }
-            if (_apTssesPhys == 0UL || cpuId >= CapacityCpuCount)
+            if (ApTssesPhys == 0UL || cpuId >= CapacityCpuCount)
             {
                 return null;
             }
-            return ((Tss64*)PhysicalAllocator.PhysToVirt(_apTssesPhys)) + (cpuId - 1u);
+            return ((Tss64*)PhysicalAllocator.PhysToVirt(ApTssesPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns the current processor's <see cref="CpuLocalData"/> directly from gs:[0].</summary>
@@ -422,6 +444,15 @@ namespace Basalt.Kernel.Arch
         /// <summary>Initializes the Bootstrap Processor per-CPU GDT, TSS, IST/RSP0/SYSCALL stacks, GS base, and SYSCALL MSRs.</summary>
         internal static void InitializeBsp()
         {
+            ulong bspMetaPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (bspMetaPhys == 0UL)
+            {
+                KernelPlatform.Panic("BSP CpuLocal metadata 4 KB frame allocation failed");
+                return;
+            }
+            BspMetaPhys = bspMetaPhys;
+            RecordOwnedCoreFrame(bspMetaPhys);
+
             CpuLocalData* cpu = GetCpuSlot(0u);
             ulong rsp0Top = AllocateCoreStack16KB();
             ulong ist1Top = AllocateIstStack16KB(cpu);

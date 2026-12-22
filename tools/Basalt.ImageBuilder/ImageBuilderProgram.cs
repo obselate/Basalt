@@ -22,6 +22,16 @@ namespace Basalt.ImageBuilder
             string repoRoot = Directory.GetCurrentDirectory();
             string artifactsDir = Path.Combine(repoRoot, "artifacts");
 
+            try
+            {
+                ReleaseSigningProvider.ConfigureActiveSigning(options, repoRoot);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[FAIL] Signing configuration error: {ex.Message}");
+                return 1;
+            }
+
             if (options.TargetArch == "arm64")
             {
                 string ilcPath = options.RepackCfgOnly ? string.Empty : ResolveIlcPath(repoRoot);
@@ -96,6 +106,12 @@ namespace Basalt.ImageBuilder
             string kvStoreExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "KVSTORE.repro.EXE")
                 : Path.Combine(artifactsDir, "pkgs", "x64", "KVSTORE.EXE");
+            string surfSamExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "SURFSAM.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "x64", "SURFSAM.EXE");
+            string iwlwifiExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "IWLWIFI.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "x64", "IWLWIFI.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -156,7 +172,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, iwlwifiExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -239,9 +255,63 @@ namespace Basalt.ImageBuilder
                         return 1;
                     }
                     string arm64KvStoreExe = Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
-                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe))
+                    string arm64SurfSamExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
+                    string arm64IwlwifiExe = Path.Combine(artifactsDir, "pkgs", "arm64", "IWLWIFI.EXE");
+                    string arm64GpuDrvExe = Path.Combine(artifactsDir, "pkgs", "arm64", "GPUDRV.EXE");
+                    string arm64CompExe = Path.Combine(artifactsDir, "pkgs", "arm64", "COMP.EXE");
+                    string arm64ShellExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SHELL.EXE");
+                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe) &&
+                        File.Exists(surfSamExe) && File.Exists(arm64SurfSamExe) &&
+                        File.Exists(iwlwifiExe) && File.Exists(arm64IwlwifiExe))
                     {
-                        BpkgBundleBuilder.BuildStandardBundles(kvStoreExe, arm64KvStoreExe, Path.Combine(artifactsDir, "pkgs", "bundles"));
+                        BpkgBundleBuilder.BuildStandardBundles(
+                            kvStoreExe,
+                            arm64KvStoreExe,
+                            surfSamExe,
+                            arm64SurfSamExe,
+                            iwlwifiExe,
+                            arm64IwlwifiExe,
+                            Path.Combine(artifactsDir, "pkgs", "bundles"),
+                            options.IwlwifiUcodePath ?? string.Empty,
+                            options.IwlwifiPnvmPath ?? string.Empty,
+                            gpuDrvExe,
+                            compExe,
+                            shellExe,
+                            picoHostExe,
+                            arm64GpuDrvExe,
+                            arm64CompExe,
+                            arm64ShellExe);
+                        BpkgBundleBuilder.BuildDesktopAppBundles(
+                            Path.Combine(artifactsDir, "pkgs", "x64"),
+                            Path.Combine(artifactsDir, "pkgs", "arm64"),
+                            Path.Combine(artifactsDir, "pkgs", "bundles"));
+                        BpkgBundleBuilder.BuildOtaReleaseBundle(
+                            isArm64: false,
+                            bootEfi,
+                            supervisorExe,
+                            nvmeExe,
+                            ahciExe,
+                            fsExe,
+                            xhciExe,
+                            netExe,
+                            consoleExe,
+                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"));
+                        string arm64BootEfi = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
+                        string arm64BaseDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
+                        if (File.Exists(arm64BootEfi))
+                        {
+                            BpkgBundleBuilder.BuildOtaReleaseBundle(
+                                isArm64: true,
+                                arm64BootEfi,
+                                Path.Combine(arm64BaseDir, "SUPERVISOR.EXE"),
+                                Path.Combine(arm64BaseDir, "NVME.EXE"),
+                                Path.Combine(arm64BaseDir, "AHCI.EXE"),
+                                Path.Combine(arm64BaseDir, "FS.EXE"),
+                                Path.Combine(arm64BaseDir, "XHCI.EXE"),
+                                Path.Combine(arm64BaseDir, "NET.EXE"),
+                                Path.Combine(arm64BaseDir, "CONSOLE.EXE"),
+                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"));
+                        }
                     }
                 }
             }
@@ -293,6 +363,8 @@ namespace Basalt.ImageBuilder
         /// <param name="xhciExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="kvStoreExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
+        /// <param name="surfSamExe">Destination PE32+ path for packaged x64 SURFSAM.EXE.</param>
+        /// <param name="iwlwifiExe">Destination PE32+ path for packaged x64 IWLWIFI.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
@@ -335,6 +407,8 @@ namespace Basalt.ImageBuilder
             string xhciExe,
             string netExe,
             string kvStoreExe,
+            string surfSamExe,
+            string iwlwifiExe,
             string guestElf,
             string guestPe,
             string appElf,
@@ -386,6 +460,7 @@ namespace Basalt.ImageBuilder
                 "--noinlinetls",
                 "--noscan",
                 "--nativelib",
+                "--warnaserror",
                 "-O",
                 "-o", kernelObj
             ], repoRoot);
@@ -440,6 +515,8 @@ namespace Basalt.ImageBuilder
                 xhciExe,
                 netExe,
                 kvStoreExe,
+                surfSamExe,
+                iwlwifiExe,
                 guestElf,
                 guestPe,
                 appElf,
@@ -648,23 +725,41 @@ namespace Basalt.ImageBuilder
             File.Copy(xhciExe, stagedXhci, overwrite: true);
             File.Copy(netExe, stagedNet, overwrite: true);
             File.Copy(consoleExe, stagedConsole, overwrite: true);
-            File.WriteAllText(stagedBootCfg, "root=SUPERVISOR profile=default auto_halt=0\n", Encoding.ASCII);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: false,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
+            string objDir = Path.Combine(artifactsDir, "obj");
+            Directory.CreateDirectory(objDir);
+            string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: false,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.x64.CFG"), hwcheckBootCfg, Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-base-esp.img");
+            Fat32PartitionWriter.StagedFile[] bootFiles = [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)];
+            Fat32PartitionWriter.StagedFile[] basaltFiles =
+            [
+                new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
+                new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
+                new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
+                new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
+                new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
+                new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
+                new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
+            ];
             GptDiskFormatter.InitializeEspDisk(baseEspImg);
-            Fat32PartitionWriter.WriteEspPartition(
-                baseEspImg,
-                [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)],
-                [
-                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
-                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
-                    new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
-                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
-                    new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
-                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
-                    new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
-                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
-                ]);
+            Fat32PartitionWriter.WriteEspPartition(baseEspImg, bootFiles, basaltFiles);
+
+            string baseIsoPath = Path.Combine(artifactsDir, "basalt-base-x64.iso");
+            UefiIsoWriter.WriteHybridUefiIso(baseIsoPath, "BASALT_X64", bootFiles, basaltFiles);
 
             long totalBaseBytes =
                 new FileInfo(stagedBootEfi).Length +
@@ -676,7 +771,7 @@ namespace Basalt.ImageBuilder
                 new FileInfo(stagedNet).Length +
                 new FileInfo(stagedConsole).Length +
                 new FileInfo(stagedBootCfg).Length;
-            Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} (payload={totalBaseBytes} bytes)");
+            Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} and {baseIsoPath} (payload={totalBaseBytes} bytes)");
         }
 
         /// <summary>Stages optional desktop and foreign-compatibility packages under artifacts/packages/.</summary>

@@ -1,0 +1,350 @@
+using System;
+using Basalt.Kernel.Arch;
+using Basalt.Kernel.Audit;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
+using Basalt.Kernel.Tasks;
+
+namespace Basalt.Kernel.Tests
+{
+    /// <summary>Deterministic host verification covering Stage A1 PCID/ASID tags, KPTI user roots, and Stage A2 bounded direct thread handoff.</summary>
+    internal static unsafe class ContextIsolationTests
+    {
+        /// <summary>Runs all Stage A1 context-tag cache, sleeping-task revoke, KPTI root isolation, and Stage A2 direct handoff tests.</summary>
+        /// <param name="resetKernelWorld">Callback resetting the 128 MB host arena, allocator, PML4, and task tables.</param>
+        internal static void Run(Action resetKernelWorld)
+        {
+            TestContextTagCacheHitsWrapAndEpochs(resetKernelWorld);
+            TestSleepingTaskRevokeInvalidatesEverLoadedCores(resetKernelWorld);
+            TestKptiPairedRootsMirroringAndAuditConservation(resetKernelWorld);
+            TestBootOptionsKptiParsing();
+            TestDirectHandoffPolicyAndChannelCapture(resetKernelWorld);
+            TestRangeShootdownNoOpReprotectAndLocalTagPreserve(resetKernelWorld);
+        }
+
+        /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
+        /// <param name="cond">Boolean condition.</param>
+        /// <param name="message">Failure diagnostic message.</param>
+        private static void Assert(bool cond, string message)
+        {
+            if (!cond)
+            {
+                throw new InvalidOperationException($"[StageA1] {message}");
+            }
+        }
+
+        /// <summary>Verifies per-core PCID/ASID tag hits, 128-slot wraparound eviction, generation changes, epoch mismatches, and paired KPTI user PCID derivation.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestContextTagCacheHitsWrapAndEpochs(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ContextTagCache.Reset(8u);
+
+            Assert(ContextTagCache.ComputeTagForTask(1u) == 1, "Task 1 must map to tag 1");
+            Assert(ContextTagCache.ComputeTagForTask(128u) == 128, "Task 128 must map to tag 128");
+            Assert(ContextTagCache.ComputeTagForTask(129u) == 1, "Task 129 must wrap to tag 1");
+            Assert(ContextTagCache.ComputeKptiUserPcid(1) == 0x0801, "KPTI user PCID must set bit 11");
+            Assert(ContextTagCache.ComputeKptiUserPcid(128) == 0x0880, "KPTI user PCID for tag 128 must be 0x0880");
+
+            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 1UL, out ushort tag1), "First dispatch on CPU 0 must miss");
+            Assert(tag1 == 1, "Task 1 tag mismatch");
+            Assert(ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 1UL, out ushort tag1Hit), "Second identical dispatch on CPU 0 must hit");
+            Assert(tag1Hit == 1, "Task 1 hit tag mismatch");
+
+            Assert(!ContextTagCache.PrepareDispatch(1u, 1u, 1u, 0x100000UL, 1UL, out ushort tag1Cpu1), "First dispatch on CPU 1 must miss independently of CPU 0");
+            Assert(tag1Cpu1 == 1, "CPU 1 tag mismatch");
+            Assert(ContextTagCache.PrepareDispatch(1u, 1u, 1u, 0x100000UL, 1UL, out _), "Repeat dispatch on CPU 1 must hit");
+
+            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 2UL, out _), "Bumped mutation epoch must miss");
+            Assert(ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 2UL, out _), "Updated mutation epoch must hit on repeat");
+
+            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Bumped task generation must miss");
+            Assert(ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Updated task generation must hit on repeat");
+
+            Assert(!ContextTagCache.PrepareDispatch(0u, 129u, 1u, 0x200000UL, 1UL, out ushort wrapTag), "Wrapping task 129 must evict slot 0 and miss");
+            Assert(wrapTag == 1, "Wrap task 129 must reuse tag 1");
+            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Evicted task 1 must miss when returning to CPU 0");
+
+            CpuMask everMask;
+            CpuMask.Clear(&everMask);
+            CpuMask.AtomicSet(&everMask, 0u);
+            CpuMask.AtomicSet(&everMask, 1u);
+            ContextTagCache.InvalidateTaskAcrossMask(&everMask, 1u, 8u);
+            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "InvalidateTaskAcrossMask must force miss on CPU 0");
+            Assert(!ContextTagCache.PrepareDispatch(1u, 1u, 2u, 0x100000UL, 2UL, out _), "InvalidateTaskAcrossMask must force miss on CPU 1");
+        }
+
+        /// <summary>Verifies that revoking a shared VMO mapped in a sleeping task bumps its epoch and invalidates cached tags across EverLoadedCpuMask.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestSleepingTaskRevokeInvalidatesEverLoadedCores(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* owner = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* sleeper = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(owner != null && sleeper != null, "Failed to create owner and sleeper tasks");
+
+            Assert(VmoStore.Create(owner, 4096UL, 0UL, out ulong rootVmo) == KernelStatus.Ok, "VmoCreate failed");
+            Assert(VmoStore.Grant(owner, rootVmo, RightsMask.Read | RightsMask.Map, out ulong derivedVmo) == KernelStatus.Ok, "VmoGrant failed");
+
+            ulong targetVirt = 0x0000_0020_0000_0000UL;
+            Assert(TaskManager.TryInsertHandle(owner, ObjectKind.Task, RightsMask.AllTask, sleeper->TaskId, 0, out ulong sleeperTaskHandle, out _), "Task handle insert failed");
+            Assert(VmoStore.Map(owner, sleeperTaskHandle, derivedVmo, targetVirt, 0UL, 4096UL, MapProt.Read, out _) == KernelStatus.Ok, "Sleeper VmoMap failed");
+
+            CpuMask.AtomicSet(&sleeper->EverLoadedCpuMask, 5u);
+            ulong preRevokeEpoch = sleeper->Pml4MutationEpoch;
+            Assert(!ContextTagCache.PrepareDispatch(5u, sleeper->TaskId, sleeper->ObjectGeneration, sleeper->Pml4Physical, preRevokeEpoch, out ushort sleepTag), "Initial sleeper dispatch must miss");
+            Assert(ContextTagCache.PrepareDispatch(5u, sleeper->TaskId, sleeper->ObjectGeneration, sleeper->Pml4Physical, preRevokeEpoch, out _), "Warm sleeper dispatch must hit");
+
+            Assert(VmoStore.Revoke(owner, rootVmo) == KernelStatus.Ok, "Owner VmoRevoke failed");
+            Assert(sleeper->Pml4MutationEpoch > preRevokeEpoch, "Revoke must bump sleeping task Pml4MutationEpoch");
+            Assert(ContextTagCache.TryReadSlot(5u, sleepTag, out ContextTagSlot afterSlot), "Slot read failed");
+            Assert(afterSlot.MutationEpoch == 0UL, "Revoke must invalidate cached tag epoch on sleeping EverLoadedCpuMask core 5");
+            Assert(!ContextTagCache.PrepareDispatch(5u, sleeper->TaskId, sleeper->ObjectGeneration, sleeper->Pml4Physical, sleeper->Pml4MutationEpoch, out _), "Sleeper wakeup on core 5 must miss and flush TLB");
+            Assert(!PageTables.TryLookupUserPte(sleeper->Pml4Physical, targetVirt, out _), "Revoked PTE must be absent");
+
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, $"Post-revoke audit failed delta={audit.FrameAccountingDelta}");
+        }
+
+        /// <summary>Verifies paired KPTI user PML4 mirroring, strict higher-half template confinement, quota accounting, and zero-delta KernelAudit conservation.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestKptiPairedRootsMirroringAndAuditConservation(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            Assert(PageTables.InitializeKptiTemplate(), "InitializeKptiTemplate failed");
+            Assert(PageTables.KptiEnabled && PageTables.TaskRootFrameCount == 2UL, "KPTI must allocate 2 root frames per task");
+
+            ulong kptiFramePhys = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(kptiFramePhys != 0UL, "KPTI test backing frame allocation failed");
+            ulong kptiVirt = PageTables.HigherHalfBase + kptiFramePhys;
+            Assert(PageTables.MapKptiPage4K(kptiVirt, kptiFramePhys, PageTables.PtePresent | PageTables.PteNx), "MapKptiPage4K failed");
+            Assert(PageTables.AuditKptiTemplate() == 0UL, "Clean KPTI template failed isolation audit");
+
+            ulong kernelOnlyVirt = PageTables.HigherHalfBase + 0x0040_0000UL;
+            PageTables.Map2M(PageTables.Pml4Physical, kernelOnlyVirt, 0x0040_0000UL, PageTables.PtePresent | PageTables.PteWrite | PageTables.PteNx);
+
+            TaskControlBlock* root = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(root != null, "Root KPTI task creation failed");
+            Assert(PageTables.AuditKptiUserRoot(root->Pml4Physical) == 0UL, "Initial KPTI user root failed parity/confinement audit");
+
+            ulong vmoHandle;
+            Assert(VmoStore.Create(root, 8192UL, 0UL, out vmoHandle) == KernelStatus.Ok, "KPTI VmoCreate failed");
+            ulong lowSlotVirt = 0x0000_0010_0000_0000UL;
+            ulong highSlotVirt = 0x0000_0100_0000_0000UL;
+            Assert(VmoStore.Map(root, 0UL, vmoHandle, lowSlotVirt, 0UL, 4096UL, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Low PML4 slot map failed");
+            Assert(VmoStore.Map(root, 0UL, vmoHandle, highSlotVirt, 4096UL, 4096UL, MapProt.Read, out _) == KernelStatus.Ok, "High PML4 slot map failed");
+            Assert(PageTables.AuditKptiUserRoot(root->Pml4Physical) == 0UL, "KPTI user root must mirror new PML4[0..255] slots");
+
+            ulong userRootPhys = PageTables.GetTaskUserPml4Physical(root->Pml4Physical);
+            Assert(userRootPhys == root->Pml4Physical + PageTables.Page4K, "KPTI user root must be paired adjacent frame");
+            Assert(PageTables.TryLookupUserPte(userRootPhys, lowSlotVirt, out _), "Low user mapping must be visible through KPTI user root");
+            Assert(PageTables.TryLookupUserPte(userRootPhys, highSlotVirt, out _), "High user mapping must be visible through KPTI user root");
+
+            ulong* kptiUserPml4 = (ulong*)KernelPlatform.PhysToVirt(userRootPhys);
+            ulong* fullKernelPml4 = (ulong*)KernelPlatform.PhysToVirt(PageTables.Pml4Physical);
+            int kptiSlot = (int)((kptiVirt >> 39) & 0x1FFUL);
+            Assert((kptiUserPml4[kptiSlot] & PageTables.AddrMask) != (fullKernelPml4[kptiSlot] & PageTables.AddrMask),
+                "KPTI user root must NOT alias the full kernel higher-half PDPT containing direct-map RAM");
+
+            PhysicalAllocator.FreeFrame4K(kptiFramePhys);
+            AuditReport liveAudit = KernelAudit.VerifyAll();
+            Assert(liveAudit.Passed && liveAudit.FrameAccountingDelta == 0UL,
+                $"KPTI live audit failed delta={liveAudit.FrameAccountingDelta} sup={liveAudit.SupervisorBoundaryViolations} hdl={liveAudit.HandleIntegrityViolations}");
+
+            Assert(VmoStore.Map(root, 0UL, vmoHandle, lowSlotVirt, 0UL, 4096UL, MapProt.None, out _) == KernelStatus.Ok, "KPTI unmap low failed");
+            Assert(VmoStore.Map(root, 0UL, vmoHandle, highSlotVirt, 4096UL, 4096UL, MapProt.None, out _) == KernelStatus.Ok, "KPTI unmap high failed");
+            Assert(PageTables.AuditKptiUserRoot(root->Pml4Physical) == 0UL, "KPTI user root failed post-unmap audit");
+
+            TaskManager.DestroyHostTask(root);
+            AuditReport afterDestroy = KernelAudit.VerifyAll();
+            Assert(afterDestroy.Passed && afterDestroy.FrameAccountingDelta == 0UL,
+                $"KPTI post-destroy audit failed delta={afterDestroy.FrameAccountingDelta}");
+
+            resetKernelWorld();
+        }
+
+        /// <summary>Verifies BootOptions parsing for kpti=on and kpti=auto while rejecting insecure kpti=off.</summary>
+        private static void TestBootOptionsKptiParsing()
+        {
+            BootConfig cfg = BootOptions.CreateDefault();
+            Assert(cfg.ForceKpti == 0, "Default ForceKpti must be 0 (auto)");
+
+            byte* onBuf = stackalloc byte[8];
+            onBuf[0] = (byte)'k'; onBuf[1] = (byte)'p'; onBuf[2] = (byte)'t'; onBuf[3] = (byte)'i';
+            onBuf[4] = (byte)'='; onBuf[5] = (byte)'o'; onBuf[6] = (byte)'n';
+            Assert(BootOptions.ParseAscii(onBuf, 7, BootConfigSource.BootCfgFile, ref cfg), "kpti=on must parse");
+            Assert(cfg.ForceKpti == 1, "kpti=on must set ForceKpti=1");
+
+            byte* offBuf = stackalloc byte[8];
+            offBuf[0] = (byte)'k'; offBuf[1] = (byte)'p'; offBuf[2] = (byte)'t'; offBuf[3] = (byte)'i';
+            offBuf[4] = (byte)'='; offBuf[5] = (byte)'o'; offBuf[6] = (byte)'f'; offBuf[7] = (byte)'f';
+            Assert(!BootOptions.ParseAscii(offBuf, 8, BootConfigSource.LoadOptions, ref cfg), "kpti=off must be rejected");
+            Assert(cfg.ForceKpti == 1, "Rejected kpti=off must not clear ForceKpti");
+
+            byte* autoBuf = stackalloc byte[9];
+            autoBuf[0] = (byte)'k'; autoBuf[1] = (byte)'p'; autoBuf[2] = (byte)'t'; autoBuf[3] = (byte)'i';
+            autoBuf[4] = (byte)'='; autoBuf[5] = (byte)'a'; autoBuf[6] = (byte)'u'; autoBuf[7] = (byte)'t'; autoBuf[8] = (byte)'o';
+            Assert(BootOptions.ParseAscii(autoBuf, 9, BootConfigSource.LoadOptions, ref cfg), "kpti=auto must parse");
+            Assert(cfg.ForceKpti == 0, "kpti=auto must restore ForceKpti=0");
+        }
+
+        /// <summary>Verifies Stage A2 direct handoff 4-hop cap, remaining-deadline enforcement, older-runnable-thread refusal, and sole-waiter Call 5 capture.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestDirectHandoffPolicyAndChannelCapture(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TicklessPolicy.Reset();
+            TicklessPolicy.SetActiveCpuCount(4u);
+
+            ulong quantum = 1_600_000UL;
+            ulong deadline = 10_000_000UL + quantum;
+            Assert(TicklessPolicy.CanContinueDirectHandoff(0u, 10_100_000UL, deadline, quantum), "Hop 0 with remaining budget must allow handoff");
+            Assert(TicklessPolicy.CanContinueDirectHandoff(3u, 11_000_000UL, deadline, quantum), "Hop 3 with remaining budget must allow handoff");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(TicklessPolicy.MaxDirectHandoffHops, 10_100_000UL, deadline, quantum),
+                "Hop 4 must stop direct handoff chain");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(0u, deadline, deadline, quantum),
+                "Expired slice deadline must stop direct handoff");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(0u, deadline - (quantum / 32UL), deadline, quantum),
+                "Nearly-expired slice below minimum threshold must stop direct handoff");
+
+            TicklessPolicy.SetDirectHandoffHint(0u, sourceThreadId: 10u, targetThreadId: 20u, targetGen: 7u);
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 11u, out _, out _),
+                "Mismatched source thread must not consume another thread's hint");
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out _, out _),
+                "Failed consume must still clear stale hint");
+
+            TicklessPolicy.SetDirectHandoffHint(0u, sourceThreadId: 10u, targetThreadId: 20u, targetGen: 7u);
+            Assert(TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out uint claimedTid, out uint claimedGen) &&
+                claimedTid == 20u && claimedGen == 7u,
+                "Matching source thread must consume recorded handoff hint");
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out _, out _),
+                "Consumed hint must not fire twice");
+
+            Assert(TicklessPolicy.Enqueue(0u, 20u), "Enqueue target thread on local CPU 0 failed");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Sole thread on local CPU 0 must be claimable for direct handoff");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 0u, "Claimed thread must be removed from local runqueue");
+
+            Assert(TicklessPolicy.Enqueue(0u, 30u), "Enqueue older runnable thread on CPU 0 failed");
+            Assert(TicklessPolicy.Enqueue(0u, 20u), "Enqueue peer thread behind older thread failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Direct handoff must refuse when an older runnable thread is queued locally");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 2u, "Refused direct handoff must preserve both queued threads");
+            TicklessPolicy.ClearAllQueues();
+
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Enqueue target thread on idle remote CPU 1 failed");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Local CPU 0 with empty queue must claim sole target from remote CPU 1");
+            Assert(TicklessPolicy.GetRunnableCount(1u) == 0u, "Remote claim must pop target from remote CPU 1");
+
+            Assert(TicklessPolicy.Enqueue(1u, 30u), "Enqueue older thread on remote CPU 1 failed");
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Enqueue peer behind older thread on remote CPU 1 failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Remote direct handoff must refuse when remote queue holds an older thread");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u, donorHasCredit: true), "Credited donor must claim peer behind non-boosted remote thread");
+            Assert(TicklessPolicy.GetRunnableCount(1u) == 1u, "Credited remote claim must preserve older remote thread");
+            Assert(TicklessPolicy.EnqueueFront(0u, 40u, setBoostWake: true), "Enqueue local boosted waiter failed");
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Re-enqueue peer on remote CPU 1 failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u, donorHasCredit: true), "Credited donor must yield when a different boosted waiter sits on local CPU");
+            TicklessPolicy.ClearAllQueues();
+
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "Channel handoff test tasks failed");
+            Assert(VmoStore.Create(taskA, 4096UL, 0UL, out ulong ringVmo) == KernelStatus.Ok, "Ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(taskA, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "ChannelCreate failed");
+
+            ChannelStore.BeginWait(taskA, callerThreadId: 5u, callerCpuId: 0u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 1000UL,
+                out KernelStatus wSt, out _, out bool blocked);
+            Assert(wSt == KernelStatus.Ok && blocked, "Single waiter must block on epB");
+            Assert(ChannelStore.Signal(taskA, epA, 2000UL, out uint singleTid, out uint singleGen) == KernelStatus.Ok, "Single waiter Signal failed");
+            Assert(singleTid == 5u && singleGen == 1u, $"Single waiter Signal must report thread 5 gen 1, got tid={singleTid} gen={singleGen}");
+
+            ChannelStore.BeginWait(taskA, callerThreadId: 6u, callerCpuId: 0u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 3000UL,
+                out _, out _, out bool b6);
+            ChannelStore.BeginWait(taskA, callerThreadId: 7u, callerCpuId: 1u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 3000UL,
+                out _, out _, out bool b7);
+            Assert(b6 && b7, "Two waiters must block");
+            Assert(ChannelStore.Signal(taskA, epA, 4000UL, out uint multiTid, out _) == KernelStatus.Ok, "Two-waiter Signal failed");
+            Assert(multiTid == 6u, "Signal wakes one channel consumer at a time when SignalPending is consumed");
+            ChannelStore.CancelThreadWaitLocked(7u);
+
+            Assert(ChannelStore.Signal(taskA, epA, 5000UL, out uint noWaiterTid, out uint noWaiterGen) == KernelStatus.Ok, "Zero-waiter Signal failed");
+            Assert(noWaiterTid == 0u && noWaiterGen == 0u, "Zero-waiter Signal must report no handoff target");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Stage A2 post-test audit must conserve every frame");
+        }
+
+        /// <summary>Verifies range TLB shootdowns up to 32 pages, no-op reprotect elision, local tag preservation, and >32-page full-flush escalation.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestRangeShootdownNoOpReprotectAndLocalTagPreserve(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Range shootdown test task creation failed");
+
+            uint localCpu = KernelPlatform.GetCurrentCpuId();
+            uint remoteCpu = (localCpu + 1u) & 63u;
+            CpuMask.AtomicSet(&task->ActiveCpuMask, localCpu);
+            CpuMask.AtomicSet(&task->EverLoadedCpuMask, localCpu);
+            CpuMask.AtomicSet(&task->EverLoadedCpuMask, remoteCpu);
+
+            ulong vmoSize = 40UL * PageTables.Page4K;
+            Assert(VmoStore.Create(task, vmoSize, 0UL, out ulong vmoHandle) == KernelStatus.Ok, "Range test VMO create failed");
+            ulong baseVirt = 0x0000_0030_0000_0000UL;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, vmoSize, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Range test VMO map failed");
+
+            Assert(!ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out ushort tag), "Initial local dispatch must miss");
+            Assert(!ContextTagCache.PrepareDispatch(remoteCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Initial remote dispatch must miss");
+
+            ulong shootsBefore = KernelPlatform.TlbShootdownCount;
+            ulong flushesBefore = KernelPlatform.TlbFlushCount;
+            ulong invlpgBefore = KernelPlatform.InvlpgCount;
+            ulong epochBefore = task->Pml4MutationEpoch;
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.Read | MapProt.Write | MapProt.Replace, out _) == KernelStatus.Ok, "No-op reprotect failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore, "No-op reprotect must not trigger TLB shootdown");
+            Assert(task->Pml4MutationEpoch == epochBefore, "No-op reprotect must not bump Pml4MutationEpoch");
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.Read | MapProt.Replace, out _) == KernelStatus.Ok, "4-page RW->RO reprotect failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "4-page reprotect must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "4-page reprotect must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 4UL, "4-page reprotect must record 4 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after range reprotect");
+            Assert(!ContextTagCache.PrepareDispatch(remoteCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Inactive remote CPU tag must be invalidated");
+
+            shootsBefore = KernelPlatform.TlbShootdownCount;
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            invlpgBefore = KernelPlatform.InvlpgCount;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "4-page unmap failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "4-page unmap must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "4-page unmap must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 4UL, "4-page unmap must record 4 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after range unmap");
+
+            shootsBefore = KernelPlatform.TlbShootdownCount;
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt + (4UL * PageTables.Page4K), 4UL * PageTables.Page4K, 36UL * PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "36-page unmap failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "36-page unmap must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore + 1UL, "36-page unmap (>32 pages) must escalate to full flush");
+            Assert(ContextTagCache.TryReadSlot(localCpu, tag, out ContextTagSlot afterFull) && afterFull.MutationEpoch == 0UL, "Full flush unmap must invalidate local CPU tag");
+
+            Assert(VmoStore.Create(task, 8UL * PageTables.Page4K, 0UL, out ulong smallVmo) == KernelStatus.Ok, "Small VMO create failed");
+            Assert(VmoStore.Map(task, 0UL, smallVmo, baseVirt, 0UL, 8UL * PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Small VMO map failed");
+            Assert(!ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Post-map dispatch must prime local tag");
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            invlpgBefore = KernelPlatform.InvlpgCount;
+            Assert(TaskManager.TryResolveHandleLocked(task, smallVmo, ObjectKind.Vmo, out CapabilitySlot* smallSlot), "Small VMO slot lookup failed");
+            Assert(VmoStore.CloseVmoHandleLocked(task, smallSlot, HandleCodec.GetSlotIndex(smallVmo)) == KernelStatus.Ok, "Small VMO close failed");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "Single-mapping 8-page VMO close must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 8UL, "Single-mapping 8-page VMO close must record 8 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after single-mapping 8-page VMO close");
+
+            TaskManager.DestroyHostTask(task);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "Range shootdown test must conserve every frame");
+        }
+    }
+}

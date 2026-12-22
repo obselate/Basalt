@@ -85,6 +85,9 @@ public shared class SupervisorProgram {
 
         if autoHalt == 0U || hwCompat != 0U {
             if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
+                RootSystemConsole.BeginEvent("boot", "interactive_start", "fail")
+                RootSystemConsole.FieldHex("stage", SipAbi.ReadU64(resultVaddr + 0x68UL))
+                RootSystemConsole.EndEvent()
                 RootSystemConsole.WriteLine("[FAIL] Interactive Base OS service startup failed")
                 RootSystemConsole.RequestHalt(1UL)
                 return
@@ -386,6 +389,7 @@ public shared class SupervisorProgram {
         var frameP100Us uint64 = 0UL
         if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
+            serviceEp,
             seed,
             resultVaddr,
             out svcBusOk,
@@ -438,6 +442,10 @@ public shared class SupervisorProgram {
 
         ServiceBus.ShutdownAllServices()
 
+        let settleEnd = SipAbi.ReadTsc() + (tscHz / 1000UL)
+        while SipAbi.ReadTsc() < settleEnd {
+            SipAbi.SpinPause()
+        }
         let _ = RootSystemConsole.RequestAudit()
         let irqsBefore = RootSystemConsole.ReadSnapshotSlot(65UL) & 0xFFFFFFFFUL
         let spinEnd = SipAbi.ReadTsc() + (tscHz / 50UL)
@@ -798,9 +806,13 @@ public shared class SupervisorProgram {
         TouchSysqualWindow(vmo, 0x0000008008800000UL)
         TouchSysqualWindow(vmo, 0x0000008010000000UL)
         TouchSysqualWindow(vmo, 0x0000008012000000UL)
-        TouchSysqualWindow(vmo, 0x0000008014000000UL)
-        TouchSysqualWindow(vmo, 0x0000008014200000UL)
         TouchSysqualWindow(vmo, 0x0000008020000000UL)
+        TouchSysqualWindow(vmo, 0x0000008024000000UL)
+        TouchSysqualWindow(vmo, 0x0000008024200000UL)
+        TouchSysqualWindow(vmo, 0x0000008030000000UL)
+        TouchSysqualWindow(vmo, 0x0000008030200000UL)
+        TouchSysqualWindow(vmo, 0x0000008034000000UL)
+        TouchSysqualWindow(vmo, 0x0000008034200000UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         PackageServiceHost.Prewarm()
     }

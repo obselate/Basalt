@@ -67,8 +67,8 @@ namespace Basalt.Kernel.Memory
         /// <summary>Number of currently active <see cref="VmoMappingEntry"/> records in this block (0 to 127).</summary>
         internal uint LiveCount;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad;
+        /// <summary>One-based hierarchical quota group charged for this 4 KB overflow block, or 0 if unconstrained.</summary>
+        internal uint ChargedQuotaGroupId;
 
         /// <summary>Raw byte backing store for 127 32-byte <see cref="VmoMappingEntry"/> records.</summary>
         internal fixed byte Entries[127 * 32];
@@ -84,8 +84,8 @@ namespace Basalt.Kernel.Memory
         /// <summary>Number of currently active <see cref="VmoDerivedHandleEntry"/> records in this block (0 to 255).</summary>
         internal uint LiveCount;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad;
+        /// <summary>One-based hierarchical quota group charged for this 4 KB overflow block, or 0 if unconstrained.</summary>
+        internal uint ChargedQuotaGroupId;
 
         /// <summary>Raw byte backing store for 255 16-byte <see cref="VmoDerivedHandleEntry"/> records.</summary>
         internal fixed byte Entries[255 * 16];
@@ -148,6 +148,15 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Physical head pointer of the demand-paged <see cref="VmoDerivedBlock"/> overflow chain, or 0 when empty.</summary>
         internal ulong DerivedOverflowHeadPhys;
+
+        /// <summary>One-based hierarchical quota group permanently charged for this VMO's backing and radix frames until destruction, or 0 if unconstrained.</summary>
+        internal uint ChargedQuotaGroupId;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint QuotaPad;
+
+        /// <summary>Exact count of backing plus radix metadata 4 KB frames charged to <see cref="ChargedQuotaGroupId"/>.</summary>
+        internal ulong ChargedFrameCount;
 
         /// <summary>Top-level radix slots: inline backing frame addresses (depth 0), L0 frame-list pages (depth 1), or L1 directory pages (depth 2).</summary>
         internal fixed ulong FrameListPages[32];
@@ -247,9 +256,10 @@ namespace Basalt.Kernel.Memory
         /// <summary>Allocates a free mapping record slot from <paramref name="vmo"/>'s inline slots or demand-paged overflow chain.</summary>
         /// <param name="vmo">Target active VMO descriptor.</param>
         /// <param name="allowEmergencyReserve">True for root tasks permitted to consume the emergency frame reserve.</param>
+        /// <param name="quotaGroupId">One-based hierarchical quota group charged if a new 4 KB overflow block is allocated.</param>
         /// <param name="outBlock">Receives the owning overflow block pointer, or null when allocated inline.</param>
         /// <returns>Pointer to the allocated <see cref="VmoMappingEntry"/> slot, or null on out-of-memory.</returns>
-        private static VmoMappingEntry* AllocateMappingSlotLocked(VmoObject* vmo, bool allowEmergencyReserve, out VmoMappingBlock* outBlock)
+        private static VmoMappingEntry* AllocateMappingSlotLocked(VmoObject* vmo, bool allowEmergencyReserve, uint quotaGroupId, out VmoMappingBlock* outBlock)
         {
             outBlock = null;
             VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
@@ -283,14 +293,27 @@ namespace Basalt.Kernel.Memory
             {
                 return null;
             }
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                return null;
+            }
             ulong newPhys = PhysicalAllocator.AllocZeroFrame4K();
             if (newPhys == 0UL)
             {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
                 return null;
+            }
+            if (quotaGroupId != 0u)
+            {
+                TaskQuotaStore.AddReferenceLocked(quotaGroupId);
             }
             VmoMappingBlock* newBlk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(newPhys);
             newBlk->NextBlockPhys = vmo->MappingOverflowHeadPhys;
             newBlk->LiveCount = 0u;
+            newBlk->ChargedQuotaGroupId = quotaGroupId;
             vmo->MappingOverflowHeadPhys = newPhys;
             vmo->MetadataPageCount++;
             outBlock = newBlk;
@@ -332,7 +355,14 @@ namespace Basalt.Kernel.Memory
                     {
                         vmo->MappingOverflowHeadPhys = block->NextBlockPhys;
                     }
+                    uint blkQg = block->ChargedQuotaGroupId;
+                    block->ChargedQuotaGroupId = 0u;
                     PhysicalAllocator.FreeFrame4K(blockPhys);
+                    if (blkQg != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                        TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                    }
                     if (vmo->MetadataPageCount > 0u)
                     {
                         vmo->MetadataPageCount--;
@@ -344,9 +374,10 @@ namespace Basalt.Kernel.Memory
         /// <summary>Allocates a free derived handle slot from <paramref name="vmo"/>'s inline slots or demand-paged overflow chain.</summary>
         /// <param name="vmo">Target active VMO descriptor.</param>
         /// <param name="allowEmergencyReserve">True for root tasks permitted to consume the emergency frame reserve.</param>
+        /// <param name="quotaGroupId">One-based hierarchical quota group charged if a new 4 KB overflow block is allocated.</param>
         /// <param name="outBlock">Receives the owning overflow block pointer, or null when allocated inline.</param>
         /// <returns>Pointer to the allocated <see cref="VmoDerivedHandleEntry"/> slot, or null on out-of-memory.</returns>
-        private static VmoDerivedHandleEntry* AllocateDerivedSlotLocked(VmoObject* vmo, bool allowEmergencyReserve, out VmoDerivedBlock* outBlock)
+        private static VmoDerivedHandleEntry* AllocateDerivedSlotLocked(VmoObject* vmo, bool allowEmergencyReserve, uint quotaGroupId, out VmoDerivedBlock* outBlock)
         {
             outBlock = null;
             VmoDerivedHandleEntry* inlineDer = (VmoDerivedHandleEntry*)vmo->InlineDerived;
@@ -380,14 +411,27 @@ namespace Basalt.Kernel.Memory
             {
                 return null;
             }
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                return null;
+            }
             ulong newPhys = PhysicalAllocator.AllocZeroFrame4K();
             if (newPhys == 0UL)
             {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
                 return null;
+            }
+            if (quotaGroupId != 0u)
+            {
+                TaskQuotaStore.AddReferenceLocked(quotaGroupId);
             }
             VmoDerivedBlock* newBlk = (VmoDerivedBlock*)PhysicalAllocator.PhysToVirt(newPhys);
             newBlk->NextBlockPhys = vmo->DerivedOverflowHeadPhys;
             newBlk->LiveCount = 0u;
+            newBlk->ChargedQuotaGroupId = quotaGroupId;
             vmo->DerivedOverflowHeadPhys = newPhys;
             vmo->MetadataPageCount++;
             outBlock = newBlk;
@@ -429,7 +473,14 @@ namespace Basalt.Kernel.Memory
                     {
                         vmo->DerivedOverflowHeadPhys = block->NextBlockPhys;
                     }
+                    uint blkQg = block->ChargedQuotaGroupId;
+                    block->ChargedQuotaGroupId = 0u;
                     PhysicalAllocator.FreeFrame4K(blockPhys);
+                    if (blkQg != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                        TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                    }
                     if (vmo->MetadataPageCount > 0u)
                     {
                         vmo->MetadataPageCount--;
@@ -453,7 +504,14 @@ namespace Basalt.Kernel.Memory
             {
                 VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
                 ulong next = blk->NextBlockPhys;
+                uint blkQg = blk->ChargedQuotaGroupId;
+                blk->ChargedQuotaGroupId = 0u;
                 PhysicalAllocator.FreeFrame4K(blkPhys);
+                if (blkQg != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                    TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                }
                 if (vmo->MetadataPageCount > 0u)
                 {
                     vmo->MetadataPageCount--;
@@ -478,7 +536,14 @@ namespace Basalt.Kernel.Memory
             {
                 VmoDerivedBlock* blk = (VmoDerivedBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
                 ulong next = blk->NextBlockPhys;
+                uint blkQg = blk->ChargedQuotaGroupId;
+                blk->ChargedQuotaGroupId = 0u;
                 PhysicalAllocator.FreeFrame4K(blkPhys);
+                if (blkQg != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                    TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                }
                 if (vmo->MetadataPageCount > 0u)
                 {
                     vmo->MetadataPageCount--;
@@ -508,7 +573,14 @@ namespace Basalt.Kernel.Memory
                     {
                         vmo->MappingOverflowHeadPhys = next;
                     }
+                    uint blkQg = blk->ChargedQuotaGroupId;
+                    blk->ChargedQuotaGroupId = 0u;
                     PhysicalAllocator.FreeFrame4K(blkPhys);
+                    if (blkQg != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                        TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                    }
                     if (vmo->MetadataPageCount > 0u)
                     {
                         vmo->MetadataPageCount--;
@@ -542,7 +614,14 @@ namespace Basalt.Kernel.Memory
                     {
                         vmo->DerivedOverflowHeadPhys = next;
                     }
+                    uint blkQg = blk->ChargedQuotaGroupId;
+                    blk->ChargedQuotaGroupId = 0u;
                     PhysicalAllocator.FreeFrame4K(blkPhys);
+                    if (blkQg != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(blkQg, 1UL);
+                        TaskQuotaStore.ReleaseReferenceLocked(blkQg);
+                    }
                     if (vmo->MetadataPageCount > 0u)
                     {
                         vmo->MetadataPageCount--;
@@ -808,8 +887,13 @@ namespace Basalt.Kernel.Memory
             TaskControlBlock* ownerTask = TaskManager.GetTaskById(ownerTaskId);
             bool allowEmergency = internalOwned != 0u || (ownerTask != null && ownerTask->IsRootTask != 0u);
             ulong totalNeededFrames = (ulong)pageCount + radixMetaPages;
+            uint ownerQuotaGroup = ownerTask != null ? ownerTask->QuotaGroupId : 0u;
             if (PhysicalAllocator.FreeFrameCount < totalNeededFrames ||
                 (!allowEmergency && !PhysicalAllocator.HasUnprivilegedHeadroom(totalNeededFrames)))
+            {
+                return KernelStatus.OutOfMemory;
+            }
+            if (ownerQuotaGroup != 0u && !TaskQuotaStore.TryChargeFramesLocked(ownerQuotaGroup, totalNeededFrames))
             {
                 return KernelStatus.OutOfMemory;
             }
@@ -836,6 +920,10 @@ namespace Basalt.Kernel.Memory
             }
             if (freeId < 0)
             {
+                if (ownerQuotaGroup != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(ownerQuotaGroup, totalNeededFrames);
+                }
                 return KernelStatus.OutOfMemory;
             }
 
@@ -859,6 +947,10 @@ namespace Basalt.Kernel.Memory
                     {
                         FreeRadixTreeLocked(vmo, allocatedBackingPages: 0u, quarantineBackingFrames: false);
                         ResetVmoDescriptorLocked(vmo, l, nextGen);
+                        if (ownerQuotaGroup != 0u)
+                        {
+                            TaskQuotaStore.RefundFramesLocked(ownerQuotaGroup, totalNeededFrames);
+                        }
                         return KernelStatus.OutOfMemory;
                     }
                     vmo->FrameListPages[l] = listPhys;
@@ -875,6 +967,10 @@ namespace Basalt.Kernel.Memory
                     {
                         FreeRadixTreeLocked(vmo, allocatedBackingPages: 0u, quarantineBackingFrames: false);
                         ResetVmoDescriptorLocked(vmo, d, nextGen);
+                        if (ownerQuotaGroup != 0u)
+                        {
+                            TaskQuotaStore.RefundFramesLocked(ownerQuotaGroup, totalNeededFrames);
+                        }
                         return KernelStatus.OutOfMemory;
                     }
                     vmo->FrameListPages[d] = l1Phys;
@@ -888,6 +984,10 @@ namespace Basalt.Kernel.Memory
                         {
                             FreeRadixTreeLocked(vmo, allocatedBackingPages: 0u, quarantineBackingFrames: false);
                             ResetVmoDescriptorLocked(vmo, d + 1u, nextGen);
+                            if (ownerQuotaGroup != 0u)
+                            {
+                                TaskQuotaStore.RefundFramesLocked(ownerQuotaGroup, totalNeededFrames);
+                            }
                             return KernelStatus.OutOfMemory;
                         }
                         l1Virt[l] = l0Phys;
@@ -897,16 +997,45 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            for (uint p = 0; p < pageCount; p++)
+            uint p = 0u;
+            while (p < pageCount)
             {
+                if ((pageCount - p) >= 512u)
+                {
+                    ulong frame2M = PhysicalAllocator.AllocZeroFrame2M();
+                    if (frame2M == 0UL && IommuDomainStore.PendingFlushFrameCount > 0u)
+                    {
+                        _ = IommuDomainStore.DrainPendingDestroyedVmoFlushesLocked();
+                        frame2M = PhysicalAllocator.AllocZeroFrame2M();
+                    }
+                    if (frame2M != 0UL)
+                    {
+                        for (uint k = 0u; k < 512u; k++)
+                        {
+                            SetBackingFramePhys(vmo, p + k, frame2M + ((ulong)k * Page4K));
+                        }
+                        p += 512u;
+                        continue;
+                    }
+                }
                 ulong frame = PhysicalAllocator.AllocZeroFrame4K();
-                if (frame == 0)
+                if (frame == 0UL && IommuDomainStore.PendingFlushFrameCount > 0u)
+                {
+                    _ = IommuDomainStore.DrainPendingDestroyedVmoFlushesLocked();
+                    frame = PhysicalAllocator.AllocZeroFrame4K();
+                }
+                if (frame == 0UL)
                 {
                     FreeRadixTreeLocked(vmo, allocatedBackingPages: p, quarantineBackingFrames: false);
                     ResetVmoDescriptorLocked(vmo, topSlots, nextGen);
+                    if (ownerQuotaGroup != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(ownerQuotaGroup, totalNeededFrames);
+                    }
                     return KernelStatus.OutOfMemory;
                 }
                 SetBackingFramePhys(vmo, p, frame);
+                p++;
             }
 
             vmo->Active = 1;
@@ -914,6 +1043,12 @@ namespace Basalt.Kernel.Memory
             vmo->ByteSize = (ulong)pageCount * Page4K;
             vmo->Revoked = 0;
             vmo->InternalOwned = internalOwned;
+            if (ownerQuotaGroup != 0u)
+            {
+                TaskQuotaStore.AddReferenceLocked(ownerQuotaGroup);
+                vmo->ChargedQuotaGroupId = ownerQuotaGroup;
+                vmo->ChargedFrameCount = totalNeededFrames;
+            }
             if (ownerTask != null)
             {
                 ownerTask->OwnedVmoCount++;
@@ -1706,13 +1841,14 @@ namespace Basalt.Kernel.Memory
             if (needsSplit)
             {
                 bool allowEmergency = targetTask->IsRootTask != 0u;
-                splitSlot = AllocateMappingSlotLocked(vmo, allowEmergency, out splitBlock);
+                splitSlot = AllocateMappingSlotLocked(vmo, allowEmergency, targetTask->QuotaGroupId, out splitBlock);
                 if (splitSlot == null)
                 {
                     return KernelStatus.OutOfMemory;
                 }
             }
 
+            ulong preOpEpoch = targetTask->Pml4MutationEpoch;
             for (uint p = 0; p < pageCount; p++)
             {
                 PageTables.UnmapUser4K(
@@ -1758,17 +1894,33 @@ namespace Basalt.Kernel.Memory
                     32u)
                 : 0u;
 
-            int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
+            uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+            bool fullFlush = pageCount > KernelPlatform.MaxRangeShootdownPages || unlinkedCount > 0u;
+            uint localCpu = KernelPlatform.GetCurrentCpuId();
+            bool localMatchedPreEpoch = !fullFlush &&
+                KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, preOpEpoch);
+            ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
+            int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
             CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush: pageCount > 1u || unlinkedCount > 0u);
+                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
+                if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                {
+                    ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                }
             }
             for (uint f = 0; f < unlinkedCount; f++)
             {
                 PhysicalAllocator.FreeFrame4K(unlinkedTables[f]);
+            }
+            if (unlinkedCount > 0u && targetTask->QuotaGroupId != 0u)
+            {
+                TaskQuotaStore.RefundFramesLocked(targetTask->QuotaGroupId, unlinkedCount);
             }
 
             outUnmappedVaddr = vaddrHint;
@@ -2089,28 +2241,44 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.AccessDenied;
             }
+            ulong preOpEpoch = targetTask->Pml4MutationEpoch;
             for (uint p = 0; p < pageCount; p++)
             {
                 ulong vaddr = vaddrHint + ((ulong)p * Page4K);
                 ulong phys = GetBackingFramePhys(vmo, startPage + p);
                 bool mapped = vmo->MmioPhysBase != 0UL
                     ? (vmo->IsWriteCombining != 0
-                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount)
-                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount))
-                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount);
+                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId)
+                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId))
+                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId);
                 if (!mapped)
                 {
                     return KernelStatus.OutOfMemory;
                 }
             }
 
-            int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
-            CpuMask shootdownMask;
-            CpuMask.Clear(&shootdownMask, cpuWords);
-            CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
-            if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
+            if (targetTask->Pml4MutationEpoch != preOpEpoch)
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush: pageCount > 1u);
+                uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+                bool fullFlush = pageCount > KernelPlatform.MaxRangeShootdownPages;
+                uint localCpu = KernelPlatform.GetCurrentCpuId();
+                bool localMatchedPreEpoch = !fullFlush &&
+                    KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                    KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                    ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, preOpEpoch);
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
+                int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
+                CpuMask shootdownMask;
+                CpuMask.Clear(&shootdownMask, cpuWords);
+                CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
+                if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
+                {
+                    KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
+                    if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                    {
+                        ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                    }
+                }
             }
 
             outMappedVaddr = vaddrHint;
@@ -2258,7 +2426,7 @@ namespace Basalt.Kernel.Memory
             if (leftEntry == null && rightEntry == null)
             {
                 bool allowEmergency = allowSystemUserRange || targetTask->IsRootTask != 0u;
-                newSlot = AllocateMappingSlotLocked(vmo, allowEmergency, out newSlotBlock);
+                newSlot = AllocateMappingSlotLocked(vmo, allowEmergency, targetTask->QuotaGroupId, out newSlotBlock);
                 if (newSlot == null)
                 {
                     return KernelStatus.OutOfMemory;
@@ -2272,9 +2440,9 @@ namespace Basalt.Kernel.Memory
                 ulong phys = GetBackingFramePhys(vmo, startPage + p);
                 bool mapped = vmo->MmioPhysBase != 0UL
                     ? (vmo->IsWriteCombining != 0
-                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount)
-                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount))
-                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount);
+                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId)
+                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId))
+                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount, quotaGroupId: targetTask->QuotaGroupId);
                 if (!mapped)
                 {
                     for (uint k = 0; k < p; k++)
@@ -2389,7 +2557,7 @@ namespace Basalt.Kernel.Memory
                 return KernelStatus.Revoked;
             }
 
-            VmoDerivedHandleEntry* derivedSlot = AllocateDerivedSlotLocked(vmo, caller->IsRootTask != 0u, out VmoDerivedBlock* derivedBlock);
+            VmoDerivedHandleEntry* derivedSlot = AllocateDerivedSlotLocked(vmo, caller->IsRootTask != 0u, caller->QuotaGroupId, out VmoDerivedBlock* derivedBlock);
             if (derivedSlot == null)
             {
                 return KernelStatus.OutOfMemory;
@@ -2424,16 +2592,19 @@ namespace Basalt.Kernel.Memory
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Revoke(TaskControlBlock* caller, ulong vmoHandle)
         {
+            ShardedLockTable.AcquireSubtreeRevokeBarrier();
+            KernelStatus status;
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             fixed (TicketSpinLock* vlk = &VmoLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = RevokeLocked(caller, vmoHandle);
+                status = RevokeLocked(caller, vmoHandle);
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
-                return status;
             }
+            ShardedLockTable.ReleaseSubtreeRevokeBarrier();
+            return status;
         }
 
         /// <summary>Revokes derived VMO handles and mappings while the caller holds both TaskLock and VmoLock.</summary>
@@ -2548,6 +2719,7 @@ namespace Basalt.Kernel.Memory
                         flushLocalTlb: false,
                         mutationEpoch: &targetTask->Pml4MutationEpoch);
                 }
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, KernelPlatform.GetOnlineCpuCount());
                 CpuMask.OrFencedInto(shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
                 if (targetTask->VmoRefCount > 0)
                 {
@@ -2660,6 +2832,25 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Captures single-mapping range metadata during VMO teardown so small single-mapped VMOs avoid full CR3 flushes.</summary>
+        private struct DestroyShootdownSummary
+        {
+            /// <summary>Number of active mapping entries unmapped during teardown.</summary>
+            internal uint MappingCount;
+
+            /// <summary>Starting Ring-3 virtual address of the first unmapped entry.</summary>
+            internal ulong SingleVaddr;
+
+            /// <summary>Page count of the first unmapped entry.</summary>
+            internal uint SinglePageCount;
+
+            /// <summary>Task control block owning the first unmapped entry.</summary>
+            internal TaskControlBlock* SingleTask;
+
+            /// <summary>True when the executing CPU's context tag matched <see cref="SingleTask"/> prior to unmapping.</summary>
+            internal bool LocalMatchedPreEpoch;
+        }
+
         /// <summary>Unmaps, shoots down TLBs, and frees or quarantines every physical frame belonging to <paramref name="vmoId"/> while holding TaskLock and VmoLock.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <returns>True when all hardware DMA invalidations for this VMO were confirmed, or false when backing frames had to be quarantined.</returns>
@@ -2675,17 +2866,34 @@ namespace Basalt.Kernel.Memory
                 return true;
             }
 
-            bool dmaFlushed = vmo->DmaBindCount == 0 || IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false);
+            uint deferredFlushDeviceId = 0u;
+            bool allowDeferredFlush = vmo->UnconfirmedDma == 0u && vmo->MmioPhysBase == 0UL;
+            bool dmaFlushed = vmo->DmaBindCount == 0 ||
+                IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false, allowDeferredFlush, out deferredFlushDeviceId);
             bool confirmed = dmaFlushed && vmo->UnconfirmedDma == 0u;
             int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
-            UnmapAndInvalidateVmoLocked(vmoId, &shootdownMask, cpuWords);
+            DestroyShootdownSummary summary = default;
+            UnmapAndInvalidateVmoLocked(vmoId, &shootdownMask, cpuWords, &summary);
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, 0, fullFlush: true);
+                bool fullFlush = summary.MappingCount != 1u ||
+                    summary.SinglePageCount == 0u ||
+                    summary.SinglePageCount > KernelPlatform.MaxRangeShootdownPages;
+                KernelPlatform.ShootdownTlb(&shootdownMask, fullFlush ? 0UL : summary.SingleVaddr, fullFlush, fullFlush ? 1u : summary.SinglePageCount);
+                uint localCpu = KernelPlatform.GetCurrentCpuId();
+                if (!fullFlush && summary.LocalMatchedPreEpoch && summary.SingleTask != null && CpuMask.Test(&shootdownMask, localCpu))
+                {
+                    ContextTagCache.RestoreSlotEpoch(
+                        localCpu,
+                        summary.SingleTask->TaskId,
+                        summary.SingleTask->ObjectGeneration,
+                        summary.SingleTask->Pml4Physical,
+                        summary.SingleTask->Pml4MutationEpoch);
+                }
             }
-            FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed);
+            FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed, deferredFlushDeviceId: confirmed ? deferredFlushDeviceId : 0u);
             return confirmed;
         }
 
@@ -2693,7 +2901,8 @@ namespace Basalt.Kernel.Memory
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="shootdownMask">Cumulative multi-word bitmask of CPUs requiring TLB shootdown before physical frame release.</param>
         /// <param name="cpuWords">Active 64-bit word count of <paramref name="shootdownMask"/>.</param>
-        private static void UnmapAndInvalidateVmoLocked(uint vmoId, CpuMask* shootdownMask, int cpuWords)
+        /// <param name="summary">Optional single-mapping range summary populated for targeted teardown shootdowns, or null for whole-task teardown.</param>
+        private static void UnmapAndInvalidateVmoLocked(uint vmoId, CpuMask* shootdownMask, int cpuWords, DestroyShootdownSummary* summary)
         {
             VmoObject* vmo = GetVmoPtr(vmoId);
             if (vmo->ActiveMappingCount > 0u || vmo->MappingOverflowHeadPhys != 0UL)
@@ -2701,7 +2910,7 @@ namespace Basalt.Kernel.Memory
                 VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
                 for (int i = 0; i < InlineMappingCount; i++)
                 {
-                    UnmapSingleMappingEntryLocked(inlineMaps + i, shootdownMask, cpuWords);
+                    UnmapSingleMappingEntryLocked(inlineMaps + i, shootdownMask, cpuWords, summary);
                 }
                 ulong blkPhys = vmo->MappingOverflowHeadPhys;
                 while (blkPhys != 0UL)
@@ -2710,7 +2919,7 @@ namespace Basalt.Kernel.Memory
                     VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
                     for (int i = 0; i < MappingsPerOverflowBlock; i++)
                     {
-                        UnmapSingleMappingEntryLocked(entries + i, shootdownMask, cpuWords);
+                        UnmapSingleMappingEntryLocked(entries + i, shootdownMask, cpuWords, summary);
                     }
                     blkPhys = blk->NextBlockPhys;
                 }
@@ -2743,7 +2952,8 @@ namespace Basalt.Kernel.Memory
         /// <param name="entry">Mapping record to tear down.</param>
         /// <param name="shootdownMask">Cumulative CPU mask requiring TLB shootdown.</param>
         /// <param name="cpuWords">Active 64-bit word count of <paramref name="shootdownMask"/>.</param>
-        private static void UnmapSingleMappingEntryLocked(VmoMappingEntry* entry, CpuMask* shootdownMask, int cpuWords)
+        /// <param name="summary">Optional single-mapping range summary updated before invalidation.</param>
+        private static void UnmapSingleMappingEntryLocked(VmoMappingEntry* entry, CpuMask* shootdownMask, int cpuWords, DestroyShootdownSummary* summary)
         {
             if (entry->Active == 0)
             {
@@ -2752,6 +2962,22 @@ namespace Basalt.Kernel.Memory
             TaskControlBlock* targetTask = TaskManager.GetTaskById(entry->TaskId);
             if (targetTask != null && targetTask->Pml4Physical != 0)
             {
+                if (summary != null)
+                {
+                    if (summary->MappingCount == 0u)
+                    {
+                        uint localCpu = KernelPlatform.GetCurrentCpuId();
+                        summary->SingleVaddr = entry->UserVirt;
+                        summary->SinglePageCount = entry->PageCount;
+                        summary->SingleTask = targetTask;
+                        summary->LocalMatchedPreEpoch = entry->PageCount > 0u &&
+                            entry->PageCount <= KernelPlatform.MaxRangeShootdownPages &&
+                            KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                            KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                            ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                    }
+                    summary->MappingCount++;
+                }
                 for (uint p = 0; p < entry->PageCount; p++)
                 {
                     PageTables.UnmapUser4K(
@@ -2760,6 +2986,7 @@ namespace Basalt.Kernel.Memory
                         flushLocalTlb: false,
                         mutationEpoch: &targetTask->Pml4MutationEpoch);
                 }
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, KernelPlatform.GetOnlineCpuCount());
                 CpuMask.OrFencedInto(shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
                 if (targetTask->VmoRefCount > 0)
                 {
@@ -2808,13 +3035,17 @@ namespace Basalt.Kernel.Memory
             vmo->MmioPhysBase = 0;
             vmo->MappingOverflowHeadPhys = 0;
             vmo->DerivedOverflowHeadPhys = 0;
+            vmo->ChargedQuotaGroupId = 0;
+            vmo->QuotaPad = 0;
+            vmo->ChargedFrameCount = 0;
         }
 
-        /// <summary>Frees or quarantines backing frames and releases all Depth-1/Depth-2 radix metadata pages owned by <paramref name="vmo"/>.</summary>
+        /// <summary>Frees, buffers for deferred IOTLB flush, or quarantines backing frames and releases all Depth-1/Depth-2 radix metadata pages owned by <paramref name="vmo"/>.</summary>
         /// <param name="vmo">Target VMO descriptor.</param>
         /// <param name="allocatedBackingPages">Number of leading backing pages allocated on <paramref name="vmo"/>.</param>
         /// <param name="quarantineBackingFrames">True when an IOMMU IOTLB flush failed and backing frames must be quarantined.</param>
-        private static void FreeRadixTreeLocked(VmoObject* vmo, uint allocatedBackingPages, bool quarantineBackingFrames)
+        /// <param name="deferredFlushDeviceId">Non-zero dirty device identifier when backing frames must enter the bounded IOMMU holding pen instead of immediate release.</param>
+        private static void FreeRadixTreeLocked(VmoObject* vmo, uint allocatedBackingPages, bool quarantineBackingFrames, uint deferredFlushDeviceId = 0u)
         {
             for (uint p = 0; p < allocatedBackingPages; p++)
             {
@@ -2824,6 +3055,9 @@ namespace Basalt.Kernel.Memory
                     if (quarantineBackingFrames)
                     {
                         IommuDomainStore.QuarantineUnconfirmedFrame(frame);
+                    }
+                    else if (deferredFlushDeviceId != 0u && IommuDomainStore.EnqueuePendingFlushFrameLocked(frame, deferredFlushDeviceId))
+                    {
                     }
                     else
                     {
@@ -2881,11 +3115,12 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Frees or quarantines physical backing frames and frees radix and overflow metadata pages owned by <paramref name="vmo"/>.</summary>
+        /// <summary>Frees, defers for batched IOTLB flush, or quarantines physical backing frames and frees radix and overflow metadata pages owned by <paramref name="vmo"/>.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="vmo">Active VMO descriptor whose mappings have already been shot down.</param>
         /// <param name="quarantineBackingFrames">True when an IOMMU IOTLB flush failed and backing frames must be quarantined against reuse.</param>
-        private static void FreeVmoFramesLocked(uint vmoId, VmoObject* vmo, bool quarantineBackingFrames)
+        /// <param name="deferredFlushDeviceId">Non-zero dirty device identifier when backing frames enter the bounded 256-frame IOMMU holding pen.</param>
+        private static void FreeVmoFramesLocked(uint vmoId, VmoObject* vmo, bool quarantineBackingFrames, uint deferredFlushDeviceId = 0u)
         {
             uint ownerTaskId = vmo->OwnerTaskId;
             if (ownerTaskId != 0)
@@ -2904,10 +3139,28 @@ namespace Basalt.Kernel.Memory
             FreeMappingOverflowChainLocked(vmo);
             FreeDerivedOverflowChainLocked(vmo);
             uint usedSlots = 0u;
-            if (vmo->MmioPhysBase == 0UL)
+            uint vmoQuotaGroup = vmo->ChargedQuotaGroupId;
+            ulong chargedFrames = vmo->ChargedFrameCount;
+            uint backingPages = vmo->PageCount;
+            bool isRamVmo = vmo->MmioPhysBase == 0UL;
+            if (isRamVmo)
             {
                 usedSlots = vmo->TopRadixSlots;
-                FreeRadixTreeLocked(vmo, vmo->PageCount, quarantineBackingFrames);
+                FreeRadixTreeLocked(vmo, vmo->PageCount, quarantineBackingFrames, deferredFlushDeviceId);
+            }
+            if (vmoQuotaGroup != 0u)
+            {
+                if (!quarantineBackingFrames || !isRamVmo)
+                {
+                    TaskQuotaStore.RefundFramesLocked(vmoQuotaGroup, chargedFrames);
+                }
+                else
+                {
+                    ulong radixFreed = chargedFrames > backingPages ? (chargedFrames - backingPages) : 0UL;
+                    TaskQuotaStore.RefundFramesLocked(vmoQuotaGroup, radixFreed);
+                    TaskQuotaStore.RecordQuarantinedFramesLocked(vmoQuotaGroup, backingPages);
+                }
+                TaskQuotaStore.ReleaseReferenceLocked(vmoQuotaGroup);
             }
             ResetVmoDescriptorLocked(vmo, usedSlots, nextGen);
             _nextFreeVmo = (int)vmoId;
@@ -3039,7 +3292,7 @@ namespace Basalt.Kernel.Memory
                     vmo->UnconfirmedDma = 1u;
                     allSynced = false;
                 }
-                UnmapAndInvalidateVmoLocked(v, &shootdownMask, cpuWords);
+                UnmapAndInvalidateVmoLocked(v, &shootdownMask, cpuWords, null);
             }
 
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))

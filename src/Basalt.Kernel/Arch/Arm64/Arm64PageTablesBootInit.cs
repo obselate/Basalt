@@ -177,7 +177,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 | (3UL << 28)
                 | (2UL << 30)
                 | (ips << 32)
-                | (1UL << 36);
+                | (Arm64CpuFloor.Has16BitAsid ? (1UL << 36) : 0UL);
 
             ulong sctlr = (1UL << 0)
                 | (1UL << 2)

@@ -122,6 +122,18 @@ public shared class CommandParser {
     /// @returns True when syntax is valid (including empty lines).
     public func Parse(line[]uint8, length int32, dst ParsedCommandLine) bool {
         dst.Reset()
+        if length < 0 || length > line.Length {
+            dst.HasSyntaxError = true
+            return false
+        }
+        var chk int32 = 0
+        while chk < length {
+            if line[chk] == 0U {
+                dst.HasSyntaxError = true
+                return false
+            }
+            chk = chk + 1
+        }
         var stageIdx int32 = 0
         var pos int32 = 0
         var sawPipe = false

@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// End-to-end Ring-3 qualification runner verifying NET.IP cryptographic self-tests, DHCPv4, DNS A/AAAA/TCP-53/NXDOMAIN, IPv6 ND+ICMPv6, TCP RTO+out-of-order reassembly, TLS 1.3 ChaCha20+AES-128-GCM HTTPS, and all adversarial TLS rejections.
 public shared class NetworkSecurityRunner {
@@ -18,6 +19,15 @@ public shared class NetworkSecurityRunner {
 
     /// Expected deterministic 64-bit FNV-1a digest of the 4,096-byte TCP port 9102 out-of-order stress payload.
     private const ExpectedTcpStressFnv64 uint64 = 0x177027BC84620325UL
+
+    /// Expected deterministic 64-bit FNV-1a digest of the 5,242,880-byte streaming HTTPS verification payload.
+    private const ExpectedStream5MbFnv64 uint64 = 0xBA94C24E9E022325UL
+
+    /// Expected SLAAC global IPv6 /64 prefix advertised by the host router (`2001:db8:ba5a::/64`).
+    private const PeerGlobalIpv6Hi uint64 = 0x20010DB8BA5A0000UL
+
+    /// Expected host global IPv6 interface identifier (`::2`).
+    private const PeerGlobalIpv6Lo uint64 = 0x0000000000000002UL
 
     /// Expected host link-local IPv6 upper 64 bits (fe80::).
     private const PeerIpv6Hi uint64 = 0xFE80000000000000UL
@@ -91,7 +101,7 @@ public shared class NetworkSecurityRunner {
             out r2,
             out r3
         ) != SipServiceProtocol.RpcOk ||
-            r0 != 0x1FFUL {
+            r0 != 0x7FFUL {
             return 0xDEAD9110UL | ((r0 & 0xFFFFUL) << 32)
         }
 
@@ -177,6 +187,23 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD9118UL
         }
 
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsUntrustedCert {
+            return 0xDEAD911FUL
+        }
+
         let stCha = RunHttpsGet(
             ctx,
             netEp,
@@ -185,7 +212,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/index.json",
-            InputNetworkProtocol.NetFlagForceChaCha20,
+            InputNetworkProtocol.NetFlagForceChaCha20 | InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -207,7 +234,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "api.basalt.os",
             "/v1/chunked.json",
-            InputNetworkProtocol.NetFlagForceAes128Gcm,
+            InputNetworkProtocol.NetFlagForceAes128Gcm | InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -229,7 +256,7 @@ public shared class NetworkSecurityRunner {
             8443U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -246,7 +273,7 @@ public shared class NetworkSecurityRunner {
             8444U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -263,7 +290,7 @@ public shared class NetworkSecurityRunner {
             8445U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -280,7 +307,7 @@ public shared class NetworkSecurityRunner {
             8446U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -306,7 +333,1075 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD9126UL
         }
 
+        if SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpSystemControl,
+            0U,
+            ctx.AllocReqId(),
+            8UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            return 0xDEAD9127UL
+        }
+        if (r1 & 0xFFFFFFFFUL) == 0UL || HardwareCsprng.IsSeeded || HardwareCsprng.NextU64(
+            0x5155414C30303031UL
+        ) != 0UL {
+            return 0xDEAD9128UL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpSntpSync,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 1797508800UL ||
+            r1 != 2UL ||
+            (r3 & uint64(UtcWallClock.SourceSntpSync)) == 0UL {
+            return 0xDEAD9129UL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpQueryClock,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 < 1797508800UL ||
+            (r1 & uint64(UtcWallClock.SourceSntpSync)) == 0UL {
+            return 0xDEAD912AUL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8447U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsCertExpired {
+            return 0xDEAD912BUL
+        }
+
+        let webPkiErr = RunMilestone8Checks(ctx, netEp, payVmo)
+        if webPkiErr != 0UL {
+            return webPkiErr
+        }
+
         return 0UL
+    }
+
+    /// Executes Milestone 8 WebPKI multi-cert chains, HTTP redirects/downgrade/loop checks, 5 MB HTTPS streaming, concurrent multi-socket + listener TCP, DHCPv4 renewal, and SLAAC global IPv6 HTTPS checks.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns 0 on full pass, or a 0xDEAD913x diagnostic code.
+    private func RunMilestone8Checks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8448U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsUntrustedCert {
+            return 0xDEAD9130UL
+        }
+
+        let stBundle = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/ca-bundle.der",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stBundle != SipServiceProtocol.RpcOk || r0 < 256UL || (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD9131UL
+        }
+        let bundleLen = r0
+        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var caGrant uint64 = 0UL
+        if SipAbi.VmoGrant(payVmo, roGrant, out caGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            netEp,
+            caGrant
+        ) {
+            if caGrant != 0UL {
+                let _ = SipAbi.CapRevoke(caGrant, 1UL)
+            }
+            return 0xDEAD9131UL
+        }
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpLoadCaBundle,
+            1U,
+            ctx.AllocReqId(),
+            bundleLen,
+            PayloadVmoBytes,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 3UL ||
+            r1 != 3UL {
+            return 0xDEAD9131UL | ((r0 & 0xFFUL) << 32)
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsUntrustedCert {
+            return 0xDEAD9139UL
+        }
+
+        let stP256 = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8448U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stP256 != SipServiceProtocol.RpcOk ||
+            r0 != 12288UL ||
+            r1 != ExpectedIndexJsonFnv64 ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD9132UL | (uint64(uint32(stP256) & 0xFFU) << 32)
+        }
+
+        let stP384 = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8449U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stP384 != SipServiceProtocol.RpcOk ||
+            r0 != 12288UL ||
+            r1 != ExpectedIndexJsonFnv64 ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD9133UL | (uint64(uint32(stP384) & 0xFFU) << 32)
+        }
+
+        let stRsa = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8450U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stRsa != SipServiceProtocol.RpcOk ||
+            r0 != 12288UL ||
+            r1 != ExpectedIndexJsonFnv64 ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD9134UL | (uint64(uint32(stRsa) & 0xFFU) << 32)
+        }
+
+        let stRedir = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-ok",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stRedir != SipServiceProtocol.RpcOk ||
+            r0 != 12288UL ||
+            r1 != ExpectedIndexJsonFnv64 ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD9135UL | (uint64(uint32(stRedir) & 0xFFU) << 32)
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-downgrade",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsDowngrade {
+            return 0xDEAD9136UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-loop",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTooManyRedirects {
+            return 0xDEAD9137UL
+        }
+
+        if !RunHttpsStream5MbCheck(ctx, netEp, payVmo) {
+            return 0xDEAD9138UL
+        }
+
+        if !RunConcurrentMultiSocketTcpCheck(ctx, netEp, payVmo) {
+            return 0xDEAD9139UL
+        }
+
+        if !RunTcpListenAcceptCheck(ctx, netEp, payVmo) {
+            return 0xDEAD913AUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpDhcpConfigure,
+            InputNetworkProtocol.NetFlagDhcpRenew,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r2 != 7200UL ||
+            r3 < 1UL {
+            return 0xDEAD913BUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpIpv6Slaac,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != PeerGlobalIpv6Hi ||
+            r1 == 0UL ||
+            r3 == 0UL {
+            return 0xDEAD913CUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpPingIpv6,
+            0U,
+            ctx.AllocReqId(),
+            PeerGlobalIpv6Hi,
+            PeerGlobalIpv6Lo,
+            12UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 12UL {
+            return 0xDEAD913CUL
+        }
+
+        let stV6 = RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0U,
+            443U,
+            "v6.basalt.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagUseIpv6 | InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        )
+        if stV6 != SipServiceProtocol.RpcOk ||
+            r0 != 12288UL ||
+            r1 != ExpectedIndexJsonFnv64 ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return 0xDEAD913DUL | (uint64(uint32(stV6) & 0xFFU) << 32)
+        }
+
+        let phaseCErr = RunPhaseCAdversarialChecks(ctx, netEp, payVmo)
+        if phaseCErr != 0UL {
+            return phaseCErr
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpQueryNic,
+            0U,
+            ctx.AllocReqId(),
+            2UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != PeerGlobalIpv6Hi ||
+            (r2 & 1UL) == 0UL ||
+            ((r2 >> 16) & 0xFFFFUL) < 1UL ||
+            (r2 >> 32) != 3UL {
+            return 0xDEAD913EUL
+        }
+
+        return 0UL
+    }
+
+    /// Executes Phase C adversarial network, TLS 1.3, HTTP smuggling, DNS loop, SNTP time-warp, and client-RPC DoS probes against NET.IP.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns 0 when every adversarial probe was rejected cleanly, or a 0xDEAD914x diagnostic code.
+    private func RunPhaseCAdversarialChecks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpHttpsGet,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            443UL | (13UL << 32),
+            14UL,
+            PayloadVmoBytes,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9140UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json\r\nX-Inject: 1",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9141UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8451U,
+            "pkg.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHostnameMismatch {
+            return 0xDEAD9142UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8452U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9143UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8453U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9144UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8454U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9145UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-proto-rel",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsDowngrade {
+            return 0xDEAD9146UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-crlf",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9147UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/chunk-overflow",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD9148UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/smuggle-te-cl",
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD9149UL
+        }
+
+        if ResolveDnsRaw(ctx, netEp, "loop.dns.invalid", 0U, out r0, out r1, out r2) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD914AUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpSntpSync,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000203UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD914BUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpQueryClock,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 < 1797508800UL {
+            return 0xDEAD914CUL
+        }
+
+        return 0UL
+    }
+
+    /// Streams the 5,242,880-byte `/v1/stream5m.bin` HTTPS payload across 256 KB chunks and validates exact byte length and streaming FNV-1a digest.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns True when all 5,242,880 bytes verified cleanly.
+    private func RunHttpsStream5MbCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
+        WriteLiteralToRing(NetSecRingBase + SipServiceProtocol.RingPathOffset, "pkg.basalt.os")
+        WriteLiteralToRing(NetSecRingBase + InputNetworkProtocol.UrlPathRingOffset, "/v1/stream5m.bin")
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
+            InputNetworkProtocol.DefaultRootCaPub0
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
+            InputNetworkProtocol.DefaultRootCaPub1
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
+            InputNetworkProtocol.DefaultRootCaPub2
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
+            InputNetworkProtocol.DefaultRootCaPub3
+        )
+        SipAbi.MemoryFence()
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpHttpsStreamOpen,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            443UL | (13UL << 32),
+            16UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 == 0UL ||
+            r1 != 5242880UL ||
+            (r2 & 0xFFFFFFFFUL) != 200UL {
+            return false
+        }
+        let streamId = r0
+
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var total uint64 = 0UL
+        var fnv uint64 = 0xCBF29CE484222325UL
+        var eof = false
+        while !eof {
+            var grant uint64 = 0UL
+            if SipAbi.VmoGrant(payVmo, rwGrant, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+                netEp,
+                grant
+            ) {
+                if grant != 0UL {
+                    let _ = SipAbi.CapRevoke(grant, 1UL)
+                }
+                break
+            }
+            if SipServiceProtocol.CallSessionBlocking(
+                netEp,
+                NetSecRingBase,
+                InputNetworkProtocol.NetOpHttpsStreamRead,
+                0U,
+                ctx.AllocReqId(),
+                streamId,
+                PayloadVmoBytes,
+                PayloadVmoBytes,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            ) != SipServiceProtocol.RpcOk {
+                break
+            }
+            var bi uint64 = 0UL
+            while bi < r0 {
+                fnv = (fnv ^ uint64(SipAbi.ReadU8(NetSecPayloadBase + bi))) * 0x100000001B3UL
+                bi = bi + 1UL
+            }
+            total = total + r0
+            eof = r1 != 0UL
+            if r0 == 0UL && !eof {
+                break
+            }
+        }
+
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpHttpsStreamClose,
+            0U,
+            ctx.AllocReqId(),
+            streamId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return eof && total == 5242880UL && fnv == ExpectedStream5MbFnv64
+    }
+
+    /// Opens two simultaneous TCP client sockets to echo port 9103, interleaves sends and out-of-order receives, and verifies both responses cleanly.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns True when both concurrent sockets exchanged exact payloads.
+    private func RunConcurrentMultiSocketTcpCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpOpen,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            9103UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 == 0UL {
+            return false
+        }
+        let sockA = r0
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpOpen,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            9103UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 == 0UL ||
+            r0 == sockA {
+            CloseTcpHandle(ctx, netEp, sockA)
+            return false
+        }
+        let sockB = r0
+
+        let ok = TcpSendLiteral(ctx, netEp, payVmo, sockA, "SOCK_A") &&
+            TcpSendLiteral(ctx, netEp, payVmo, sockB, "SOCK_B") &&
+            TcpRecvExpectLiteral(ctx, netEp, payVmo, sockB, "ECHO:SOCK_B") &&
+            TcpRecvExpectLiteral(ctx, netEp, payVmo, sockA, "ECHO:SOCK_A")
+
+        CloseTcpHandle(ctx, netEp, sockA)
+        CloseTcpHandle(ctx, netEp, sockB)
+        return ok
+    }
+
+    /// Binds a listening TCP socket on port 9200, triggers an inbound host connection via UDP 9104, accepts the child socket, and exchanges payloads.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns True when inbound listen, accept, recv, send, and close succeeded.
+    private func RunTcpListenAcceptCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpListen,
+            0U,
+            ctx.AllocReqId(),
+            9200UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 == 0UL {
+            return false
+        }
+        let listener = r0
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpUdpExchange,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            (43200UL << 32) | 9104UL,
+            16UL,
+            0UL,
+            0x445F544C41534142UL,
+            0x303032395F4C4149UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 7UL {
+            CloseTcpHandle(ctx, netEp, listener)
+            return false
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpAccept,
+            0U,
+            ctx.AllocReqId(),
+            listener,
+            3000UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 == 0UL {
+            CloseTcpHandle(ctx, netEp, listener)
+            return false
+        }
+        let child = r0
+
+        let ok = TcpRecvExpectLiteral(ctx, netEp, payVmo, child, "HELLO_LISTENER") &&
+            TcpSendLiteral(ctx, netEp, payVmo, child, "ACCEPT_ACK")
+
+        CloseTcpHandle(ctx, netEp, child)
+        CloseTcpHandle(ctx, netEp, listener)
+        return ok
+    }
+
+    /// Transmits ASCII literal <paramref name="msg"/> over concurrent TCP handle <paramref name="sock"/>.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root payload VMO mapped at NetSecPayloadBase.
+    /// @param sock Open TCP socket handle.
+    /// @param msg ASCII string literal to transmit.
+    /// @returns True when all bytes transmitted cleanly.
+    private func TcpSendLiteral(ctx ShellContext, netEp uint64, payVmo uint64, sock uint64, msg string) bool {
+        WriteLiteralToRing(NetSecPayloadBase, msg)
+        SipAbi.MemoryFence()
+        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grant uint64 = 0UL
+        if SipAbi.VmoGrant(payVmo, roGrant, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(netEp, grant) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpSend,
+            0U,
+            ctx.AllocReqId(),
+            sock,
+            uint64(msg.Length),
+            4096UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk &&
+            r0 == uint64(msg.Length)
+    }
+
+    /// Receives bytes from concurrent TCP handle <paramref name="sock"/> and verifies exact equality with <paramref name="expected"/>.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root payload VMO mapped at NetSecPayloadBase.
+    /// @param sock Open TCP socket handle.
+    /// @param expected Expected ASCII string literal.
+    /// @returns True when received bytes match <paramref name="expected"/>.
+    private func TcpRecvExpectLiteral(
+        ctx ShellContext,
+        netEp uint64,
+        payVmo uint64,
+        sock uint64,
+        expected string
+    ) bool {
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grant uint64 = 0UL
+        if SipAbi.VmoGrant(payVmo, rwGrant, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(netEp, grant) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpRecv,
+            0U,
+            ctx.AllocReqId(),
+            sock,
+            uint64(expected.Length),
+            2000UL,
+            4096UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != uint64(expected.Length) {
+            return false
+        }
+        var i int32 = 0
+        while i < expected.Length {
+            if SipAbi.ReadU8(NetSecPayloadBase + uint64(i)) != uint8(expected[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Closes an open concurrent TCP socket or listener handle.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param sock Socket handle to close.
+    private func CloseTcpHandle(ctx ShellContext, netEp uint64, sock uint64) void {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpTcpClose,
+            0U,
+            ctx.AllocReqId(),
+            sock,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
     }
 
     /// Executes a TCP exchange to port 9102 where the peer drops the first PSH data segment and sends 4,096 response bytes out of order.
@@ -451,6 +1546,23 @@ public shared class NetworkSecurityRunner {
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, 0x99AABBCCDDEEFF00UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, 0x0102030405060708UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, 0x090A0B0C0D0E0F10UL)
+        } else if (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U {
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
+                InputNetworkProtocol.DefaultRootCaPub0
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
+                InputNetworkProtocol.DefaultRootCaPub1
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
+                InputNetworkProtocol.DefaultRootCaPub2
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
+                InputNetworkProtocol.DefaultRootCaPub3
+            )
         }
         SipAbi.MemoryFence()
 

@@ -139,13 +139,16 @@ public shared class UsbMassStorage {
 
         var ready = false
         var attempt int32 = 0
-        while attempt < 4 {
+        while attempt < 20 {
             if RunScsiTestUnitReady() {
                 ready = true
                 break
             }
             let _ = RunScsiRequestSense()
             attempt = attempt + 1
+            if attempt < 20 {
+                UsbInputProgram.WaitOnControllerMs(ctrlIndex, 25UL)
+            }
         }
         if !ready {
             DetachIfSlot(ctrlIndex, slotId)
@@ -289,7 +292,7 @@ public shared class UsbMassStorage {
 
         if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
             var vmoHandle uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out vmoHandle) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmoHandle) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let pageCount = (arg0 + 4095UL) >> 12
@@ -664,31 +667,48 @@ public shared class UsbMassStorage {
         ) {
             return false
         }
+        var dataOk = true
         if dataLen > 0U {
             let dataDci = if isWrite {
                 _outDci
             } else {
                 _inDci
             }
-            if !UsbInputProgram.SubmitBulkOnController(
+            dataOk = UsbInputProgram.SubmitBulkOnController(
                 _ownerCtrlIndex,
                 SlotId,
                 dataDci,
                 !isWrite,
                 _ownerDmaIova + OffBounce,
                 dataLen
-            ) {
-                return false
-            }
+            )
         }
-        if !UsbInputProgram.SubmitBulkOnController(_ownerCtrlIndex, SlotId, _inDci, true, _ownerDmaIova + OffCsw, 13U) {
+        var cswOk = UsbInputProgram.SubmitBulkOnController(
+            _ownerCtrlIndex,
+            SlotId,
+            _inDci,
+            true,
+            _ownerDmaIova + OffCsw,
+            13U
+        )
+        if !cswOk {
+            cswOk = UsbInputProgram.SubmitBulkOnController(
+                _ownerCtrlIndex,
+                SlotId,
+                _inDci,
+                true,
+                _ownerDmaIova + OffCsw,
+                13U
+            )
+        }
+        if !cswOk {
             return false
         }
         SipAbi.MemoryFence()
         let sig = SipAbi.ReadU32(csw + 0UL)
         let respTag = SipAbi.ReadU32(csw + 4UL)
         let status = SipAbi.ReadU8(csw + 12UL)
-        return sig == 0x53425355U && respTag == tag && status == 0U
+        return dataOk && sig == 0x53425355U && respTag == tag && status == 0U
     }
 
     /// Writes a big-endian 16-bit value at <paramref name="dst"/>.

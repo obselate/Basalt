@@ -12,6 +12,11 @@ __modules_a:
 __modules_z:
     .quad 0
 
+.section .bss,"bw"
+.p2align 3
+.Lsip_boot_ep:
+    .quad 0
+
 .text
 
 .extern SipMain
@@ -22,6 +27,7 @@ __modules_z:
 SipStart:
     mov r12, rdi
     mov r13, rsi
+    mov qword ptr [rip + .Lsip_boot_ep], rdi
     and rsp, -16
     sub rsp, 32
     lea rcx, [rip + __modules_a]
@@ -36,6 +42,15 @@ SipStart:
     call r11
 .Lsip_trap:
     ud2
+
+.global SipGetBootstrapEndpoint
+SipGetBootstrapEndpoint:
+    mov rax, qword ptr [rip + .Lsip_boot_ep]
+    ret
+
+.global SipSetStdioAddress
+SipSetStdioAddress:
+    ret
 
 .global SipSyscall6
 SipSyscall6:
@@ -240,6 +255,87 @@ SipRdtsc:
     rdtsc
     shl rdx, 32
     or rax, rdx
+    ret
+
+.global SipTryCpuRandom64
+SipTryCpuRandom64:
+    test rcx, 6
+    jz .Lsip_rng_none
+    test rcx, 4
+    jz .Lsip_try_rdrand
+    mov r8d, 8
+.Lsip_rdseed_loop:
+    rdseed rax
+    jc .Lsip_rng_ok
+    pause
+    dec r8d
+    jnz .Lsip_rdseed_loop
+.Lsip_try_rdrand:
+    test rcx, 2
+    jz .Lsip_rng_none
+    mov r8d, 10
+.Lsip_rdrand_loop:
+    rdrand rax
+    jc .Lsip_rng_ok
+    pause
+    dec r8d
+    jnz .Lsip_rdrand_loop
+.Lsip_rng_none:
+    xor eax, eax
+    ret
+.Lsip_rng_ok:
+    mov qword ptr [rdx], rax
+    mov eax, 1
+    ret
+
+.global SipAes128EncryptBlockHw
+SipAes128EncryptBlockHw:
+    test rcx, 1
+    jz .Lsip_aes_none
+    movdqu xmm0, xmmword ptr [r8]
+    movdqu xmm1, xmmword ptr [rdx]
+    pxor xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 16]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 32]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 48]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 64]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 80]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 96]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 112]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 128]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 144]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 160]
+    aesenclast xmm0, xmm1
+    movdqu xmmword ptr [r9], xmm0
+    pxor xmm0, xmm0
+    pxor xmm1, xmm1
+    mov eax, 1
+    ret
+.Lsip_aes_none:
+    xor eax, eax
+    ret
+
+.global SipZeroVectorRegs
+SipZeroVectorRegs:
+    pxor xmm0, xmm0
+    pxor xmm1, xmm1
+    pxor xmm2, xmm2
+    pxor xmm3, xmm3
+    pxor xmm4, xmm4
+    pxor xmm5, xmm5
+    test rcx, 4
+    jz .Lsip_zvr_done
+    vzeroupper
+.Lsip_zvr_done:
     ret
 
 .global RhpAssignRef

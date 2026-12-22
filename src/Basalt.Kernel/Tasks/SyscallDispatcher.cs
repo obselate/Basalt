@@ -15,18 +15,23 @@ namespace Basalt.Kernel.Tasks
     /// <summary>Dispatches the sealed Ring-3 15-call capability ABI with origin checks, lifecycle teardown, and stop/freeze gating.</summary>
     internal static unsafe class SyscallDispatcher
     {
-        /// <summary>Validates <paramref name="caller"/> state before returning to Ring 3, unwinding immediately if stopped or frozen.</summary>
+        /// <summary>Validates <paramref name="caller"/> state and deferred Ring-0 preemption before returning to Ring 3, unwinding immediately if stopped, frozen, or preempted.</summary>
         /// <param name="caller">Active task control block.</param>
         /// <param name="thread">Active thread control block.</param>
         /// <param name="frame">Active syscall register frame.</param>
-        private static void UnwindIfTaskStoppedOrFrozen(TaskControlBlock* caller, ThreadControlBlock* thread, SyscallFrame* frame)
+        /// <param name="allowResched">True to honor deferred timer or reschedule preemption before returning to Ring 3.</param>
+        private static void UnwindIfTaskStoppedOrFrozen(
+            TaskControlBlock* caller,
+            ThreadControlBlock* thread,
+            SyscallFrame* frame,
+            bool allowResched = true)
         {
             if (caller->State == TaskState.Frozen)
             {
                 ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
                 ThreadManager.PopulateSyscallResumeContext(thread, frame, (KernelStatus)(int)frame->ReturnStatus);
                 thread->State = ThreadState.Frozen;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, ArchHal.GetKernelSchedulerCr3());
             }
             else if (caller->State == TaskState.Stopping || caller->State == TaskState.Killed || caller->State == TaskState.Free)
             {
@@ -35,7 +40,20 @@ namespace Basalt.Kernel.Tasks
                     TaskManager.RecordStoppingCallerHardwareError(caller);
                 }
                 thread->State = ThreadState.Exited;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, ArchHal.GetKernelSchedulerCr3());
+            }
+            else if (allowResched && CpuLocal.IsInitialized)
+            {
+                CpuLocalData* cpu = CpuLocal.Current();
+                if (cpu->ReschedPending != 0)
+                {
+                    cpu->ReschedPending = 0;
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
+                    ThreadManager.PopulateSyscallResumeContext(thread, frame, (KernelStatus)(int)frame->ReturnStatus);
+                    thread->State = ThreadState.Ready;
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Preempted, ArchHal.GetKernelSchedulerCr3());
+                }
             }
         }
 
@@ -53,7 +71,7 @@ namespace Basalt.Kernel.Tasks
             }
             ThreadControlBlock* thread = (ThreadControlBlock*)cpu->CurrentThread;
             TaskControlBlock* caller = (TaskControlBlock*)cpu->CurrentTask;
-            if (thread == null || caller == null || caller->State >= TaskState.Frozen)
+            if (thread == null || caller == null || caller->State >= TaskState.Frozen || cpu->ReschedPending != 0)
             {
                 return 0;
             }
@@ -167,11 +185,16 @@ namespace Basalt.Kernel.Tasks
 
                 case 6UL:
                 {
+                    if (!ShardedLockTable.TryEnterTransferReadGuardNonBlocking())
+                    {
+                        return 0;
+                    }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     if (caller->State >= TaskState.Frozen)
                     {
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        ShardedLockTable.ExitTransferReadGuard();
                         return 0;
                     }
                     KernelStatus st;
@@ -183,9 +206,11 @@ namespace Basalt.Kernel.Tasks
                     else if (!ChannelStore.TryFastSendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, out st, out outVal))
                     {
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        ShardedLockTable.ExitTransferReadGuard();
                         return 0;
                     }
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                    ShardedLockTable.ExitTransferReadGuard();
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? outVal : 0UL;
                     frame->OutValue1 = 0;
@@ -340,7 +365,7 @@ namespace Basalt.Kernel.Tasks
                             ref thread->CachedPicoStackPage);
                         IrqSpinLock.Release(vlk, vTok);
                     }
-                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame, allowResched: false);
                     return;
                 }
                 frame->ReturnStatus = (long)KernelStatus.InvalidSyscallOrigin;
@@ -359,23 +384,40 @@ namespace Basalt.Kernel.Tasks
             {
                 if (frame->Arg0 == ThreadManager.ThreadExitMagic)
                 {
-                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, PageTables.Pml4Physical);
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
+                TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                 ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
                 ThreadManager.PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
                 if (caller->State >= TaskState.Frozen)
                 {
-                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame, allowResched: false);
                     return;
                 }
                 thread->State = ThreadState.Ready;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Yielded, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Yielded, ArchHal.GetKernelSchedulerCr3());
                 return;
             }
 
             if (frame->CallId == 9UL)
             {
+                if (frame->Arg3 == (ulong)WaitMode.PortBind || frame->Arg3 == (ulong)WaitMode.PortUnbind)
+                {
+                    frame->ReturnStatus = (long)EventPortStore.DispatchPortControl(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        (WaitMode)(uint)frame->Arg3,
+                        frame->Arg4,
+                        frame->Arg5,
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
+                    frame->OutValue0 = 0UL;
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
                 if (frame->Arg2 > ChannelStore.MaxWaitHandles || frame->Arg3 > (ulong)WaitMode.WaitAll)
                 {
                     frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
@@ -391,6 +433,7 @@ namespace Basalt.Kernel.Tasks
                         (WaitMode)(uint)frame->Arg3,
                         out KernelStatus fastWaitStatus))
                 {
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                     frame->ReturnStatus = (long)fastWaitStatus;
                     frame->OutValue0 = 0UL;
                     UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
@@ -417,10 +460,15 @@ namespace Basalt.Kernel.Tasks
                     out bool shouldBlock);
                 if (shouldBlock)
                 {
+                    if (cpu->CpuId != 0u && frame->Arg4 != 0UL && frame->Arg4 != Sched.TicklessPolicy.NoDeadline)
+                    {
+                        ArchHal.SendRescheduleIpi(0u);
+                    }
                     RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
-                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, PageTables.Pml4Physical);
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
+                TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                 frame->ReturnStatus = (long)waitStatus;
                 frame->OutValue0 = (long)waitStatus < 0L ? 0UL : signaledIndex;
                 UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
@@ -481,7 +529,17 @@ namespace Basalt.Kernel.Tasks
                     frame->ReturnStatus = (long)ChannelStore.Signal(
                         caller,
                         frame->Arg0,
-                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL,
+                        out uint handoffTid,
+                        out uint handoffGen);
+                    if (frame->ReturnStatus == 0L && handoffTid != 0u && handoffTid != thread->ThreadId)
+                    {
+                        TicklessPolicy.SetDirectHandoffHint(cpu->CpuId, thread->ThreadId, handoffTid, handoffGen);
+                    }
+                    else
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    }
                     break;
 
                 case 6:
@@ -500,7 +558,17 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg1,
                         frame->Arg2,
                         frame->Arg3,
-                        out frame->OutValue0);
+                        out frame->OutValue0,
+                        out uint spawnedTid,
+                        out uint spawnedGen);
+                    if (frame->ReturnStatus == 0L && spawnedTid != 0u && spawnedTid != thread->ThreadId)
+                    {
+                        TicklessPolicy.SetDirectHandoffHint(cpu->CpuId, thread->ThreadId, spawnedTid, spawnedGen);
+                    }
+                    else
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    }
                     break;
 
                 case 10:
@@ -511,7 +579,9 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg2,
                         frame->Arg3,
                         out frame->OutValue0,
-                        out frame->OutValue1);
+                        out frame->OutValue1,
+                        frame->Arg4,
+                        frame->Arg5);
                     break;
 
                 case 11:

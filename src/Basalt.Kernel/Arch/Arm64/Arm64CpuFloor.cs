@@ -15,6 +15,27 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when ID_AA64PFR0_EL1 reports a GICv3/v4 system register CPU interface.</summary>
         internal static bool HasGicSysRegs;
 
+        /// <summary>True when ID_AA64ISAR0_EL1[63:60] reports ARMv8.5-RNG (FEAT_RNG) RNDR support.</summary>
+        internal static bool HasRndr;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[7:4] reports ARMv8 FEAT_AES support.</summary>
+        internal static bool HasAes;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[7:4] reports ARMv8 FEAT_PMULL support.</summary>
+        internal static bool HasPmull;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[15:12] reports ARMv8 FEAT_SHA256 support.</summary>
+        internal static bool HasSha2;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[15:12] reports ARMv8.2 FEAT_SHA512 support.</summary>
+        internal static bool HasSha512;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[35:32] reports ARMv8.2 FEAT_SHA3 support.</summary>
+        internal static bool HasSha3;
+
+        /// <summary>True when ID_AA64MMFR0_EL1[7:4] reports 16-bit ASID support (0b0010), false for 8-bit ASIDs.</summary>
+        internal static bool Has16BitAsid;
+
         /// <summary>Verifies ARMv8.0-A 4 KB granule support and probes physical address width and GIC system registers.</summary>
         /// <returns>True when the processor satisfies the ARMv8.0-A 64-bit baseline floor.</returns>
         internal static bool VerifyArm64Floor()
@@ -24,15 +45,27 @@ namespace Basalt.Kernel.Arch.Arm64
             bool supports4K = tgran4 != 0xFUL;
             ulong paRange = mmfr0 & 0xFUL;
             SupportedIpsCode = paRange > 5UL ? 5UL : paRange;
+            Has16BitAsid = ((mmfr0 >> 4) & 0xFUL) == 2UL;
 
             ulong pfr0 = CpuNative.ReadIdAa64Pfr0();
             HasGicSysRegs = ((pfr0 >> 24) & 0xFUL) != 0UL;
+
+            ulong isar0 = CpuNative.ReadIdAa64Isar0();
+            HasRndr = ((isar0 >> 60) & 0xFUL) != 0UL;
+            ulong aesField = (isar0 >> 4) & 0xFUL;
+            HasAes = aesField >= 1UL;
+            HasPmull = aesField >= 2UL;
+            ulong sha2Field = (isar0 >> 12) & 0xFUL;
+            HasSha2 = sha2Field >= 1UL;
+            HasSha512 = sha2Field >= 2UL;
+            HasSha3 = ((isar0 >> 32) & 0xFUL) >= 1UL;
 
             Telemetry.Begin("early_boot", "cpu_floor", supports4K ? "pass" : "fail");
             Telemetry.FieldStr("arch", "arm64");
             Telemetry.FieldHex("mmfr0", mmfr0);
             Telemetry.FieldHex("pfr0", pfr0);
             Telemetry.FieldDec("ips", SupportedIpsCode);
+            Telemetry.FieldDec("asid16", Has16BitAsid ? 1UL : 0UL);
             Telemetry.FieldDec("gic_sysreg", HasGicSysRegs ? 1UL : 0UL);
             Telemetry.End();
 

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\user\Sdk\Build\Basalt.Sdk.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <BasaltProfile>full-bcl</BasaltProfile>
+    <AssemblyName>Basalt.Sample.FullBclCSharp</AssemblyName>
+    <RootNamespace>Basalt.Sample.FullBclCSharp</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <Import Project="..\..\user\Sdk\Build\Basalt.Sdk.targets" />
+</Project>

@@ -4,6 +4,9 @@ import Basalt.Sip.Common
 
 /// Pure-G# ASN.1 DER X.509v3 certificate parser and Ed25519 trust-anchor and SAN dNSName verifier.
 public shared class X509Ed25519Verifier {
+    /// Reusable 64-byte X.509 certificate Ed25519 signature buffer.
+    private var _sigBytes[]uint8 = [64]uint8{}
+
     /// Verifies a DER-encoded X.509v3 leaf certificate against <paramref name="rootCaPub"/> and <paramref name="hostAddr"/>, extracting the leaf Ed25519 public key.
     /// @param certAddr Mapped readable virtual address of the DER leaf certificate.
     /// @param certLen Exact byte length of the DER leaf certificate.
@@ -58,14 +61,13 @@ public shared class X509Ed25519Verifier {
         if sigLen != 65U || SipAbi.ReadU8(certAddr + uint64(sigOff)) != 0U {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
-        let sigBytes = [64]uint8{}
         var i int32 = 0
         while i < 64 {
-            sigBytes[i] = SipAbi.ReadU8(certAddr + uint64(sigOff + 1U) + uint64(i))
+            _sigBytes[i] = SipAbi.ReadU8(certAddr + uint64(sigOff + 1U) + uint64(i))
             i = i + 1
         }
 
-        if !Curve25519AndEd25519.Ed25519VerifyAddr(rootCaPub, certAddr + uint64(tbsStart), tbsTotalLen, sigBytes) {
+        if !Curve25519AndEd25519.Ed25519VerifyAddr(rootCaPub, certAddr + uint64(tbsStart), tbsTotalLen, _sigBytes) {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
 
@@ -79,12 +81,23 @@ public shared class X509Ed25519Verifier {
                 return SipServiceProtocol.RpcErrTlsUntrustedCert
             }
         }
+        var validityOff uint32 = 0U
+        var validityLen uint32 = 0U
         if !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x02U, out elemOff, out elemLen) ||
             !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) ||
             !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) ||
-            !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) ||
+            !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out validityOff, out validityLen) ||
             !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
+        }
+        var notBeforeUtc uint64 = 0UL
+        var notAfterUtc uint64 = 0UL
+        if !ParseValidityWindow(certAddr, validityOff, validityLen, out notBeforeUtc, out notAfterUtc) {
+            return SipServiceProtocol.RpcErrTlsUntrustedCert
+        }
+        let nowUtc = UtcWallClock.NowUnixSeconds()
+        if nowUtc > 0UL && (nowUtc < notBeforeUtc || nowUtc > notAfterUtc) {
+            return SipServiceProtocol.RpcErrTlsCertExpired
         }
 
         var spkiOff uint32 = 0U
@@ -113,6 +126,110 @@ public shared class X509Ed25519Verifier {
         } else {
             SipServiceProtocol.RpcErrTlsHostnameMismatch
         }
+    }
+
+    /// Parses X.509 Validity SEQUENCE { notBefore Time, notAfter Time } into Unix UTC seconds.
+    /// @param baseAddr Certificate DER base address.
+    /// @param off Body offset of the Validity SEQUENCE.
+    /// @param len Body byte length of the Validity SEQUENCE.
+    /// @param outNotBefore Receives the notBefore Unix UTC timestamp.
+    /// @param outNotAfter Receives the notAfter Unix UTC timestamp.
+    /// @returns True when both timestamps are valid UTCTime or GeneralizedTime values and notBefore <= notAfter.
+    private func ParseValidityWindow(
+        baseAddr uint64,
+        off uint32,
+        len uint32,
+        out outNotBefore uint64,
+        out outNotAfter uint64
+    ) bool {
+        outNotBefore = 0UL
+        outNotAfter = 0UL
+        let end = off + len
+        var pos = off
+        if !ParseAsn1Time(baseAddr, end, ref pos, out outNotBefore) ||
+            !ParseAsn1Time(baseAddr, end, ref pos, out outNotAfter) {
+            return false
+        }
+        return outNotBefore <= outNotAfter
+    }
+
+    /// Parses one ASN.1 UTCTime (tag 0x17, YYMMDDHHMMSSZ) or GeneralizedTime (tag 0x18, YYYYMMDDHHMMSSZ) element into Unix UTC seconds.
+    /// @param baseAddr Certificate DER base address.
+    /// @param limit End offset inside <paramref name="baseAddr"/>.
+    /// @param pos In/out cursor offset advanced past the element.
+    /// @param outUnixSec Receives parsed Unix UTC seconds.
+    /// @returns True when the time element was valid.
+    private func ParseAsn1Time(baseAddr uint64, limit uint32, ref pos uint32, out outUnixSec uint64) bool {
+        outUnixSec = 0UL
+        if pos >= limit {
+            return false
+        }
+        let tag = SipAbi.ReadU8(baseAddr + uint64(pos))
+        var valOff uint32 = 0U
+        var valLen uint32 = 0U
+        if tag != 0x17U && tag != 0x18U {
+            return false
+        }
+        if !ReadDerElement(baseAddr, limit, ref pos, tag, out valOff, out valLen) {
+            return false
+        }
+        let vAddr = baseAddr + uint64(valOff)
+        var year uint32 = 0U
+        var dOff uint64 = 0UL
+        if tag == 0x17U {
+            if valLen != 13U || SipAbi.ReadU8(vAddr + 12UL) != 0x5AU {
+                return false
+            }
+            var yy uint32 = 0U
+            if !ReadTwoDigits(vAddr + 0UL, out yy) {
+                return false
+            }
+            year = if yy >= 50U {
+                1900U + yy
+            } else {
+                2000U + yy
+            }
+            dOff = 2UL
+        } else {
+            if valLen != 15U || SipAbi.ReadU8(vAddr + 14UL) != 0x5AU {
+                return false
+            }
+            var cc uint32 = 0U
+            var yy uint32 = 0U
+            if !ReadTwoDigits(vAddr + 0UL, out cc) || !ReadTwoDigits(vAddr + 2UL, out yy) {
+                return false
+            }
+            year = (cc * 100U) + yy
+            dOff = 4UL
+        }
+        var month uint32 = 0U
+        var day uint32 = 0U
+        var hour uint32 = 0U
+        var minute uint32 = 0U
+        var second uint32 = 0U
+        if !ReadTwoDigits(vAddr + dOff + 0UL, out month) ||
+            !ReadTwoDigits(vAddr + dOff + 2UL, out day) ||
+            !ReadTwoDigits(vAddr + dOff + 4UL, out hour) ||
+            !ReadTwoDigits(vAddr + dOff + 6UL, out minute) ||
+            !ReadTwoDigits(vAddr + dOff + 8UL, out second) {
+            return false
+        }
+        return UtcWallClock.TryCalendarToUnixSeconds(year, month, day, hour, minute, second, out outUnixSec)
+    }
+
+    /// Reads two ASCII decimal digits from <paramref name="addr"/> into <paramref name="outVal"/>.
+    /// @param addr Readable virtual address of two ASCII bytes.
+    /// @param outVal Receives decimal value 0..99.
+    /// @returns True when both bytes are ASCII digits '0'..'9'.
+    private func ReadTwoDigits(addr uint64, out outVal uint32) bool {
+        outVal = 0U
+        let d0 = SipAbi.ReadU8(addr + 0UL)
+        let d1 = SipAbi.ReadU8(addr + 1UL)
+        if d0 < 0x30U || d0 > 0x39U || d1 < 0x30U || d1 > 0x39U {
+            return false
+        }
+        outVal = (uint32(d0 - 0x30U) * 10U) + uint32(d1 - 0x30U)
+        return true
     }
 
     /// Parses SubjectPublicKeyInfo and extracts a 32-byte Ed25519 public key into <paramref name="outPub"/>.
@@ -255,14 +372,56 @@ public shared class X509Ed25519Verifier {
     /// @param hostLen Expected hostname byte length.
     /// @returns True when <paramref name="hostAddr"/> matches <paramref name="patAddr"/>.
     public func MatchDnsPattern(patAddr uint64, patLen uint32, hostAddr uint64, hostLen uint32) bool {
-        if patLen == 0U || hostLen == 0U {
+        if patLen == 0U || hostLen == 0U || patLen > 253U || hostLen > 253U {
             return false
         }
+        var chk uint32 = 0U
+        while chk < patLen {
+            let pb = SipAbi.ReadU8(patAddr + uint64(chk))
+            if pb <= 0x20U || pb >= 0x7FU {
+                return false
+            }
+            chk = chk + 1U
+        }
+        chk = 0U
+        while chk < hostLen {
+            let hb = SipAbi.ReadU8(hostAddr + uint64(chk))
+            if hb <= 0x20U || hb >= 0x7FU {
+                return false
+            }
+            chk = chk + 1U
+        }
         if patLen >= 3U && SipAbi.ReadU8(patAddr) == 0x2AU && SipAbi.ReadU8(patAddr + 1UL) == 0x2EU {
+            var suffixHasDot = false
+            var pIdx uint32 = 2U
+            var prevDot = true
+            while pIdx < patLen {
+                let pc = SipAbi.ReadU8(patAddr + uint64(pIdx))
+                if pc == 0x2AU {
+                    return false
+                }
+                if pc == 0x2EU {
+                    if prevDot || (pIdx + 1U) >= patLen {
+                        return false
+                    }
+                    suffixHasDot = true
+                    prevDot = true
+                } else {
+                    prevDot = false
+                }
+                pIdx = pIdx + 1U
+            }
+            if !suffixHasDot {
+                return false
+            }
             var dotPos uint32 = 0U
             var foundDot = false
             while dotPos < hostLen {
-                if SipAbi.ReadU8(hostAddr + uint64(dotPos)) == 0x2EU {
+                let hc = SipAbi.ReadU8(hostAddr + uint64(dotPos))
+                if hc == 0x2AU {
+                    return false
+                }
+                if hc == 0x2EU {
                     foundDot = true
                     break
                 }
@@ -290,7 +449,8 @@ public shared class X509Ed25519Verifier {
         }
         var i uint32 = 0U
         while i < patLen {
-            if ToLowerAscii(SipAbi.ReadU8(patAddr + uint64(i))) != ToLowerAscii(SipAbi.ReadU8(hostAddr + uint64(i))) {
+            let pb = SipAbi.ReadU8(patAddr + uint64(i))
+            if pb == 0x2AU || ToLowerAscii(pb) != ToLowerAscii(SipAbi.ReadU8(hostAddr + uint64(i))) {
                 return false
             }
             i = i + 1U
@@ -332,6 +492,9 @@ public shared class X509Ed25519Verifier {
                 return false
             }
             valLen = uint32(SipAbi.ReadU8(baseAddr + uint64(cur)))
+            if valLen < 0x80U {
+                return false
+            }
             cur = cur + 1U
         } else if lenByte == 0x82U {
             if (cur + 1U) >= limit {
@@ -339,6 +502,9 @@ public shared class X509Ed25519Verifier {
             }
             valLen = (uint32(SipAbi.ReadU8(baseAddr + uint64(cur))) << 8) |
             uint32(SipAbi.ReadU8(baseAddr + uint64(cur + 1U)))
+            if valLen < 0x100U {
+                return false
+            }
             cur = cur + 2U
         } else {
             return false

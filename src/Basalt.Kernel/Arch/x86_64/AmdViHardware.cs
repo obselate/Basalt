@@ -88,6 +88,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>AMD-Vi DTE 64-byte aligned Interrupt Table Root Pointer mask (bits [51:6]).</summary>
         private const ulong DteIntTabAddrMask = 0x000F_FFFF_FFFF_FFC0UL;
 
+        /// <summary>Reserved AMD-Vi domain identifier assigned to default-deny DTEs so it never aliases active device domain IDs.</summary>
+        private const ulong DefaultDenyDomainId = 0xFFFFUL;
+
         /// <summary>AMD-Vi INVALIDATE_IOMMU_PAGES full-domain address operand (S=1, PDE=1, all pages).</summary>
         private const ulong FullDomainInvalAddr = 0x7FFF_FFFF_FFFF_F000UL | 3UL;
 
@@ -164,7 +167,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     else
                     {
                         dte[0] = defaultDenyDte0;
-                        dte[1] = 1UL;
+                        dte[1] = DefaultDenyDomainId;
                         dte[2] = 1UL;
                         dte[3] = 0UL;
                     }
@@ -306,7 +309,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 else
                 {
                     dte0 = 0x3UL | (4UL << 9) | (unit->DummyRootPhys & PageTables.AddrMask);
-                    dte1 = 1UL;
+                    dte1 = DefaultDenyDomainId;
                 }
                 if (!allowRmrrFallback)
                 {
@@ -318,8 +321,16 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            dte[1] = dte1;
-            dte[0] = dte0;
+            if (present && slptRootPhys != 0 && domainId != 0)
+            {
+                dte[1] = dte1;
+                dte[0] = dte0;
+            }
+            else
+            {
+                dte[0] = dte0;
+                dte[1] = dte1;
+            }
             KernelPlatform.FlushCacheLineIfNeeded((ulong)dte, unit->Coherent != 0);
 
             EnqueueCommand(unit, CmdInvalDevTab | bdf, 0UL);
@@ -331,7 +342,7 @@ namespace Basalt.Kernel.Arch.X86_64
             if (!ok && present)
             {
                 dte[0] = 0x3UL | (4UL << 9) | (unit->DummyRootPhys & PageTables.AddrMask);
-                dte[1] = 1UL;
+                dte[1] = DefaultDenyDomainId;
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)dte, unit->Coherent != 0);
             }
             return ok;
@@ -598,7 +609,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             unit->QiWaitSeq = seq;
 
-            ulong waitLow = CmdCompletionWait | (unit->QiStatusPhys & 0x000F_FFFF_FFFF_FFF8UL) | 1UL;
+            ulong waitLow = CmdCompletionWait | (unit->QiStatusPhys & 0x000F_FFFF_FFFF_FFF8UL) | 5UL;
             EnqueueCommand(unit, waitLow, seq);
 
             KernelPlatform.WriteMmioU64(unit->MmioBasePhys + RegCmdBufTail, (ulong)unit->QiTail << 4);

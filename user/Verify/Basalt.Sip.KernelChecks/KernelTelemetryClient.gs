@@ -46,7 +46,7 @@ public shared class KernelTelemetryClient {
         _pos = 0UL
     }
 
-    /// Requests a live Ring-0 KernelAudit.VerifyAll snapshot into control VMO slots 49 through 66.
+    /// Requests a live Ring-0 KernelAudit.VerifyAll snapshot into control VMO slots 49 through 67.
     /// @returns True when the Ring-0 double-entry audit passed with zero violations and zero frame delta.
     public func RequestAudit() bool {
         if _serviceEp == 0UL || _resultVaddr == 0UL {
@@ -78,10 +78,14 @@ public shared class KernelTelemetryClient {
         return ok
     }
 
-    /// Reads one 64-bit word from the latest Ring-0 audit snapshot (slot indices 49 through 66).
-    /// @param slotIndex Control VMO 64-bit word index (49..66).
+    /// Reads one 64-bit word from the latest Ring-0 audit snapshot (slot indices 49 through 67).
+    /// @param slotIndex Control VMO 64-bit word index (49..67).
     /// @returns 64-bit value at <paramref name="slotIndex"/>.
     public func ReadSlot(slotIndex uint64) uint64 -> SipAbi.ReadU64(_resultVaddr + (slotIndex * 8UL))
+
+    /// Reads the latest bounded same-core direct handoff counter from control VMO slot 67.
+    /// @returns Total direct thread handoffs observed by Ring 0.
+    public func ReadDirectHandoffs() uint64 -> ReadSlot(67UL)
 
     /// Reads the latest total timer preemption counter from control VMO slot 65 upper 32 bits.
     /// @returns Total hardware timer preemptions observed by Ring 0.
@@ -173,6 +177,28 @@ public shared class KernelTelemetryClient {
         AppendLiteral(stage)
         AppendLiteral(" gate=")
         AppendLiteral(gate)
+        AppendLiteral(" status=")
+        AppendLiteral(status)
+    }
+
+    /// Begins a structured @EVENT telemetry record with a load-tier suffix appended to <paramref name="gate"/> so per-tier records remain unique.
+    /// @param stage Logical check stage name.
+    /// @param gate Base metric gate identifier.
+    /// @param tier Load tier selector (0=idle, 1=light, 2=heavy).
+    /// @param status Gate status token (pass or fail).
+    public func BeginTierEvent(stage string, gate string, tier uint64, status string) void {
+        _pos = 0UL
+        AppendLiteral("@EVENT stage=")
+        AppendLiteral(stage)
+        AppendLiteral(" gate=")
+        AppendLiteral(gate)
+        if tier == 0UL {
+            AppendLiteral("_idle")
+        } else if tier == 1UL {
+            AppendLiteral("_light")
+        } else {
+            AppendLiteral("_heavy")
+        }
         AppendLiteral(" status=")
         AppendLiteral(status)
     }

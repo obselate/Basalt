@@ -1,14 +1,37 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Io
 {
+    /// <summary>Fixed holding-pen storage buffering up to 256 destroyed-VMO physical frames awaiting a batched hardware IOTLB invalidation.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct PendingIommuFlushStorage
+    {
+        /// <summary>4 KB physical frame addresses withheld from <see cref="PhysicalAllocator"/> until hardware IOTLB sync confirms.</summary>
+        internal fixed ulong Frames[256];
+
+        /// <summary>One-based owning device identifier associated with each held frame in <see cref="Frames"/>.</summary>
+        internal fixed uint FrameDeviceIds[256];
+
+        /// <summary>Distinct one-based device identifiers requiring a batched domain IOTLB invalidation on drain.</summary>
+        internal fixed uint DirtyDeviceIds[16];
+    }
+
     /// <summary>Implements IOMMU Second-Level Page Table allocation, mapping, RMRR seeding, permanent hardware frame tracking, and frame quarantine.</summary>
     internal static unsafe partial class IommuDomainStore
     {
+        /// <summary>Hard upper cap on destroyed-VMO 4 KB frames buffered before forcing a synchronous hardware IOTLB drain.</summary>
+        internal const uint MaxPendingFlushFrames = 256u;
+
+        /// <summary>Hard upper cap on distinct dirty IOMMU devices buffered in the destroyed-VMO holding pen before forcing a drain.</summary>
+        internal const uint MaxPendingFlushDevices = 16u;
+
         /// <summary>Dynamic boot-proportional capacity of permanent boot IOMMU hardware table 4 KB frames tracked for KernelAudit.</summary>
         internal static int MaxPermanentHwFrames;
 
@@ -21,8 +44,23 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of unconfirmed 4 KB frames quarantined in <see cref="PhysicalAllocator.QuarantinedBitmapPhys"/> after invalidation timeouts.</summary>
         internal static ulong QuarantinedHwFrameCount;
 
-        /// <summary>Exact total count of 4 KB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
+        /// <summary>Current count of destroyed-VMO 4 KB frames buffered in the holding pen awaiting batched hardware IOTLB invalidation.</summary>
+        internal static uint PendingFlushFrameCount;
+
+        /// <summary>Cumulative count of batched holding-pen hardware IOTLB drains executed since boot or test reset.</summary>
+        internal static ulong TotalDeferredFlushBatches;
+
+        /// <summary>Cumulative count of destroyed-VMO 4 KB frames drained through the holding pen since boot or test reset.</summary>
+        internal static ulong TotalDeferredFlushFrames;
+
+        /// <summary>Exact total count of 4 KB frames currently allocated to permanent IOMMU tables, quarantined frames, pending-flush holding pen frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
+
+        /// <summary>Count of distinct dirty devices queued in <see cref="_pendingFlush"/>.</summary>
+        private static uint _pendingFlushDirtyDeviceCount;
+
+        /// <summary>Bounded holding pen buffering destroyed-VMO 4 KB frames awaiting hardware IOTLB confirmation.</summary>
+        private static PendingIommuFlushStorage _pendingFlush;
 
         /// <summary>Physical base address of the permanently carved permanent IOMMU hardware frame address array.</summary>
         private static ulong _permanentFramesPhys;
@@ -196,6 +234,235 @@ namespace Basalt.Kernel.Io
             QuarantinedHwFrameCount = 0;
             _quarantinedMinWord = 0;
             _quarantinedMaxWord = 0;
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                if (freePermanentFrames && PendingFlushFrameCount > 0u)
+                {
+                    uint pCount = PendingFlushFrameCount <= MaxPendingFlushFrames ? PendingFlushFrameCount : MaxPendingFlushFrames;
+                    for (uint i = 0; i < pCount; i++)
+                    {
+                        if (pf->Frames[i] != 0UL)
+                        {
+                            PhysicalAllocator.FreeFrame4K(pf->Frames[i]);
+                        }
+                    }
+                }
+                for (uint i = 0; i < MaxPendingFlushFrames; i++)
+                {
+                    pf->Frames[i] = 0UL;
+                    pf->FrameDeviceIds[i] = 0u;
+                }
+                for (uint d = 0; d < MaxPendingFlushDevices; d++)
+                {
+                    pf->DirtyDeviceIds[d] = 0u;
+                }
+            }
+            PendingFlushFrameCount = 0u;
+            _pendingFlushDirtyDeviceCount = 0u;
+            TotalDeferredFlushBatches = 0UL;
+            TotalDeferredFlushFrames = 0UL;
+        }
+
+        /// <summary>Walks every destroyed-VMO 4 KB frame buffered in the pending-flush holding pen and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on duplicate, free-bit, or invalid frame collisions.</param>
+        /// <returns>Exact count of buffered holding-pen 4 KB frames visited.</returns>
+        internal static ulong WalkPendingFlushUniqueFrames(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            if (PendingFlushFrameCount == 0u)
+            {
+                return 0UL;
+            }
+            ulong count = 0UL;
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                uint limit = PendingFlushFrameCount <= MaxPendingFlushFrames ? PendingFlushFrameCount : MaxPendingFlushFrames;
+                for (uint i = 0; i < limit; i++)
+                {
+                    MarkSlptFrameUnique(pf->Frames[i], seenWords, freeWords, usedWords, ref violations);
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        /// <summary>Records one destroyed-VMO 4 KB backing frame in the bounded holding pen while holding TaskLock and VmoLock.</summary>
+        /// <param name="framePhys">4 KB-aligned physical backing frame address.</param>
+        /// <param name="deviceId">One-based device identifier awaiting hardware IOTLB invalidation.</param>
+        /// <returns>True when the frame was buffered in the holding pen.</returns>
+        internal static bool EnqueuePendingFlushFrameLocked(ulong framePhys, uint deviceId)
+        {
+            if (framePhys == 0UL || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0UL || deviceId == 0u || PendingFlushFrameCount >= MaxPendingFlushFrames)
+            {
+                return false;
+            }
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                uint idx = PendingFlushFrameCount;
+                pf->Frames[idx] = framePhys;
+                pf->FrameDeviceIds[idx] = deviceId;
+                PendingFlushFrameCount = idx + 1u;
+                AllocatedFrameCount++;
+            }
+            return true;
+        }
+
+        /// <summary>Registers <paramref name="deviceId"/> in the pending-flush dirty device set while holding TaskLock and VmoLock.</summary>
+        /// <param name="deviceId">One-based device identifier whose SLPT entries were cleared.</param>
+        /// <returns>True when the device is present or added within <see cref="MaxPendingFlushDevices"/>.</returns>
+        private static bool RecordPendingFlushDirtyDeviceLocked(uint deviceId)
+        {
+            if (deviceId == 0u)
+            {
+                return false;
+            }
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                for (uint i = 0; i < _pendingFlushDirtyDeviceCount; i++)
+                {
+                    if (pf->DirtyDeviceIds[i] == deviceId)
+                    {
+                        return true;
+                    }
+                }
+                if (_pendingFlushDirtyDeviceCount >= MaxPendingFlushDevices)
+                {
+                    return false;
+                }
+                pf->DirtyDeviceIds[_pendingFlushDirtyDeviceCount++] = deviceId;
+                return true;
+            }
+        }
+
+        /// <summary>Checks whether <paramref name="frameCount"/> frames from <paramref name="deviceId"/> fit inside the 256-frame holding pen.</summary>
+        /// <param name="frameCount">Number of 4 KB frames to buffer.</param>
+        /// <param name="deviceId">One-based dirty device identifier.</param>
+        /// <returns>True when buffering would not exceed the 256-frame or 16-device caps.</returns>
+        private static bool CanAcceptPendingFlushLocked(uint frameCount, uint deviceId)
+        {
+            if (frameCount == 0u || frameCount > MaxPendingFlushFrames || (PendingFlushFrameCount + frameCount) > MaxPendingFlushFrames)
+            {
+                return false;
+            }
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                for (uint i = 0; i < _pendingFlushDirtyDeviceCount; i++)
+                {
+                    if (pf->DirtyDeviceIds[i] == deviceId)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return _pendingFlushDirtyDeviceCount < MaxPendingFlushDevices;
+        }
+
+        /// <summary>Synchronously flushes every dirty device in the destroyed-VMO holding pen and frees confirmed frames (or quarantines unconfirmed ones) while acquiring TaskLock and VmoLock.</summary>
+        /// <returns>True when every batched hardware IOTLB invalidation confirmed cleanly.</returns>
+        internal static bool DrainPendingDestroyedVmoFlushes()
+        {
+            if (PendingFlushFrameCount == 0u)
+            {
+                return true;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                bool ok = DrainPendingDestroyedVmoFlushesLocked();
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return ok;
+            }
+        }
+
+        /// <summary>Synchronously flushes every dirty device in the destroyed-VMO holding pen and releases confirmed frames while holding TaskLock and VmoLock.</summary>
+        /// <returns>True when every hardware IOTLB invalidation confirmed cleanly, or false if any device timed out and its frames were quarantined.</returns>
+        internal static bool DrainPendingDestroyedVmoFlushesLocked()
+        {
+            uint frameCount = PendingFlushFrameCount;
+            uint devCount = _pendingFlushDirtyDeviceCount;
+            if (frameCount == 0u && devCount == 0u)
+            {
+                return true;
+            }
+
+            bool allOk = true;
+            uint* failedDevIds = stackalloc uint[(int)MaxPendingFlushDevices];
+            uint failedDevCount = 0u;
+
+            fixed (PendingIommuFlushStorage* pf = &_pendingFlush)
+            {
+                for (uint d = 0; d < devCount; d++)
+                {
+                    uint devId = pf->DirtyDeviceIds[d];
+                    pf->DirtyDeviceIds[d] = 0u;
+                    DeviceDescriptor* dev = GetDevicePtr(devId);
+                    if (dev == null || dev->Active == 0 || dev->SlptRootPhys == 0UL)
+                    {
+                        continue;
+                    }
+                    bool synced = KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId);
+                    if (!synced)
+                    {
+                        allOk = false;
+                        if (failedDevCount < MaxPendingFlushDevices)
+                        {
+                            failedDevIds[failedDevCount++] = devId;
+                        }
+                        SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                        SyncDeviceMsixStateLocked(dev, enable: false);
+                        dev->Quarantined = 1u;
+                        dev->PermanentlyQuarantined = 1u;
+                    }
+                }
+
+                for (uint i = 0; i < frameCount; i++)
+                {
+                    ulong phys = pf->Frames[i];
+                    uint ownerDev = pf->FrameDeviceIds[i];
+                    pf->Frames[i] = 0UL;
+                    pf->FrameDeviceIds[i] = 0u;
+                    if (phys == 0UL)
+                    {
+                        continue;
+                    }
+                    bool devFailed = false;
+                    for (uint f = 0; f < failedDevCount; f++)
+                    {
+                        if (failedDevIds[f] == ownerDev)
+                        {
+                            devFailed = true;
+                            break;
+                        }
+                    }
+                    if (devFailed)
+                    {
+                        QuarantineFrameInternal(phys, alreadyCountedInAllocated: true);
+                    }
+                    else
+                    {
+                        PhysicalAllocator.FreeFrame4K(phys);
+                        if (AllocatedFrameCount > 0UL)
+                        {
+                            AllocatedFrameCount--;
+                        }
+                    }
+                }
+            }
+
+            PendingFlushFrameCount = 0u;
+            _pendingFlushDirtyDeviceCount = 0u;
+            TotalDeferredFlushBatches++;
+            TotalDeferredFlushFrames += frameCount;
+            return allOk;
         }
 
         /// <summary>Records one permanent 4 KB physical frame owned by boot IOMMU Root, Context, IRTA, or QI hardware tables.</summary>
@@ -366,8 +633,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Seeds 1-to-1 RMRR page translations inside a freshly allocated active device SLPT root.</summary>
         /// <param name="dev">Target RMRR device descriptor.</param>
         /// <param name="slptRootPhys">Freshly allocated active SLPT root physical address.</param>
+        /// <param name="quotaGroupId">Optional quota group charged for allocated intermediate SLPT frames.</param>
         /// <returns>True when every applicable RMRR page was mapped.</returns>
-        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys)
+        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys, uint quotaGroupId = 0u)
         {
             for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
             {
@@ -390,7 +658,7 @@ namespace Basalt.Kernel.Io
                 for (ulong p = 0; p < pageCount; p++)
                 {
                     ulong phys = startPage + (p << 12);
-                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite, slptFrameCount: null, isDeviceMmio: BackendKind == IommuBackendKind.ArmSmmuV3))
+                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite, slptFrameCount: &dev->SlptFrameCount, isDeviceMmio: BackendKind == IommuBackendKind.ArmSmmuV3, quotaGroupId: quotaGroupId))
                     {
                         return false;
                     }
@@ -429,21 +697,32 @@ namespace Basalt.Kernel.Io
             return curPhys;
         }
 
-        /// <summary>Allocates one zeroed 4 KB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
-        /// <returns>4 KB physical frame address, or 0 on allocation failure.</returns>
-        private static ulong AllocSlptFrame()
+        /// <summary>Allocates one zeroed 4 KB SLPT frame, charging <paramref name="quotaGroupId"/> and incrementing <see cref="AllocatedFrameCount"/>.</summary>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for the allocated frame.</param>
+        /// <returns>4 KB physical frame address, or 0 on allocation or quota failure.</returns>
+        private static ulong AllocSlptFrame(uint quotaGroupId = 0u)
         {
-            ulong phys = PhysicalAllocator.AllocZeroFrame4K();
-            if (phys != 0)
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
             {
-                AllocatedFrameCount++;
+                return 0UL;
             }
+            ulong phys = PhysicalAllocator.AllocZeroFrame4K();
+            if (phys == 0UL)
+            {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
+                return 0UL;
+            }
+            AllocatedFrameCount++;
             return phys;
         }
 
-        /// <summary>Frees one 4 KB SLPT frame and decrements <see cref="AllocatedFrameCount"/>.</summary>
+        /// <summary>Frees one 4 KB SLPT frame, refunding <paramref name="quotaGroupId"/> and decrementing <see cref="AllocatedFrameCount"/>.</summary>
         /// <param name="phys">4 KB physical frame address.</param>
-        private static void FreeSlptFrame(ulong phys)
+        /// <param name="quotaGroupId">Optional quota group identifier to refund.</param>
+        private static void FreeSlptFrame(ulong phys, uint quotaGroupId = 0u)
         {
             if (phys != 0)
             {
@@ -451,6 +730,10 @@ namespace Basalt.Kernel.Io
                 if (AllocatedFrameCount > 0)
                 {
                     AllocatedFrameCount--;
+                }
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
                 }
             }
         }
@@ -462,8 +745,9 @@ namespace Basalt.Kernel.Io
         /// <param name="rights">Requested DMA read/write permissions.</param>
         /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
         /// <param name="isDeviceMmio">True when mapping a device doorbell page such as GITS_TRANSLATER with Device-nGnRnE attributes.</param>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for allocated intermediate SLPT frames.</param>
         /// <returns>True when the leaf entry was written successfully.</returns>
-        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null, bool isDeviceMmio = false)
+        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null, bool isDeviceMmio = false, uint quotaGroupId = 0u)
         {
             ulong curTablePhys = rootPhys;
             for (int level = SlptLevels; level > 1; level--)
@@ -474,8 +758,61 @@ namespace Basalt.Kernel.Io
                 ulong entry = table[idx];
                 if (!IsSlptEntryPresent(entry))
                 {
-                    ulong childPhys = AllocSlptFrame();
+                    ulong childPhys = AllocSlptFrame(quotaGroupId);
                     if (childPhys == 0)
+                    {
+                        return false;
+                    }
+                    if (slptFrameCount != null)
+                    {
+                        (*slptFrameCount)++;
+                    }
+                    table[idx] = FormatSlptDirEntry(childPhys, level - 1);
+                    KernelPlatform.FlushCacheLineIfNeeded((ulong)(table + idx), IsPageWalkCoherent);
+                    curTablePhys = childPhys;
+                }
+                else
+                {
+                    if (level == 2 && IsSlpt2MLeaf(entry))
+                    {
+                        return false;
+                    }
+                    curTablePhys = entry & PageTables.AddrMask;
+                }
+            }
+
+            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
+            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+            leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights, isDeviceMmio);
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
+            return true;
+        }
+
+        /// <summary>Maps one verified contiguous 2 MB superpage leaf at <paramref name="iova"/> inside a VT-d, AMD-Vi, or ARM SMMUv3 SLPT.</summary>
+        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
+        /// <param name="iova">2 MB-aligned I/O virtual address.</param>
+        /// <param name="basePhys">2 MB-aligned contiguous physical base address owned by one VMO.</param>
+        /// <param name="rights">Uniform hardware DMA read/write permissions for the full 2 MB range.</param>
+        /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for allocated intermediate SLPT frames.</param>
+        /// <returns>True when the 2 MB superpage leaf was installed cleanly without colliding with an existing PD entry.</returns>
+        internal static bool MapSlpt2M(ulong rootPhys, ulong iova, ulong basePhys, DmaRights rights, uint* slptFrameCount = null, uint quotaGroupId = 0u)
+        {
+            if (rootPhys == 0UL || (iova & (PageTables.Page2M - 1UL)) != 0UL || (basePhys & (PageTables.Page2M - 1UL)) != 0UL)
+            {
+                return false;
+            }
+            ulong curTablePhys = rootPhys;
+            for (int level = SlptLevels; level > 2; level--)
+            {
+                int shift = 12 + ((level - 1) * 9);
+                int idx = (int)((iova >> shift) & 0x1FFUL);
+                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                ulong entry = table[idx];
+                if (!IsSlptEntryPresent(entry))
+                {
+                    ulong childPhys = AllocSlptFrame(quotaGroupId);
+                    if (childPhys == 0UL)
                     {
                         return false;
                     }
@@ -493,11 +830,161 @@ namespace Basalt.Kernel.Io
                 }
             }
 
-            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
-            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights, isDeviceMmio);
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
+            int pdIdx = (int)((iova >> 21) & 0x1FFUL);
+            ulong* pdTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+            if (IsSlptEntryPresent(pdTable[pdIdx]) || IsSlpt2MLeaf(pdTable[pdIdx]))
+            {
+                return false;
+            }
+            pdTable[pdIdx] = FormatSlpt2MLeafEntry(basePhys, rights);
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
             return true;
+        }
+
+        /// <summary>Atomically splits a present 2 MB superpage leaf covering <paramref name="iova"/> into 512 equivalent 4 KB SLPT leaves.</summary>
+        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
+        /// <param name="iova">Any IOVA inside the target 2 MB superpage.</param>
+        /// <param name="slptFrameCount">Optional per-device SLPT frame counter incremented for the new Level-1 table.</param>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for the new Level-1 table.</param>
+        /// <returns>True when the 2 MB leaf was replaced with a 512-entry 4 KB leaf table.</returns>
+        internal static bool SplitSlpt2MTo4K(ulong rootPhys, ulong iova, uint* slptFrameCount = null, uint quotaGroupId = 0u)
+        {
+            if (rootPhys == 0UL)
+            {
+                return false;
+            }
+            ulong curTablePhys = rootPhys;
+            for (int level = SlptLevels; level > 2; level--)
+            {
+                int shift = 12 + ((level - 1) * 9);
+                int idx = (int)((iova >> shift) & 0x1FFUL);
+                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                ulong entry = table[idx];
+                if (!IsSlptEntryPresent(entry))
+                {
+                    return false;
+                }
+                curTablePhys = entry & PageTables.AddrMask;
+            }
+
+            int pdIdx = (int)((iova >> 21) & 0x1FFUL);
+            ulong* pdTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+            ulong pdEntry = pdTable[pdIdx];
+            if (!IsSlpt2MLeaf(pdEntry))
+            {
+                return false;
+            }
+
+            ulong ptPhys = AllocSlptFrame(quotaGroupId);
+            if (ptPhys == 0UL)
+            {
+                return false;
+            }
+            ulong basePhys = ExtractSlpt2MPhys(pdEntry);
+            DmaRights rights = ExtractSlpt2MRights(pdEntry);
+            ulong* ptTable = (ulong*)KernelPlatform.PhysToVirt(ptPhys);
+            for (uint p = 0; p < 512u; p++)
+            {
+                ptTable[p] = FormatSlptLeafEntry(basePhys + ((ulong)p * PageTables.Page4K), rights, isDeviceMmio: false);
+            }
+            if (!IsPageWalkCoherent)
+            {
+                for (ulong off = 0UL; off < PageTables.Page4K; off += 64UL)
+                {
+                    KernelPlatform.FlushCacheLineIfNeeded((ulong)((byte*)ptTable + off), coherent: false);
+                }
+            }
+            pdTable[pdIdx] = FormatSlptDirEntry(ptPhys, 1);
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
+            if (slptFrameCount != null)
+            {
+                (*slptFrameCount)++;
+            }
+            return true;
+        }
+
+        /// <summary>Unmaps a contiguous IOVA range across 4 KB and 2 MB SLPT leaves, splitting any partially overlapping 2 MB leaf atomically.</summary>
+        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
+        /// <param name="startIova">4 KB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of 4 KB pages to unmap.</param>
+        /// <param name="slptFrameCount">Optional per-device SLPT frame counter updated if a 2 MB split allocates a leaf table.</param>
+        /// <param name="quotaGroupId">Optional quota group identifier charged if a 2 MB split allocates a leaf table.</param>
+        /// <param name="touched2MLeaf">Receives true whenever a 2 MB superpage leaf was cleared or split and requires domain-wide IOTLB flush.</param>
+        /// <returns>True if at least one present entry was cleared.</returns>
+        internal static bool UnmapSlptRange(
+            ulong rootPhys,
+            ulong startIova,
+            uint pageCount,
+            uint* slptFrameCount,
+            uint quotaGroupId,
+            out bool touched2MLeaf)
+        {
+            touched2MLeaf = false;
+            if (rootPhys == 0UL || pageCount == 0u)
+            {
+                return false;
+            }
+            bool anyCleared = false;
+            uint p = 0u;
+            while (p < pageCount)
+            {
+                ulong curIova = startIova + ((ulong)p * PageTables.Page4K);
+                ulong curTablePhys = rootPhys;
+                bool foundPd = true;
+                for (int level = SlptLevels; level > 2; level--)
+                {
+                    int shift = 12 + ((level - 1) * 9);
+                    int idx = (int)((curIova >> shift) & 0x1FFUL);
+                    ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                    ulong entry = table[idx];
+                    if (!IsSlptEntryPresent(entry))
+                    {
+                        foundPd = false;
+                        break;
+                    }
+                    curTablePhys = entry & PageTables.AddrMask;
+                }
+                if (!foundPd)
+                {
+                    uint pagesLeftIn2M = 512u - (uint)((curIova >> 12) & 0x1FFUL);
+                    uint skip = (pageCount - p) < pagesLeftIn2M ? (pageCount - p) : pagesLeftIn2M;
+                    p += skip;
+                    continue;
+                }
+
+                int pdIdx = (int)((curIova >> 21) & 0x1FFUL);
+                ulong* pdTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                ulong pdEntry = pdTable[pdIdx];
+                if (IsSlpt2MLeaf(pdEntry))
+                {
+                    touched2MLeaf = true;
+                    if ((curIova & (PageTables.Page2M - 1UL)) == 0UL && (pageCount - p) >= 512u)
+                    {
+                        pdTable[pdIdx] = 0UL;
+                        KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
+                        anyCleared = true;
+                        p += 512u;
+                        continue;
+                    }
+                    if (!SplitSlpt2MTo4K(rootPhys, curIova, slptFrameCount, quotaGroupId))
+                    {
+                        pdTable[pdIdx] = 0UL;
+                        KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
+                        anyCleared = true;
+                        uint pagesLeftIn2M = 512u - (uint)((curIova >> 12) & 0x1FFUL);
+                        uint skip = (pageCount - p) < pagesLeftIn2M ? (pageCount - p) : pagesLeftIn2M;
+                        p += skip;
+                        continue;
+                    }
+                }
+
+                if (UnmapSlpt4K(rootPhys, curIova))
+                {
+                    anyCleared = true;
+                }
+                p++;
+            }
+            return anyCleared;
         }
 
         /// <summary>Unlinks empty SLPT leaf page tables covering [<paramref name="startIova"/>, <paramref name="startIova"/> + <paramref name="pageCount"/> * 4 KB) so the caller can flush IOTLB before freeing or quarantining them.</summary>
@@ -545,7 +1032,7 @@ namespace Basalt.Kernel.Io
                     int pdIdx = (int)((cur >> 21) & 0x1FFUL);
                     ulong* pdTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
                     ulong pdEntry = pdTable[pdIdx];
-                    if (IsSlptEntryPresent(pdEntry))
+                    if (IsSlptEntryPresent(pdEntry) && !IsSlpt2MLeaf(pdEntry))
                     {
                         ulong leafPhys = pdEntry & PageTables.AddrMask;
                         ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(leafPhys);
@@ -589,6 +1076,10 @@ namespace Basalt.Kernel.Io
                 int idx = (int)((iova >> shift) & 0x1FFUL);
                 ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
                 ulong entry = table[idx];
+                if (level == 2 && IsSlpt2MLeaf(entry))
+                {
+                    return false;
+                }
                 if (!IsSlptEntryPresent(entry))
                 {
                     return false;
@@ -607,11 +1098,55 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Looks up a raw 64-bit SLPT leaf entry for <paramref name="iova"/> inside <paramref name="rootPhys"/>.</summary>
+        /// <summary>Resolves <paramref name="iova"/> inside <paramref name="rootPhys"/> to its backing 4 KB physical address and superpage indicator.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
         /// <param name="iova">4 KB-aligned I/O virtual address.</param>
-        /// <param name="leafEntry">Receives the raw 64-bit leaf entry when present.</param>
-        /// <returns>True when a present leaf entry exists at <paramref name="iova"/>.</returns>
+        /// <param name="physAddr">Receives the resolved 4 KB-aligned physical address on success.</param>
+        /// <param name="is2MLeaf">Receives true when <paramref name="iova"/> is translated by a Level-2 2 MB superpage leaf.</param>
+        /// <returns>True when a present 4 KB or 2 MB leaf translates <paramref name="iova"/>.</returns>
+        internal static bool TryLookupSlptMapping(ulong rootPhys, ulong iova, out ulong physAddr, out bool is2MLeaf)
+        {
+            physAddr = 0UL;
+            is2MLeaf = false;
+            if (rootPhys == 0UL)
+            {
+                return false;
+            }
+            ulong curTablePhys = rootPhys;
+            for (int level = SlptLevels; level > 1; level--)
+            {
+                int shift = 12 + ((level - 1) * 9);
+                int idx = (int)((iova >> shift) & 0x1FFUL);
+                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                ulong entry = table[idx];
+                if (level == 2 && IsSlpt2MLeaf(entry))
+                {
+                    physAddr = ExtractSlpt2MPhys(entry) + (iova & 0x1F_F000UL);
+                    is2MLeaf = true;
+                    return true;
+                }
+                if (!IsSlptEntryPresent(entry))
+                {
+                    return false;
+                }
+                curTablePhys = entry & PageTables.AddrMask;
+            }
+            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
+            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+            ulong leaf = leafTable[leafIdx];
+            if (!IsSlptEntryPresent(leaf))
+            {
+                return false;
+            }
+            physAddr = leaf & PageTables.AddrMask;
+            return true;
+        }
+
+        /// <summary>Looks up a raw 64-bit SLPT leaf entry for <paramref name="iova"/> inside <paramref name="rootPhys"/>, resolving 2 MB leaves to the exact 4 KB sub-page address.</summary>
+        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
+        /// <param name="iova">4 KB-aligned I/O virtual address.</param>
+        /// <param name="leafEntry">Receives the raw or synthesized 64-bit leaf entry when present.</param>
+        /// <returns>True when a present 4 KB or 2 MB leaf entry exists at <paramref name="iova"/>.</returns>
         internal static bool TryLookupSlptLeaf(ulong rootPhys, ulong iova, out ulong leafEntry)
         {
             leafEntry = 0;
@@ -626,6 +1161,12 @@ namespace Basalt.Kernel.Io
                 int idx = (int)((iova >> shift) & 0x1FFUL);
                 ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
                 ulong entry = table[idx];
+                if (level == 2 && IsSlpt2MLeaf(entry))
+                {
+                    ulong subPhys = ExtractSlpt2MPhys(entry) + (iova & 0x1F_F000UL);
+                    leafEntry = (entry & ~PageTables.AddrMask) | (subPhys & PageTables.AddrMask);
+                    return true;
+                }
                 if (!IsSlptEntryPresent(entry))
                 {
                     return false;
@@ -646,7 +1187,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Recursively frees every 4 KB table frame in a device SLPT hierarchy after synchronous IOTLB flush.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
-        private static void DestroySlptTree(ulong tablePhys, int level)
+        /// <param name="quotaGroupId">Optional quota group identifier refunded for each freed frame.</param>
+        private static void DestroySlptTree(ulong tablePhys, int level, uint quotaGroupId = 0u)
         {
             if (tablePhys == 0)
             {
@@ -658,19 +1200,24 @@ namespace Basalt.Kernel.Io
                 for (int i = 0; i < 512; i++)
                 {
                     ulong entry = table[i];
+                    if (level == 2 && IsSlpt2MLeaf(entry))
+                    {
+                        continue;
+                    }
                     if (IsSlptEntryPresent(entry))
                     {
-                        DestroySlptTree(entry & PageTables.AddrMask, level - 1);
+                        DestroySlptTree(entry & PageTables.AddrMask, level - 1, quotaGroupId);
                     }
                 }
             }
-            FreeSlptFrame(tablePhys);
+            FreeSlptFrame(tablePhys, quotaGroupId);
         }
 
         /// <summary>Recursively quarantines every 4 KB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
-        private static void QuarantineSlptTree(ulong tablePhys, int level)
+        /// <param name="quotaGroupId">Optional quota group identifier retaining each quarantined frame.</param>
+        private static void QuarantineSlptTree(ulong tablePhys, int level, uint quotaGroupId = 0u)
         {
             if (tablePhys == 0)
             {
@@ -682,13 +1229,21 @@ namespace Basalt.Kernel.Io
                 for (int i = 0; i < 512; i++)
                 {
                     ulong entry = table[i];
+                    if (level == 2 && IsSlpt2MLeaf(entry))
+                    {
+                        continue;
+                    }
                     if (IsSlptEntryPresent(entry))
                     {
-                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1);
+                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1, quotaGroupId);
                     }
                 }
             }
             QuarantineFrameInternal(tablePhys, alreadyCountedInAllocated: true);
+            if (quotaGroupId != 0u)
+            {
+                TaskQuotaStore.RecordQuarantinedFramesLocked(quotaGroupId, 1UL);
+            }
         }
 
         /// <summary>Recursively walks an active device SLPT tree, marking every table frame unique in <see cref="Audit.KernelAudit"/>.</summary>
@@ -717,12 +1272,87 @@ namespace Basalt.Kernel.Io
             for (int i = 0; i < 512; i++)
             {
                 ulong entry = table[i];
+                if (level == 2 && IsSlpt2MLeaf(entry))
+                {
+                    continue;
+                }
                 if (IsSlptEntryPresent(entry))
                 {
                     count += WalkSlptUniqueFrames(entry & PageTables.AddrMask, level - 1, seenWords, freeWords, usedWords, ref violations);
                 }
             }
             return count;
+        }
+
+        /// <summary>Checks whether a 64-bit Level-2 SLPT entry encodes a 2 MB superpage leaf for the active <see cref="BackendKind"/>.</summary>
+        /// <param name="entry">Raw 64-bit Level-2 SLPT entry.</param>
+        /// <returns>True when the entry is a present 2 MB superpage leaf rather than a child PT pointer.</returns>
+        internal static bool IsSlpt2MLeaf(ulong entry)
+        {
+            if (BackendKind == IommuBackendKind.AmdVi)
+            {
+                return (entry & 1UL) != 0UL && ((entry >> 9) & 7UL) == 7UL;
+            }
+            if (BackendKind == IommuBackendKind.ArmSmmuV3)
+            {
+                return (entry & 3UL) == 1UL;
+            }
+            return (entry & 3UL) != 0UL && (entry & (1UL << 7)) != 0UL;
+        }
+
+        /// <summary>Extracts the 2 MB-aligned physical base address from a Level-2 2 MB SLPT superpage leaf.</summary>
+        /// <param name="entry">Raw 64-bit Level-2 2 MB leaf entry.</param>
+        /// <returns>2 MB-aligned physical base address.</returns>
+        private static ulong ExtractSlpt2MPhys(ulong entry)
+        {
+            return entry & (PageTables.AddrMask & ~(PageTables.Page2M - 1UL));
+        }
+
+        /// <summary>Extracts the hardware DMA read/write permissions from a Level-2 2 MB SLPT superpage leaf.</summary>
+        /// <param name="entry">Raw 64-bit Level-2 2 MB leaf entry.</param>
+        /// <returns>Decoded <see cref="DmaRights"/>.</returns>
+        private static DmaRights ExtractSlpt2MRights(ulong entry)
+        {
+            if (BackendKind == IommuBackendKind.AmdVi)
+            {
+                DmaRights r = DmaRights.None;
+                if ((entry & (1UL << 61)) != 0UL) r |= DmaRights.Read;
+                if ((entry & (1UL << 62)) != 0UL) r |= DmaRights.Write;
+                return r;
+            }
+            if (BackendKind == IommuBackendKind.ArmSmmuV3)
+            {
+                return ((entry >> 6) & 3UL) == 1UL ? DmaRights.ReadWrite : DmaRights.Read;
+            }
+            DmaRights vtd = DmaRights.None;
+            if ((entry & 1UL) != 0UL) vtd |= DmaRights.Read;
+            if ((entry & 2UL) != 0UL) vtd |= DmaRights.Write;
+            return vtd;
+        }
+
+        /// <summary>Formats a Level-2 2 MB superpage leaf entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 translation tables.</summary>
+        /// <param name="basePhys">2 MB-aligned contiguous physical base address.</param>
+        /// <param name="rights">Requested hardware DMA read/write permissions.</param>
+        /// <returns>Encoded 64-bit 2 MB SLPT leaf entry.</returns>
+        private static ulong FormatSlpt2MLeafEntry(ulong basePhys, DmaRights rights)
+        {
+            ulong addr = basePhys & (PageTables.AddrMask & ~(PageTables.Page2M - 1UL));
+            if (BackendKind == IommuBackendKind.AmdVi)
+            {
+                ulong bits = 1UL | (7UL << 9) | 0x000F_F000UL;
+                if ((rights & DmaRights.Read) != 0) bits |= 1UL << 61;
+                if ((rights & DmaRights.Write) != 0) bits |= 1UL << 62;
+                return addr | bits;
+            }
+            if (BackendKind == IommuBackendKind.ArmSmmuV3)
+            {
+                ulong ap = (rights & DmaRights.Write) != 0 ? (1UL << 6) : (3UL << 6);
+                return addr | 0x1UL | (3UL << 8) | ap | (1UL << 10) | (1UL << 11) | (3UL << 53);
+            }
+            ulong vtdBits = 1UL << 7;
+            if ((rights & DmaRights.Read) != 0) vtdBits |= 1UL << 0;
+            if ((rights & DmaRights.Write) != 0) vtdBits |= 1UL << 1;
+            return addr | vtdBits;
         }
 
         /// <summary>Checks whether a 64-bit VT-d, AMD-Vi, or ARM SMMUv3 SLPT entry is present.</summary>

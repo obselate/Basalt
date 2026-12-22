@@ -13,14 +13,20 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiTypes.cs" Link="Kernel\UefiTypes.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiEntropyAndTime.cs" Link="Kernel\UefiEntropyAndTime.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Uefi\BootSetAuthenticator.cs" Link="Kernel\BootSetAuthenticator.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Uefi\BasaltSlotState.cs" Link="Kernel\BasaltSlotState.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTypes.cs" Link="Kernel\CapabilityTypes.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTableOps.cs" Link="Kernel\CapabilityTableOps.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sync\IrqSpinLock.cs" Link="Kernel\IrqSpinLock.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Sync\ShardedLockTable.cs" Link="Kernel\ShardedLockTable.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\CpuMask.cs" Link="Kernel\CpuMask.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Arch\ContextTagCache.cs" Link="Kernel\ContextTagCache.cs" />
     <Compile Include="..\..\src\Basalt.ZeroCore\QrCodeV4.cs" Link="ZeroCore\QrCodeV4.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Platform\AcpiSdt.cs" Link="Kernel\AcpiSdt.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Platform\AcpiFadtS5.cs" Link="Kernel\AcpiFadtS5.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Platform\HwpPowerPolicy.cs" Link="Kernel\HwpPowerPolicy.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\FlightRecorder.cs" Link="Kernel\FlightRecorder.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\AcpiMadt.cs" Link="Kernel\AcpiMadt.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\TrapFrame.cs" Link="Kernel\TrapFrame.cs" />
@@ -29,8 +35,10 @@
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\PageTables.cs" Link="Kernel\PageTables.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Memory\VmoStore.cs" Link="Kernel\VmoStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Ipc\ChannelStore.cs" Link="Kernel\ChannelStore.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Ipc\EventPortStore.cs" Link="Kernel\EventPortStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PeImageLoader.cs" Link="Kernel\PeImageLoader.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PicoTrap.cs" Link="Kernel\PicoTrap.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Tasks\TaskQuotaStore.cs" Link="Kernel\TaskQuotaStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\SyscallContractCore.cs" Link="Kernel\SyscallContractCore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\AcpiIommu.cs" Link="Kernel\AcpiIommu.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\PciConfig.cs" Link="Kernel\PciConfig.cs" />
@@ -39,8 +47,20 @@
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuIrqStore.cs" Link="Kernel\IommuIrqStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuDomainStore.cs" Link="Kernel\IommuDomainStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
-    <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa65Signer.cs" Link="Tools\MlDsa65Signer.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa87Signer.cs" Link="Tools\MlDsa87Signer.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\BootSetManifestBuilder.cs" Link="Tools\BootSetManifestBuilder.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ImageBuilderOptions.cs" Link="Tools\ImageBuilderOptions.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ReleaseSigningProvider.cs" Link="Tools\ReleaseSigningProvider.cs" />
+    <Compile Include="..\..\tools\Basalt.Sdk.Cli\PackageManifestConfig.cs" Link="Tools\PackageManifestConfig.cs" />
+    <Compile Include="..\..\tools\Basalt.Sdk.Cli\TemplateScaffolder.cs" Link="Tools\TemplateScaffolder.cs" />
+    <Compile Include="..\..\tools\Basalt.Sdk.Cli\NativeSipBuilder.cs" Link="Tools\NativeSipBuilder.cs" />
+    <Compile Include="..\..\tools\Basalt.Sdk.Cli\BundlePackerAndRunner.cs" Link="Tools\BundlePackerAndRunner.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+    <ProjectReference Include="..\..\user\Packages\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
   </ItemGroup>
 </Project>

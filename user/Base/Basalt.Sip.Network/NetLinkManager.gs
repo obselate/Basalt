@@ -44,7 +44,8 @@ public shared class NetLinkManager {
                 return RealtekPciNicDevice.RxPackets
             }
             if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-                ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+                ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+                ActiveNicKind == InputNetworkProtocol.NicKindExternalBridge {
                 return UsbNetBridgeDevice.RxPackets
             }
             return 0UL
@@ -67,7 +68,8 @@ public shared class NetLinkManager {
                 return RealtekPciNicDevice.TxPackets
             }
             if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-                ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+                ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+                ActiveNicKind == InputNetworkProtocol.NicKindExternalBridge {
                 return UsbNetBridgeDevice.TxPackets
             }
             return 0UL
@@ -164,7 +166,10 @@ public shared class NetLinkManager {
             } else {
                 LastInitError = RealtekPciNicDevice.LastInitError
             }
-        } else if nicKind == InputNetworkProtocol.NicKindUsbCdcEcm || nicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+        } else if nicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
+            nicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            nicKind == InputNetworkProtocol
+            .NicKindExternalBridge {
             ok = UsbNetBridgeDevice.Initialize(primaryHandle, secondaryHandle, argBar0OrMac, vendorDeviceId)
             if ok {
                 ActiveNicKind = nicKind
@@ -202,7 +207,8 @@ public shared class NetLinkManager {
             return RealtekPciNicDevice.TransmitFrame(ethPtr, ethLen)
         }
         if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            ActiveNicKind == InputNetworkProtocol.NicKindExternalBridge {
             return UsbNetBridgeDevice.TransmitFrame(ethPtr, ethLen)
         }
         return false
@@ -227,7 +233,9 @@ public shared class NetLinkManager {
             return RealtekPciNicDevice.TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx)
         }
         if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            ActiveNicKind == InputNetworkProtocol
+            .NicKindExternalBridge {
             return UsbNetBridgeDevice.TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx)
         }
         outEthPtr = 0UL
@@ -248,14 +256,30 @@ public shared class NetLinkManager {
         } else if ActiveNicKind == InputNetworkProtocol.NicKindRealtekPci {
             RealtekPciNicDevice.RecycleRxBuffer(descIdx)
         } else if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            ActiveNicKind == InputNetworkProtocol.NicKindExternalBridge {
             UsbNetBridgeDevice.RecycleRxBuffer(descIdx)
+        }
+    }
+
+    /// Masks NIC RX interrupts during active masked-poll RX burst draining.
+    public func MaskRxInterrupt() void {
+        if ActiveNicKind == InputNetworkProtocol.NicKindVirtio {
+            VirtioNetDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
+            IntelE1000eDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelIgbIgc {
+            IntelIgbIgcDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindRealtekPci {
+            RealtekPciNicDevice.MaskInterrupt()
         }
     }
 
     /// Acknowledges and rearms NIC RX interrupts before blocking on WaitSetWait.
     public func RearmRxInterrupt() void {
-        if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
+        if ActiveNicKind == InputNetworkProtocol.NicKindVirtio {
+            VirtioNetDevice.RearmInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
             IntelE1000eDevice.RearmInterrupt()
         } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelIgbIgc {
             IntelIgbIgcDevice.RearmInterrupt()
@@ -290,10 +314,12 @@ public shared class NetLinkManager {
 
         while true {
             if TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx) {
+                MaskRxInterrupt()
                 return true
             }
             RearmRxInterrupt()
             if TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx) {
+                MaskRxInterrupt()
                 return true
             }
             let now = SipAbi.ReadTsc()
@@ -325,7 +351,8 @@ public shared class NetLinkManager {
         } else if ActiveNicKind == InputNetworkProtocol.NicKindRealtekPci {
             RealtekPciNicDevice.Shutdown()
         } else if ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm {
+            ActiveNicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            ActiveNicKind == InputNetworkProtocol.NicKindExternalBridge {
             UsbNetBridgeDevice.Shutdown()
         }
         ActiveNicKind = InputNetworkProtocol.NicKindNone

@@ -383,6 +383,7 @@ namespace Basalt.Kernel.Arch.X86_64
             bool any39BitUnit = false;
             bool any57BitOnlyUnit = false;
             bool allCoherent = true;
+            bool allSupport2M = true;
             bool anyUnitHasIr = false;
 
             for (uint u = 0; u < unitLimit; u++)
@@ -429,6 +430,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 if ((ecap & 1UL) == 0UL)
                 {
                     allCoherent = false;
+                }
+                if ((cap & (1UL << 34)) == 0UL)
+                {
+                    allSupport2M = false;
                 }
             }
 
@@ -621,7 +626,8 @@ namespace Basalt.Kernel.Arch.X86_64
                 swSlptLevels,
                 swAgawCode,
                 allCoherent,
-                maxIovaOverride: any39BitUnit ? (1UL << 39) : 0UL);
+                maxIovaOverride: any39BitUnit ? (1UL << 39) : 0UL,
+                supportsSuperpage2M: allSupport2M);
             return true;
         }
 

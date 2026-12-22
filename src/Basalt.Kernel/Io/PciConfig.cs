@@ -1,4 +1,5 @@
 using Basalt.Kernel.Arch;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Io
@@ -42,11 +43,62 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Status bit indicating presence of a Capabilities List.</summary>
         internal const ushort StatusCapList = 1 << 4;
 
+        /// <summary>PCI Capability ID for PCI Bus Power Management.</summary>
+        internal const byte CapIdPm = 0x01;
+
         /// <summary>PCI Capability ID for legacy MSI.</summary>
         internal const byte CapIdMsi = 0x05;
 
+        /// <summary>PCI Capability ID for Vendor-Specific structures (including VirtIO PCIe capabilities).</summary>
+        internal const byte CapIdVendorSpecific = 0x09;
+
+        /// <summary>PCI Vendor ID assigned to VirtIO PCIe devices.</summary>
+        internal const ushort PciVendorVirtio = 0x1AF4;
+
+        /// <summary>VirtIO PCIe capability cfg_type for common configuration.</summary>
+        internal const byte VirtioPciCapCommonCfg = 1;
+
+        /// <summary>VirtIO PCIe capability cfg_type for queue notifications.</summary>
+        internal const byte VirtioPciCapNotifyCfg = 2;
+
+        /// <summary>VirtIO PCIe capability cfg_type for device-specific configuration.</summary>
+        internal const byte VirtioPciCapDeviceCfg = 4;
+
+        /// <summary>PCI Capability ID for PCI Express capability structure.</summary>
+        internal const byte CapIdPcie = 0x10;
+
         /// <summary>PCI Capability ID for MSI-X.</summary>
         internal const byte CapIdMsix = 0x11;
+
+        /// <summary>Byte offset of the PCIe Device Capabilities register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevCap = 0x04u;
+
+        /// <summary>Byte offset of the PCIe Device Control register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevCtl = 0x08u;
+
+        /// <summary>Byte offset of the PCIe Device Status register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevSta = 0x0Au;
+
+        /// <summary>PCIe Device Capabilities bit advertising Function Level Reset support (bit 28).</summary>
+        internal const uint PcieDevCapFlr = 1u << 28;
+
+        /// <summary>PCIe Device Control bit initiating a Function Level Reset (bit 15).</summary>
+        internal const ushort PcieDevCtlInitiateFlr = 1 << 15;
+
+        /// <summary>PCIe Device Status bit indicating pending non-posted transactions (bit 5).</summary>
+        internal const ushort PcieDevStaTransactionsPending = 1 << 5;
+
+        /// <summary>PCIe Extended Capability configuration space base offset.</summary>
+        internal const uint ExtCapBaseOffset = 0x100u;
+
+        /// <summary>PCIe Extended Capability ID for Address Translation Services (ATS).</summary>
+        internal const ushort ExtCapIdAts = 0x000F;
+
+        /// <summary>ATS Control register Enable bit (bit 15 at offset +0x06 inside the ATS capability).</summary>
+        internal const ushort AtsCtrlEnableBit = 0x8000;
+
+        /// <summary>Maximum PCIe Extended Capability chain hops permitted to guard against malformed firmware cycles.</summary>
+        private const int MaxExtCapHops = 64;
 
         /// <summary>PCI Class Code for Mass Storage Controllers.</summary>
         internal const byte ClassMassStorage = 0x01;
@@ -170,8 +222,400 @@ namespace Basalt.Kernel.Io
                         }
                     }
                 }
+                AssignUnallocatedRootBusBars(seg);
             }
+            ClearUnassignedBarSizes();
             return discovered;
+        }
+
+        /// <summary>Transitions a PCIe function from PCI Power Management states D1, D2, or D3hot back to D0 before BAR probing.</summary>
+        /// <param name="ecamFuncPhys">Physical base address of the endpoint's 4 KB ECAM function space.</param>
+        internal static void EnsureDevicePowerD0(ulong ecamFuncPhys)
+        {
+            byte pmCapOff = FindCapability(ecamFuncPhys, CapIdPm);
+            if (pmCapOff < 0x40)
+            {
+                return;
+            }
+            ushort pmcsr = KernelPlatform.ReadMmioU16(ecamFuncPhys + pmCapOff + 4u);
+            if (pmcsr == 0xFFFFu || (pmcsr & 0x0003u) == 0u)
+            {
+                return;
+            }
+            ushort d0Pmcsr = (ushort)((pmcsr & ~0x0103u) | 0x8000u);
+            KernelPlatform.WriteMmioU16(ecamFuncPhys + pmCapOff + 4u, d0Pmcsr);
+            _ = KernelPlatform.ReadMmioU16(ecamFuncPhys + pmCapOff + 4u);
+            KernelPlatform.DelayMilliseconds(10u);
+        }
+
+        /// <summary>Assigns naturally aligned non-overlapping physical apertures to Root-Bus endpoint BARs left zeroed by firmware or D3 power-down.</summary>
+        /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
+        private static void AssignUnallocatedRootBusBars(McfgSegmentEntry* seg)
+        {
+            if (seg == null)
+            {
+                return;
+            }
+            ushort segment = seg->Segment;
+            byte rootBus = seg->StartBus;
+
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                if (dev == null || dev->Active == 0 || dev->Segment != segment || dev->EcamPhys == 0UL || (byte)(dev->Bdf >> 8) != rootBus)
+                {
+                    continue;
+                }
+                for (int bar = 0; bar < 6; bar++)
+                {
+                    ulong barSize = dev->BarByteSize[bar];
+                    if (dev->BarBasePhys[bar] != 0UL || barSize < PageTables.Page4K || barSize > MaxBarByteSize)
+                    {
+                        continue;
+                    }
+                    bool is64 = (dev->Bar64BitMask & (byte)(1u << bar)) != 0;
+                    ulong assigned = 0UL;
+                    if (is64)
+                    {
+                        assigned = FindRootBusBarSlot(seg, barSize, above4G: true);
+                    }
+                    if (assigned == 0UL)
+                    {
+                        assigned = FindRootBusBarSlot(seg, barSize, above4G: false);
+                    }
+                    if (assigned == 0UL)
+                    {
+                        continue;
+                    }
+
+                    uint barOff = RegBar0 + ((uint)bar * 4u);
+                    ushort safeOffCmd = (ushort)(dev->CachedPciCommand & ~CmdMemorySpace);
+                    KernelPlatform.WriteMmioU16(dev->EcamPhys + RegCommand, safeOffCmd);
+                    uint origLow = KernelPlatform.ReadMmioU32(dev->EcamPhys + barOff);
+                    uint attrBits = origLow & 0xFu;
+                    uint newLow = (uint)(assigned & 0xFFFF_FFF0UL) | attrBits;
+                    KernelPlatform.WriteMmioU32(dev->EcamPhys + barOff, newLow);
+                    if (is64 && bar < 5)
+                    {
+                        uint newHigh = (uint)(assigned >> 32);
+                        KernelPlatform.WriteMmioU32(dev->EcamPhys + barOff + 4u, newHigh);
+                    }
+
+                    uint rbLow = KernelPlatform.ReadMmioU32(dev->EcamPhys + barOff);
+                    uint rbHigh = (is64 && bar < 5) ? KernelPlatform.ReadMmioU32(dev->EcamPhys + barOff + 4u) : 0u;
+                    ulong readBack = ((ulong)rbHigh << 32) | (ulong)(rbLow & ~0xFu);
+                    if (readBack == assigned)
+                    {
+                        dev->BarBasePhys[bar] = assigned;
+                    }
+                    else
+                    {
+                        KernelPlatform.WriteMmioU32(dev->EcamPhys + barOff, attrBits);
+                        if (is64 && bar < 5)
+                        {
+                            KernelPlatform.WriteMmioU32(dev->EcamPhys + barOff + 4u, 0u);
+                        }
+                    }
+                    KernelPlatform.WriteMmioU16(dev->EcamPhys + RegCommand, dev->CachedPciCommand);
+                }
+            }
+        }
+
+        /// <summary>Clears advertised BAR byte sizes for any endpoint BAR whose physical base address remains zero after root-bus assignment.</summary>
+        private static void ClearUnassignedBarSizes()
+        {
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                if (dev == null || dev->Active == 0)
+                {
+                    continue;
+                }
+                for (int bar = 0; bar < 6; bar++)
+                {
+                    if (dev->BarBasePhys[bar] == 0UL && dev->BarByteSize[bar] != 0UL)
+                    {
+                        dev->BarByteSize[bar] = 0UL;
+                    }
+                }
+            }
+        }
+
+        /// <summary>Finds a naturally aligned, conflict-free physical MMIO slot searching top-down from the highest existing firmware-assigned Root-Bus BAR.</summary>
+        /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
+        /// <param name="barSize">Power-of-two BAR byte length (at least 4 KB).</param>
+        /// <param name="above4G">True to search the above-4-GB 64-bit Root-Bus MMIO window, or false for the below-4-GB 32-bit window.</param>
+        /// <returns>Assigned physical base address, or 0 if no safe slot is available.</returns>
+        private static ulong FindRootBusBarSlot(McfgSegmentEntry* seg, ulong barSize, bool above4G)
+        {
+            ushort segment = seg->Segment;
+            byte rootBus = seg->StartBus;
+            ulong maxNonPref = 0UL;
+            ulong maxAny = 0UL;
+            ulong floorLimit = above4G ? 0x1_0000_0000UL : 0x4000_0000UL;
+            ulong ceilLimit = above4G ? MaxRing3BarPhys : 0xFE00_0000UL;
+
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                if (dev == null || dev->Active == 0 || dev->Segment != segment || (byte)(dev->Bdf >> 8) != rootBus)
+                {
+                    continue;
+                }
+                for (int b = 0; b < 6; b++)
+                {
+                    ulong bp = dev->BarBasePhys[b];
+                    ulong bs = dev->BarByteSize[b];
+                    if (bp < floorLimit || bp >= ceilLimit || bs == 0UL)
+                    {
+                        continue;
+                    }
+                    if (bp > maxAny)
+                    {
+                        maxAny = bp;
+                    }
+                    if ((dev->BarPrefetchableMask & (byte)(1u << b)) == 0 && bp > maxNonPref)
+                    {
+                        maxNonPref = bp;
+                    }
+                }
+            }
+
+            ulong anchor = maxNonPref != 0UL ? maxNonPref : maxAny;
+            if (!above4G && anchor == 0UL)
+            {
+                anchor = 0xFE00_0000UL;
+            }
+            if (anchor == 0UL || anchor <= floorLimit || anchor < barSize)
+            {
+                return 0UL;
+            }
+
+            ulong cand = (anchor - barSize) & ~(barSize - 1UL);
+            for (int step = 0; step < 128; step++)
+            {
+                if (cand < floorLimit)
+                {
+                    break;
+                }
+                if (TryVerifySafeBarAperture(seg, cand, barSize, above4G, out ulong conflictBase))
+                {
+                    return cand;
+                }
+                if (conflictBase <= floorLimit || conflictBase < barSize)
+                {
+                    break;
+                }
+                ulong nextCand = (conflictBase - barSize) & ~(barSize - 1UL);
+                if (nextCand >= cand)
+                {
+                    if (cand < barSize)
+                    {
+                        break;
+                    }
+                    nextCand = (cand - barSize) & ~(barSize - 1UL);
+                }
+                cand = nextCand;
+            }
+            return 0UL;
+        }
+
+        /// <summary>Verifies that [<paramref name="cand"/>, <paramref name="cand"/> + <paramref name="barSize"/>) is clear of RAM, MSI windows, ECAM, IOMMUs, RMRRs, bridge windows, and active BARs.</summary>
+        /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
+        /// <param name="cand">Naturally aligned candidate physical base address.</param>
+        /// <param name="barSize">Candidate BAR byte size.</param>
+        /// <param name="above4G">True when allocating above 4 GB, or false when allocating below 4 GB.</param>
+        /// <param name="conflictBase">Receives the lowest physical base address among overlapping reserved or assigned ranges, or 0 on hard bounds rejection.</param>
+        /// <returns>True when the range does not overlap any reserved or assigned aperture.</returns>
+        private static bool TryVerifySafeBarAperture(McfgSegmentEntry* seg, ulong cand, ulong barSize, bool above4G, out ulong conflictBase)
+        {
+            conflictBase = 0UL;
+            ulong candEnd = cand + barSize;
+            if (candEnd <= cand)
+            {
+                return false;
+            }
+            ulong ramCeiling = PhysicalAllocator.MaxManagedFrames << 12;
+            ulong minConflict = 0xFFFF_FFFF_FFFF_FFFFUL;
+            if (above4G)
+            {
+                if (cand < 0x1_0000_0000UL || candEnd > MaxRing3BarPhys || cand < ramCeiling)
+                {
+                    return false;
+                }
+                if (RangesOverlap(cand, candEnd, 0x00FD_0000_0000UL, 0x0100_0000_0000UL) && 0x00FD_0000_0000UL < minConflict)
+                {
+                    minConflict = 0x00FD_0000_0000UL;
+                }
+            }
+            else
+            {
+                if (cand < 0x4000_0000UL || candEnd > 0xFE00_0000UL)
+                {
+                    return false;
+                }
+                if (ramCeiling <= 0x1_0000_0000UL && cand < ramCeiling)
+                {
+                    return false;
+                }
+            }
+
+            for (uint s = 0; s < AcpiIommu.McfgSegmentCount; s++)
+            {
+                McfgSegmentEntry* m = AcpiIommu.GetMcfgSegment(s);
+                ulong ecamStart = m->EcamBasePhys + ((ulong)m->StartBus << 20);
+                ulong ecamEnd = m->EcamBasePhys + (((ulong)m->EndBus + 1UL) << 20);
+                if (RangesOverlap(cand, candEnd, ecamStart, ecamEnd) && ecamStart < minConflict)
+                {
+                    minConflict = ecamStart;
+                }
+            }
+
+            for (uint u = 0; u < AcpiIommu.DrhdCount; u++)
+            {
+                ulong regBase = AcpiIommu.GetDrhdUnit(u)->RegisterBasePhys;
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL) && regBase < minConflict)
+                {
+                    minConflict = regBase;
+                }
+            }
+            for (uint u = 0; u < AcpiIommu.IvhdCount; u++)
+            {
+                ulong regBase = AcpiIommu.GetIvhdUnit(u)->IommuBasePhys;
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL) && regBase < minConflict)
+                {
+                    minConflict = regBase;
+                }
+            }
+            for (uint u = 0; u < AcpiIommu.SmmuV3Count; u++)
+            {
+                ulong regBase = AcpiIommu.GetSmmuV3Unit(u)->BasePhys;
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x20000UL) && regBase < minConflict)
+                {
+                    minConflict = regBase;
+                }
+            }
+            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
+            {
+                DmarRmrrRegion* rmrr = AcpiIommu.GetRmrrRegion(r);
+                ulong rEnd = rmrr->LimitPhys < 0xFFFF_FFFF_FFFF_FFFFUL ? (rmrr->LimitPhys + 1UL) : 0xFFFF_FFFF_FFFF_FFFFUL;
+                if (RangesOverlap(cand, candEnd, rmrr->BasePhys, rEnd) && rmrr->BasePhys < minConflict)
+                {
+                    minConflict = rmrr->BasePhys;
+                }
+            }
+
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                if (dev == null || dev->Active == 0)
+                {
+                    continue;
+                }
+                for (int b = 0; b < 6; b++)
+                {
+                    ulong bp = dev->BarBasePhys[b];
+                    ulong bs = dev->BarByteSize[b];
+                    if (bp != 0UL && bs != 0UL && RangesOverlap(cand, candEnd, bp, bp + bs) && bp < minConflict)
+                    {
+                        minConflict = bp;
+                    }
+                }
+            }
+
+            if (OverlapsRootBusBridgeWindow(seg, cand, candEnd, out ulong bridgeConflictBase) && bridgeConflictBase < minConflict)
+            {
+                minConflict = bridgeConflictBase;
+            }
+            if (minConflict != 0xFFFF_FFFF_FFFF_FFFFUL)
+            {
+                conflictBase = minConflict;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>Checks whether [<paramref name="cand"/>, <paramref name="candEnd"/>) overlaps any PCI-to-PCI bridge Memory or Prefetchable Memory window on <paramref name="seg"/>'s root bus.</summary>
+        /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
+        /// <param name="cand">Inclusive candidate start address.</param>
+        /// <param name="candEnd">Exclusive candidate end address.</param>
+        /// <param name="bridgeConflictBase">Receives the lowest physical base address among overlapping root-bus bridge windows, or 0 when clear.</param>
+        /// <returns>True when any root-bus PCI-to-PCI bridge claims an overlapping MMIO window.</returns>
+        private static bool OverlapsRootBusBridgeWindow(McfgSegmentEntry* seg, ulong cand, ulong candEnd, out ulong bridgeConflictBase)
+        {
+            ulong minBase = 0xFFFF_FFFF_FFFF_FFFFUL;
+            for (byte dev = 0; dev < 32; dev++)
+            {
+                if (!AcpiIommu.TryResolveEcamAddress(seg->Segment, seg->StartBus, dev, 0, 0u, out ulong func0Phys))
+                {
+                    continue;
+                }
+                ushort vendor0 = KernelPlatform.ReadMmioU16(func0Phys + RegVendorId);
+                if (vendor0 == 0xFFFF || vendor0 == 0)
+                {
+                    continue;
+                }
+                byte hdr0 = KernelPlatform.ReadMmioU8(func0Phys + RegHeaderType);
+                byte maxFunc = (hdr0 & 0x80) != 0 ? (byte)8 : (byte)1;
+                for (byte func = 0; func < maxFunc; func++)
+                {
+                    if (!AcpiIommu.TryResolveEcamAddress(seg->Segment, seg->StartBus, dev, func, 0u, out ulong funcPhys))
+                    {
+                        continue;
+                    }
+                    ushort vendor = KernelPlatform.ReadMmioU16(funcPhys + RegVendorId);
+                    if (vendor == 0xFFFF || vendor == 0)
+                    {
+                        continue;
+                    }
+                    byte headerType = (byte)(KernelPlatform.ReadMmioU8(funcPhys + RegHeaderType) & 0x7F);
+                    if (headerType != 1)
+                    {
+                        continue;
+                    }
+                    uint memReg = KernelPlatform.ReadMmioU32(funcPhys + 0x20u);
+                    ulong mBase = (ulong)(memReg & 0xFFF0u) << 16;
+                    ulong mLimit = ((ulong)((memReg >> 16) & 0xFFF0u) << 16) | 0x000F_FFFFUL;
+                    if (mBase != 0UL && mBase <= mLimit && RangesOverlap(cand, candEnd, mBase, mLimit + 1UL) && mBase < minBase)
+                    {
+                        minBase = mBase;
+                    }
+                    uint prefReg = KernelPlatform.ReadMmioU32(funcPhys + 0x24u);
+                    ulong pBase = (ulong)(prefReg & 0xFFF0u) << 16;
+                    ulong pLimit = ((ulong)((prefReg >> 16) & 0xFFF0u) << 16) | 0x000F_FFFFUL;
+                    if ((prefReg & 0xFu) == 1u)
+                    {
+                        pBase |= (ulong)KernelPlatform.ReadMmioU32(funcPhys + 0x28u) << 32;
+                        pLimit |= (ulong)KernelPlatform.ReadMmioU32(funcPhys + 0x2Cu) << 32;
+                    }
+                    if (pBase != 0UL && pBase <= pLimit)
+                    {
+                        ulong pEnd = pLimit < 0xFFFF_FFFF_FFFF_FFFFUL ? (pLimit + 1UL) : 0xFFFF_FFFF_FFFF_FFFFUL;
+                        if (RangesOverlap(cand, candEnd, pBase, pEnd) && pBase < minBase)
+                        {
+                            minBase = pBase;
+                        }
+                    }
+                }
+            }
+            if (minBase != 0xFFFF_FFFF_FFFF_FFFFUL)
+            {
+                bridgeConflictBase = minBase;
+                return true;
+            }
+            bridgeConflictBase = 0UL;
+            return false;
+        }
+
+        /// <summary>Returns true when half-open physical ranges [<paramref name="aStart"/>, <paramref name="aEnd"/>) and [<paramref name="bStart"/>, <paramref name="bEnd"/>) intersect.</summary>
+        /// <param name="aStart">First range inclusive start.</param>
+        /// <param name="aEnd">First range exclusive end.</param>
+        /// <param name="bStart">Second range inclusive start.</param>
+        /// <param name="bEnd">Second range exclusive end.</param>
+        /// <returns>True when the ranges share at least one byte.</returns>
+        private static bool RangesOverlap(ulong aStart, ulong aEnd, ulong bStart, ulong bEnd)
+        {
+            return aStart < bEnd && bStart < aEnd;
         }
 
         /// <summary>Sizes 32-bit and 64-bit Memory BARs, parses MSI and MSI-X capabilities, and disables bus-master DMA on an endpoint.</summary>
@@ -179,6 +623,9 @@ namespace Basalt.Kernel.Io
         /// <param name="desc">Device descriptor populated with BAR geometry and MSI-X metadata.</param>
         internal static void ProbeBarsAndCapabilities(ulong ecamFuncPhys, ref DeviceDescriptor desc)
         {
+            EnsureDevicePowerD0(ecamFuncPhys);
+            DisableAtsIfPresent(ecamFuncPhys);
+
             bool hasRmrr = (AcpiIommu.DmarFound || AcpiIommu.IvrsFound) && AcpiIommu.HasRmrrForBdf(desc.Segment, desc.Bdf);
             byte classCode = (byte)(desc.ClassRev >> 24);
             ushort vendorId = (ushort)(desc.VendorDeviceId & 0xFFFFu);
@@ -211,6 +658,14 @@ namespace Basalt.Kernel.Io
                 }
             }
             desc.HasRmrr = hasRmrr ? (byte)1 : (byte)0;
+            desc.VirtioCapFlags = 0;
+            desc.VirtioCommonBar = 0xFF;
+            desc.VirtioNotifyBar = 0xFF;
+            desc.VirtioDeviceCfgBar = 0xFF;
+            desc.VirtioCommonOffset = 0u;
+            desc.VirtioNotifyOffset = 0u;
+            desc.VirtioNotifyMultiplier = 0u;
+            desc.VirtioDeviceCfgOffset = 0u;
 
             ushort origCmd = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
             ushort safeOffCmd = hasRmrr
@@ -233,7 +688,7 @@ namespace Basalt.Kernel.Io
                 {
                     uint highOrig = KernelPlatform.ReadMmioU32(ecamFuncPhys + barOff + 4u);
                     ulong basePhys = ((ulong)highOrig << 32) | (ulong)(lowOrig & ~0xFu);
-                    if (basePhys != 0 && basePhys < MaxRing3BarPhys)
+                    if (basePhys < MaxRing3BarPhys)
                     {
                         KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, 0xFFFF_FFFFu);
                         KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff + 4u, 0xFFFF_FFFFu);
@@ -243,17 +698,21 @@ namespace Basalt.Kernel.Io
                         KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff + 4u, highOrig);
 
                         ulong mask64 = ((ulong)highMask << 32) | (ulong)(lowMask & ~0xFu);
-                        if (mask64 != 0)
+                        if ((lowMask & 1u) == 0u && mask64 != 0UL)
                         {
                             ulong size = (~mask64) + 1UL;
-                            ulong alignedSize = (size + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
-                            if (alignedSize >= PageTables.Page4K && alignedSize <= MaxBarByteSize)
+                            if ((size & (size - 1UL)) == 0UL)
                             {
-                                desc.BarBasePhys[bar] = basePhys;
-                                desc.BarByteSize[bar] = alignedSize;
-                                if (isPrefetchable)
+                                ulong alignedSize = (size + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
+                                if (alignedSize >= PageTables.Page4K && alignedSize <= MaxBarByteSize)
                                 {
-                                    desc.BarPrefetchableMask |= (byte)(1u << bar);
+                                    desc.BarBasePhys[bar] = basePhys;
+                                    desc.BarByteSize[bar] = alignedSize;
+                                    desc.Bar64BitMask |= (byte)(1u << bar);
+                                    if (isPrefetchable)
+                                    {
+                                        desc.BarPrefetchableMask |= (byte)(1u << bar);
+                                    }
                                 }
                             }
                         }
@@ -263,16 +722,16 @@ namespace Basalt.Kernel.Io
                 else if (memType == 0u)
                 {
                     ulong basePhys = lowOrig & ~0xFu;
-                    if (basePhys != 0)
-                    {
-                        KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, 0xFFFF_FFFFu);
-                        uint lowMask = KernelPlatform.ReadMmioU32(ecamFuncPhys + barOff);
-                        KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, lowOrig);
+                    KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, 0xFFFF_FFFFu);
+                    uint lowMask = KernelPlatform.ReadMmioU32(ecamFuncPhys + barOff);
+                    KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, lowOrig);
 
+                    if ((lowMask & 1u) == 0u && (lowMask & ~0xFu) != 0u)
+                    {
                         ulong mask64 = 0xFFFF_FFFF_0000_0000UL | (ulong)(lowMask & ~0xFu);
-                        if ((lowMask & ~0xFu) != 0u)
+                        ulong size = (~mask64) + 1UL;
+                        if ((size & (size - 1UL)) == 0UL)
                         {
-                            ulong size = (~mask64) + 1UL;
                             ulong alignedSize = (size + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
                             if (alignedSize >= PageTables.Page4K && alignedSize <= MaxBarByteSize)
                             {
@@ -304,6 +763,15 @@ namespace Basalt.Kernel.Io
                         ushort msiCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + capOff + 2u);
                         KernelPlatform.WriteMmioU16(ecamFuncPhys + capOff + 2u, (ushort)(msiCtrl & ~0x0001));
                     }
+                    else if (capId == CapIdPcie && desc.PcieCapOffset == 0)
+                    {
+                        desc.PcieCapOffset = capOff;
+                        uint devCap = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + PcieRegDevCap);
+                        if ((devCap & PcieDevCapFlr) != 0u)
+                        {
+                            desc.HasPcieFlr = 1;
+                        }
+                    }
                     else if (capId == CapIdMsix && desc.MsixCapOffset == 0)
                     {
                         ushort msgCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + capOff + 2u);
@@ -318,6 +786,38 @@ namespace Basalt.Kernel.Io
                         desc.MsixPbaOffset = pbaBir & ~0x7u;
 
                         KernelPlatform.WriteMmioU16(ecamFuncPhys + capOff + 2u, (ushort)((msgCtrl & ~0x8000) | 0x4000));
+                    }
+                    else if (vendorId == PciVendorVirtio && capId == CapIdVendorSpecific)
+                    {
+                        byte capLen = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 2u);
+                        if (capLen >= 16)
+                        {
+                            byte cfgType = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 3u);
+                            byte bar = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 4u);
+                            uint offset = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + 8u);
+                            if (bar < 6 && desc.BarByteSize[bar] > 0UL && (ulong)offset < desc.BarByteSize[bar])
+                            {
+                                if (cfgType == VirtioPciCapCommonCfg && (desc.VirtioCapFlags & 0x01) == 0)
+                                {
+                                    desc.VirtioCommonBar = bar;
+                                    desc.VirtioCommonOffset = offset;
+                                    desc.VirtioCapFlags |= 0x01;
+                                }
+                                else if (cfgType == VirtioPciCapNotifyCfg && capLen >= 20 && (desc.VirtioCapFlags & 0x02) == 0)
+                                {
+                                    desc.VirtioNotifyBar = bar;
+                                    desc.VirtioNotifyOffset = offset;
+                                    desc.VirtioNotifyMultiplier = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + 16u);
+                                    desc.VirtioCapFlags |= 0x02;
+                                }
+                                else if (cfgType == VirtioPciCapDeviceCfg && (desc.VirtioCapFlags & 0x04) == 0)
+                                {
+                                    desc.VirtioDeviceCfgBar = bar;
+                                    desc.VirtioDeviceCfgOffset = offset;
+                                    desc.VirtioCapFlags |= 0x04;
+                                }
+                            }
+                        }
                     }
 
                     if (nextOff == capOff)
@@ -335,6 +835,82 @@ namespace Basalt.Kernel.Io
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, defaultDenyCmd);
             desc.CachedPciCommand = defaultDenyCmd;
             desc.CachedCommandState = hasRmrr ? (byte)0x1F : (byte)0x1B;
+        }
+
+        /// <summary>Executes a PCIe Function Level Reset on <paramref name="dev"/> to drain all in-flight device DMA before restoring BARs and masked control state.</summary>
+        /// <param name="dev">Target endpoint descriptor advertising <see cref="DeviceDescriptor.HasPcieFlr"/> without firmware RMRR continuity.</param>
+        /// <returns>True when Function Level Reset ran and the endpoint returned ready with restored BARs.</returns>
+        internal static bool PerformFunctionLevelReset(DeviceDescriptor* dev)
+        {
+            if (dev == null || dev->EcamPhys == 0UL || dev->PcieCapOffset < 0x40 || dev->HasPcieFlr == 0 || dev->HasRmrr != 0)
+            {
+                return false;
+            }
+
+            ulong ecam = dev->EcamPhys;
+            uint pcieCap = dev->PcieCapOffset;
+            ushort expectedVendor = (ushort)(dev->VendorDeviceId & 0xFFFFu);
+            ushort origCmd = KernelPlatform.ReadMmioU16(ecam + RegCommand);
+            ushort quiesceCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdIntxDisable);
+            KernelPlatform.WriteMmioU16(ecam + RegCommand, quiesceCmd);
+
+            uint* savedBars = stackalloc uint[6];
+            for (int i = 0; i < 6; i++)
+            {
+                savedBars[i] = KernelPlatform.ReadMmioU32(ecam + RegBar0 + ((uint)i * 4u));
+            }
+
+            for (uint spin = 0u; spin < 10_000u; spin++)
+            {
+                if ((KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevSta) & PcieDevStaTransactionsPending) == 0u)
+                {
+                    break;
+                }
+                if ((spin & 0xFFu) == 0xFFu)
+                {
+                    KernelPlatform.PollIpiWhileSpinning();
+                }
+                KernelPlatform.SpinPause();
+            }
+
+            ushort devCtl = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevCtl);
+            KernelPlatform.WriteMmioU16(ecam + pcieCap + PcieRegDevCtl, (ushort)(devCtl | PcieDevCtlInitiateFlr));
+
+            bool ready = false;
+            for (uint waitMs = 0u; waitMs <= 100u; waitMs++)
+            {
+                ushort vendor = KernelPlatform.ReadMmioU16(ecam + RegVendorId);
+                if (vendor == expectedVendor && vendor != 0xFFFFu && vendor != 0x0001u)
+                {
+                    ushort sta = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevSta);
+                    ushort ctl = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevCtl);
+                    if ((sta & PcieDevStaTransactionsPending) == 0u && (ctl & PcieDevCtlInitiateFlr) == 0u)
+                    {
+                        ready = true;
+                        break;
+                    }
+                }
+                if (waitMs < 100u)
+                {
+                    KernelPlatform.PollIpiWhileSpinning();
+                    KernelPlatform.DelayMilliseconds(1u);
+                }
+            }
+
+            for (int i = 0; i < 6; i++)
+            {
+                KernelPlatform.WriteMmioU32(ecam + RegBar0 + ((uint)i * 4u), savedBars[i]);
+            }
+
+            KernelPlatform.WriteMmioU16(ecam + pcieCap + PcieRegDevCtl, (ushort)(devCtl & ~PcieDevCtlInitiateFlr));
+            _ = DisableAtsIfPresent(ecam);
+            SetMsixState(ecam, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+
+            ushort restoredCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdMemorySpace | CmdIntxDisable);
+            KernelPlatform.WriteMmioU16(ecam + RegCommand, restoredCmd);
+            dev->CachedPciCommand = restoredCmd;
+            dev->CachedCommandState = 0;
+            return ready;
         }
 
         /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM, reusing a cached register image when available.</summary>
@@ -478,6 +1054,46 @@ namespace Basalt.Kernel.Io
                 hops++;
             }
             return 0;
+        }
+
+        /// <summary>Walks the PCIe Extended Capability chain on <paramref name="ecamFuncPhys"/> and explicitly clears ATS Enable if an Address Translation Services capability exists.</summary>
+        /// <param name="ecamFuncPhys">Physical base address of the endpoint's 4 KB ECAM function space.</param>
+        /// <returns>True when an ATS Extended Capability was discovered and forced disabled.</returns>
+        internal static bool DisableAtsIfPresent(ulong ecamFuncPhys)
+        {
+            if (ecamFuncPhys == 0UL)
+            {
+                return false;
+            }
+            uint extOff = ExtCapBaseOffset;
+            int hops = 0;
+            while (extOff >= ExtCapBaseOffset && extOff <= 0xFF8u && (extOff & 3u) == 0u && hops < MaxExtCapHops)
+            {
+                uint header = KernelPlatform.ReadMmioU32(ecamFuncPhys + extOff);
+                if (header == 0u || header == 0xFFFF_FFFFu)
+                {
+                    return false;
+                }
+                ushort capId = (ushort)(header & 0xFFFFu);
+                if (capId == ExtCapIdAts)
+                {
+                    ushort atsCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + extOff + 6u);
+                    if ((atsCtrl & AtsCtrlEnableBit) != 0u)
+                    {
+                        KernelPlatform.WriteMmioU16(ecamFuncPhys + extOff + 6u, (ushort)(atsCtrl & ~AtsCtrlEnableBit));
+                        _ = KernelPlatform.ReadMmioU16(ecamFuncPhys + extOff + 6u);
+                    }
+                    return true;
+                }
+                uint nextOff = (header >> 20) & 0xFFCu;
+                if (nextOff == 0u || nextOff == extOff)
+                {
+                    return false;
+                }
+                extOff = nextOff;
+                hops++;
+            }
+            return false;
         }
 
         /// <summary>Programs a 32-bit or 64-bit PCI MSI capability structure via ECAM for remapped or IOMMU event interrupts.</summary>

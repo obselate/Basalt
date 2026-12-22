@@ -11,6 +11,8 @@
 .globl AsmWriteTtbr0
 .globl AsmTlbiPage
 .globl AsmTlbiAllIs
+.globl AsmTlbiAsidLocal
+.globl AsmTlbiAsidIs
 .globl AsmSyncInstructionCachePage
 .globl AsmCleanInvalidateCacheLine
 .globl AsmDropToEl1AndActivatePaging
@@ -23,6 +25,8 @@
 .globl AsmWriteTpidrRoEl0
 .globl AsmReadIdAa64Mmfr0
 .globl AsmReadIdAa64Pfr0
+.globl AsmReadIdAa64Isar0
+.globl AsmTryRndr64
 .globl AsmReadMpidr
 .globl AsmReadCntpct
 .globl AsmReadCntfrq
@@ -457,16 +461,13 @@ AsmWriteTtbr0:
     dsb ish
     msr ttbr0_el1, x0
     isb
-    tlbi vmalle1
-    dsb ish
-    isb
     ret
 
 AsmTlbiPage:
     lsr x0, x0, #12
     and x0, x0, #0x00000FFFFFFFFFFF
     dsb ishst
-    tlbi vale1is, x0
+    tlbi vaale1is, x0
     dsb ish
     isb
     ret
@@ -474,6 +475,20 @@ AsmTlbiPage:
 AsmTlbiAllIs:
     dsb ishst
     tlbi vmalle1is
+    dsb ish
+    isb
+    ret
+
+AsmTlbiAsidLocal:
+    dsb ishst
+    tlbi aside1, x0
+    dsb ish
+    isb
+    ret
+
+AsmTlbiAsidIs:
+    dsb ishst
+    tlbi aside1is, x0
     dsb ish
     isb
     ret
@@ -595,6 +610,25 @@ AsmReadIdAa64Mmfr0:
 
 AsmReadIdAa64Pfr0:
     mrs x0, id_aa64pfr0_el1
+    ret
+
+AsmReadIdAa64Isar0:
+    mrs x0, id_aa64isar0_el1
+    ret
+
+AsmTryRndr64:
+    mov w1, #10
+1:
+    .inst 0xD53B2402
+    b.ne 2f
+    yield
+    subs w1, w1, #1
+    b.ne 1b
+    mov w0, wzr
+    ret
+2:
+    str x2, [x0]
+    mov w0, #1
     ret
 
 AsmReadMpidr:
@@ -783,9 +817,6 @@ AsmDispatchThread:
     dsb ish
     msr ttbr0_el1, x1
     isb
-    tlbi vmalle1
-    dsb ish
-    isb
 
     ldr x10, [x9, #0x08]
     mov sp, x10
@@ -821,9 +852,6 @@ AsmReturnToCpuScheduler:
     dsb ish
     msr ttbr0_el1, x1
     isb
-    tlbi vmalle1
-    dsb ish
-    isb
 
     mrs x9, tpidr_el1
     ldr x10, [x9, #0x30]
@@ -853,8 +881,10 @@ AsmEnableIrqs:
     ret
 
 AsmEnableIrqsAndHaltOnce:
-    msr daifclr, #0x2
+    dsb sy
     wfi
+    msr daifclr, #0x2
+    isb
     msr daifset, #0x2
     ret
 

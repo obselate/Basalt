@@ -182,9 +182,50 @@ namespace Basalt.Kernel
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
-            _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
+            UefiBootVariables.ReadSecureBootState(systemTable);
+            bool bootSetOk = UefiSipImageReader.StageAndAuthenticateBootSet(
+                imageHandle,
+                systemTable,
+                UefiBootVariables.SecureBootActive != 0,
+                out _bootConfig);
+            Telemetry.Begin("early_boot", "ab_slot_select", "pass");
+            Telemetry.FieldDec("state", UefiSipImageReader.SlotLifecycleState);
+            Telemetry.FieldDec("action", UefiSipImageReader.SlotActionCode);
+            Telemetry.FieldDec("seq", UefiSipImageReader.SlotSequence);
+            Telemetry.End();
+            Telemetry.Begin("early_boot", "boot_set_auth", bootSetOk ? "pass" : "fail");
+            Telemetry.FieldDec("slot", UefiSipImageReader.ActiveBootSlot);
+            Telemetry.FieldDec("strict", UefiSipImageReader.BootSetStrictAuth ? 1UL : 0UL);
+            Telemetry.FieldDec("verified_sips", bootSetOk ? UefiSipImageReader.StagedCount : 0UL);
+            Telemetry.FieldDec("primary_err", (ulong)UefiSipImageReader.PrimaryAuthError);
+            Telemetry.FieldDec("recovery_err", (ulong)UefiSipImageReader.RecoveryAuthError);
+            Telemetry.End();
+            if (!bootSetOk)
+            {
+                FlightRecorder.RecordFault(
+                    0UL,
+                    FlightRecorder.PackTag4('A', 'U', 'T', 'H'),
+                    (ulong)UefiSipImageReader.PrimaryAuthError,
+                    (ulong)UefiSipImageReader.RecoveryAuthError,
+                    0UL);
+                UefiBootVariables.WritePreExitBootFlightLog(
+                    imageHandle,
+                    systemTable,
+                    readOnlyMode: false,
+                    "BOOT_SET_AUTH_FAIL",
+                    (ulong)UefiSipImageReader.PrimaryAuthError);
+                if (GopConsole.Initialize(systemTable))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary(
+                        "BOOT_SET_AUTH_FAIL",
+                        (ulong)UefiSipImageReader.PrimaryAuthError,
+                        (ulong)UefiSipImageReader.RecoveryAuthError);
+                }
+                KernelPlatform.HaltOrQemuExit(0x21);
+            }
+
             KernelPlatform.RebootOnHalt = _bootConfig.AutoHalt == 2;
-            UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
             UefiBootVariables.ProcessPreExitBootServices(imageHandle, systemTable, _bootConfig.HardwareCompat != 0);
             FlightRecorder.UpdatePlatformState(
                 UefiSipImageReader.ActiveBootSlot,
@@ -236,6 +277,27 @@ namespace Basalt.Kernel
                 GopConsole.RenderBootFailureSummary("CPU_FLOOR_FAIL", uefiRevision, 0UL);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
+
+            UefiEntropyAndTime.CapturePreExitBootServices(systemTable, ArchHal.ReadCycleCounter());
+            ulong* hwEntropyWords = stackalloc ulong[8];
+            int hwEntropyCount = 0;
+            for (int r = 0; r < 8; r++)
+            {
+                if (ArchHal.TryReadHardwareRandom64(out ulong hwWord))
+                {
+                    hwEntropyWords[hwEntropyCount++] = hwWord;
+                }
+            }
+            UefiEntropyAndTime.MixHardwareEntropy(
+                hwEntropyCount > 0 ? ArchHal.HardwareEntropyFlags : 0u,
+                hwEntropyWords,
+                hwEntropyCount,
+                ArchHal.ReadCycleCounter());
+            Telemetry.Begin("early_boot", "uefi_rng_rtc", "pass");
+            Telemetry.FieldHex("entropy_flags", UefiEntropyAndTime.EntropySourceFlags);
+            Telemetry.FieldDec("utc_sec", UefiEntropyAndTime.BootUtcSeconds);
+            Telemetry.FieldHex("utc_flags", UefiEntropyAndTime.UtcSourceFlags);
+            Telemetry.End();
 
             if (!ExitUefiBootServices(imageHandle, systemTable, out ulong mapPhys, out ulong mapPages, out nuint mapSize, out nuint descSize))
             {
@@ -344,6 +406,8 @@ namespace Basalt.Kernel
                 GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", ArchHal.OnlineCpuCount, ArchHal.DiscoveredCpuCount);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
+
+            ArchHal.InitializeContextIsolationAfterSmp(_bootConfig.ForceKpti != 0);
 
             if (_savedMapPhys != 0UL && _savedMapPages > 0UL)
             {

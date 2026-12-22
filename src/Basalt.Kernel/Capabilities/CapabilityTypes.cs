@@ -143,14 +143,49 @@ namespace Basalt.Kernel.Capabilities
         internal const uint IommuDma = 0x100u;
     }
 
-    /// <summary>Controls whether WaitSetWait wakes when any handle signals or only when every handle is simultaneously signaled.</summary>
+    /// <summary>Controls whether WaitSetWait waits on handle sets or manages an O(1) Event Port binding.</summary>
     internal enum WaitMode : uint
     {
         /// <summary>Wakes as soon as any single handle in the wait set becomes satisfied.</summary>
         WaitAny = 0,
 
         /// <summary>Wakes only when all handles in the wait set are simultaneously satisfied.</summary>
-        WaitAll = 1
+        WaitAll = 1,
+
+        /// <summary>Binds or updates a watched handle on a Channel-backed Event Port ring.</summary>
+        PortBind = 2,
+
+        /// <summary>Unbinds a watched handle (or all handles when watched handle is 0) from an Event Port.</summary>
+        PortUnbind = 3
+    }
+
+    /// <summary>Defines event notification bits delivered in Event Port ring packets on Call 9.</summary>
+    [Flags]
+    internal enum PortEvents : uint
+    {
+        /// <summary>No event bits set.</summary>
+        None = 0,
+
+        /// <summary>Channel received a RingSignal, transferred handle, or fault record.</summary>
+        Readable = 1u << 0,
+
+        /// <summary>Watched channel peer closed or watched IRQ event was disabled.</summary>
+        PeerClosed = 1u << 1,
+
+        /// <summary>Watched kernel-mediated IrqEvent fired.</summary>
+        Irq = 1u << 2,
+
+        /// <summary>Watched Thread exited, froze, or was reaped under a newer generation.</summary>
+        ThreadExited = 1u << 3,
+
+        /// <summary>Watched handle was transferred linearly away from the binding owner task.</summary>
+        HandleMoved = 1u << 4,
+
+        /// <summary>Watched handle was closed or revoked in its owner task.</summary>
+        Revoked = 1u << 5,
+
+        /// <summary>Bitmask of caller-subscribable event bits accepted by <see cref="WaitMode.PortBind"/>.</summary>
+        ValidSubscribeMask = Readable | PeerClosed | Irq | ThreadExited
     }
 
     /// <summary>Specifies page protection flags requested for a virtual memory mapping.</summary>
@@ -190,7 +225,10 @@ namespace Basalt.Kernel.Capabilities
         BootstrapChannel = 1 << 2,
 
         /// <summary>Binds the non-zero 64-bit caller launch correlation tag in Arg3 to all FaultRecords emitted by the child task.</summary>
-        FaultTag = 1 << 3
+        FaultTag = 1 << 3,
+
+        /// <summary>Applies inescapable hierarchical subtree physical-frame, handle, and thread quotas encoded in Arg4 and Arg5.</summary>
+        ResourceQuota = 1 << 5
     }
 
     /// <summary>Stores the authoritative kernel-side capability binding inside a task handle table.</summary>
@@ -411,6 +449,80 @@ namespace Basalt.Kernel.Capabilities
 
         /// <summary>Reserved zero padding keeping each image entry exactly 32 bytes.</summary>
         internal ulong Reserved;
+    }
+
+    /// <summary>Fixed 128-byte V1-compatible platform entropy and UTC clock trailer appended at the 64-byte-aligned offset immediately following the BasaltBootInfo image table.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BasaltBootPlatformExt
+    {
+        /// <summary>Magic signature value identifying the BasaltBootPlatformExt v1 trailer.</summary>
+        internal const ulong ExpectedMagic = 0xBA5A_17E8_7000_0001UL;
+
+        /// <summary>Magic signature validating presence of this trailer.</summary>
+        internal ulong Magic;
+
+        /// <summary>Byte length of this structure (128).</summary>
+        internal uint StructBytes;
+
+        /// <summary>Bitmask of boot entropy sources (bit 0 = UEFI RNG, bit 1 = CPU RDRAND/RNDR, bit 2 = CPU RDSEED).</summary>
+        internal uint EntropySourceFlags;
+
+        /// <summary>Unix UTC epoch seconds captured from UEFI GetTime at boot, or 0 when unavailable.</summary>
+        internal ulong BootUtcSeconds;
+
+        /// <summary>Monotonic hardware cycle counter value paired with <see cref="BootUtcSeconds"/>.</summary>
+        internal ulong BootCycleAnchor;
+
+        /// <summary>Bitmask of boot UTC clock sources (bit 0 = UEFI GetTime valid).</summary>
+        internal uint UtcSourceFlags;
+
+        /// <summary>Reserved zero padding field.</summary>
+        internal uint Reserved0;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 AES-NI support.</summary>
+        internal const ulong CpuFeatX64AesNi = 1UL << 0;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 PCLMULQDQ carry-less multiplication support.</summary>
+        internal const ulong CpuFeatX64Pclmul = 1UL << 1;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 AVX2 vector support.</summary>
+        internal const ulong CpuFeatX64Avx2 = 1UL << 2;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 BMI2 bit manipulation support.</summary>
+        internal const ulong CpuFeatX64Bmi2 = 1UL << 3;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 ADX multi-precision arithmetic support.</summary>
+        internal const ulong CpuFeatX64Adx = 1UL << 4;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 SHA-NI hardware hashing support.</summary>
+        internal const ulong CpuFeatX64ShaNi = 1UL << 5;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_AES hardware AES support.</summary>
+        internal const ulong CpuFeatArm64Aes = 1UL << 8;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_PMULL carry-less multiplication support.</summary>
+        internal const ulong CpuFeatArm64Pmull = 1UL << 9;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA256 hardware hashing support.</summary>
+        internal const ulong CpuFeatArm64Sha2 = 1UL << 10;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA512 hardware hashing support.</summary>
+        internal const ulong CpuFeatArm64Sha512 = 1UL << 11;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA3 hardware Keccak support.</summary>
+        internal const ulong CpuFeatArm64Sha3 = 1UL << 12;
+
+        /// <summary>64-byte hardware-mixed boot entropy seed (8 x 64-bit words) for Ring-3 CSPRNG initialization.</summary>
+        internal fixed ulong BootEntropySeed[8];
+
+        /// <summary>Read-only bitmask of detected x86_64 or ARM64 hardware crypto and vector extensions for RX-branched Ring-3 dispatch.</summary>
+        internal ulong CpuFeatureFlags;
+
+        /// <summary>Packed read-only VMO handle holding the active slot's authenticated `BOOT.CFG` bytes, or 0 if absent.</summary>
+        internal ulong BootCfgVmoHandle;
+
+        /// <summary>Exact byte length of the authenticated `BOOT.CFG` payload backed by <see cref="BootCfgVmoHandle"/>.</summary>
+        internal ulong BootCfgBytes;
     }
 
     /// <summary>Packs and unpacks 64-bit generational capability handle tokens.</summary>

@@ -860,3 +860,342 @@ ChkCpuSupportsX86V3:
 ChkGetTargetArchId:
     movz x0, #0xAA64
     ret
+
+.extern QuotaCheckWorkerEntry
+
+.global ChkQuotaWorkerStub
+ChkQuotaWorkerStub:
+    mov x29, xzr
+    bl QuotaCheckWorkerEntry
+    mov x8, #8
+    movz x0, #0x0001
+    movk x0, #0xE817, lsl #16
+    movk x0, #0x1708, lsl #32
+    movk x0, #0xBA5A, lsl #48
+    movz x16, #0x0000
+    movk x16, #0xFFFF, lsl #16
+    movk x16, #0x7FFF, lsl #32
+    blr x16
+.Lchk_quota_worker_trap:
+    udf #0
+
+.global ChkGetQuotaWorkerStubAddr
+ChkGetQuotaWorkerStubAddr:
+    adr x0, ChkQuotaWorkerStub
+    ret
+
+.p2align 4
+ChkSleepRevokeCodeStart:
+    mov x19, x0
+    movz x20, #0x0000
+    movk x20, #0x0060, lsl #16
+    movk x20, #0x0080, lsl #32
+    movz x21, #0x0000
+    movk x21, #0x0200, lsl #16
+    movk x21, #0x0080, lsl #32
+    movz x23, #0x0000
+    movk x23, #0xFFFF, lsl #16
+    movk x23, #0x7FFF, lsl #32
+
+    ldr x0, [x20]
+    movz x1, #0xBEEF
+    movk x1, #0xCAFE, lsl #16
+    movk x1, #0x173A, lsl #32
+    movk x1, #0xBA5A, lsl #48
+    cmp x0, x1
+    b.ne .Lchk_sleep_rev_fail
+
+    mov w2, #1
+    stlr w2, [x21]
+
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    cbnz x0, .Lchk_sleep_rev_fail
+
+    ldr x0, [x20]
+.Lchk_sleep_rev_fail:
+    udf #0
+ChkSleepRevokeCodeEnd:
+
+.global ChkGetSleepRevokeCodeStart
+ChkGetSleepRevokeCodeStart:
+    adr x0, ChkSleepRevokeCodeStart
+    ret
+
+.global ChkGetSleepRevokeCodeEnd
+ChkGetSleepRevokeCodeEnd:
+    adr x0, ChkSleepRevokeCodeEnd
+    ret
+
+.p2align 4
+ChkAdvTrapCodeStart:
+    mov x19, x0
+    movz x20, #0x0000
+    movk x20, #0x0200, lsl #16
+    movk x20, #0x0080, lsl #32
+    movz x23, #0x0000
+    movk x23, #0xFFFF, lsl #16
+    movk x23, #0x7FFF, lsl #32
+
+    cmp x19, #1
+    b.eq .Lchk_a64_adv_rflags
+    cmp x19, #2
+    b.eq .Lchk_a64_adv_brk
+    cmp x19, #3
+    b.eq .Lchk_a64_adv_bad_sp
+    cmp x19, #4
+    b.eq .Lchk_a64_adv_kernel_sp_pf
+    cmp x19, #5
+    b.eq .Lchk_a64_adv_kernel_read
+    cmp x19, #6
+    b.eq .Lchk_a64_adv_priv_sysreg
+    cmp x19, #7
+    b.eq .Lchk_a64_adv_exec_nx
+    cmp x19, #8
+    b.eq .Lchk_a64_adv_kernel_write
+    cmp x19, #9
+    b.eq .Lchk_a64_adv_udf
+    udf #0
+.Lchk_a64_adv_rflags:
+    mov x8, #8
+    mov x0, xzr
+    blr x23
+    mov x8, #0
+    mov x0, #4096
+    mov x1, xzr
+    svc #0
+    cmn x0, #6
+    b.ne .Lchk_a64_adv_fail
+    mov x0, #1
+    str x0, [x20]
+    dmb sy
+    b .Lchk_a64_adv_exit
+.Lchk_a64_adv_brk:
+    brk #0
+    udf #0
+.Lchk_a64_adv_bad_sp:
+    movz x0, #0x0000
+    movk x0, #0x8000, lsl #32
+    mov sp, x0
+    mov x8, #8
+    mov x0, xzr
+    blr x23
+    ldr x1, [sp]
+    udf #0
+.Lchk_a64_adv_kernel_sp_pf:
+    movz x0, #0x0000
+    movk x0, #0x8000, lsl #32
+    movk x0, #0xFFFF, lsl #48
+    mov sp, x0
+    mov x1, xzr
+    str x0, [x1]
+    udf #0
+.Lchk_a64_adv_kernel_read:
+    movz x0, #0x1000
+    movk x0, #0x8000, lsl #32
+    movk x0, #0xFFFF, lsl #48
+    ldr x1, [x0]
+    udf #0
+.Lchk_a64_adv_priv_sysreg:
+    mrs x0, sctlr_el1
+    udf #0
+.Lchk_a64_adv_exec_nx:
+    br x20
+.Lchk_a64_adv_kernel_write:
+    movz x0, #0x1000
+    movk x0, #0x8000, lsl #32
+    movk x0, #0xFFFF, lsl #48
+    str x19, [x0]
+    udf #0
+.Lchk_a64_adv_udf:
+    udf #0
+.Lchk_a64_adv_fail:
+    movz x0, #0x0101
+    movk x0, #0xDEAD, lsl #16
+    str x0, [x20]
+    dmb sy
+.Lchk_a64_adv_exit:
+    mov x8, #8
+    movz x0, #0x0001
+    movk x0, #0xE817, lsl #16
+    movk x0, #0x1708, lsl #32
+    movk x0, #0xBA5A, lsl #48
+    blr x23
+    udf #0
+ChkAdvTrapCodeEnd:
+
+.p2align 4
+ChkAdvHandoffCodeStart:
+    movz x21, #0x0000
+    movk x21, #0x0200, lsl #16
+    movk x21, #0x0080, lsl #32
+    movz x23, #0x0000
+    movk x23, #0xFFFF, lsl #16
+    movk x23, #0x7FFF, lsl #32
+    cbnz x0, .Lchk_a64_ho_is_b
+    ldr x19, [x21, #0x20]
+    movz x20, #0x5566
+    movk x20, #0x3344, lsl #16
+    movk x20, #0x1122, lsl #32
+    movk x20, #0xAA55, lsl #48
+    fmov d0, x20
+    fmov d1, x20
+    fmov d2, x20
+    fmov d3, x20
+    mov x22, #96
+.Lchk_a64_ho_a_loop:
+    mov x8, #5
+    mov x0, x19
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d1
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d2
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d3
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    subs x22, x22, #1
+    b.ne .Lchk_a64_ho_a_loop
+    add x10, x21, #8
+.Lchk_a64_ho_a_inc:
+    ldaxr x11, [x10]
+    add x11, x11, #1
+    stlxr w12, x11, [x10]
+    cbnz w12, .Lchk_a64_ho_a_inc
+.Lchk_a64_ho_spin_kill:
+    mov x8, #5
+    mov x0, x19
+    blr x23
+    mov x8, #8
+    mov x0, xzr
+    blr x23
+    b .Lchk_a64_ho_spin_kill
+.Lchk_a64_ho_is_b:
+    ldr x19, [x21, #0x28]
+    movz x20, #0xBBCC
+    movk x20, #0x99AA, lsl #16
+    movk x20, #0x7788, lsl #32
+    movk x20, #0xBB66, lsl #48
+    fmov d0, x20
+    fmov d1, x20
+    fmov d2, x20
+    fmov d3, x20
+    mov x22, #96
+.Lchk_a64_ho_b_loop:
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d1
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    mov x8, #5
+    mov x0, x19
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d2
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d3
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    subs x22, x22, #1
+    b.ne .Lchk_a64_ho_b_loop
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    add x10, x21, #8
+.Lchk_a64_ho_b_inc:
+    ldaxr x11, [x10]
+    add x11, x11, #1
+    stlxr w12, x11, [x10]
+    cbnz w12, .Lchk_a64_ho_b_inc
+    b .Lchk_a64_ho_done
+.Lchk_a64_ho_leak:
+    movz x0, #0x0303
+    movk x0, #0xDEAD, lsl #16
+    str x0, [x21, #0x18]
+    dmb sy
+.Lchk_a64_ho_done:
+    mov x8, #8
+    movz x0, #0x0001
+    movk x0, #0xE817, lsl #16
+    movk x0, #0x1708, lsl #32
+    movk x0, #0xBA5A, lsl #48
+    blr x23
+    udf #0
+ChkAdvHandoffCodeEnd:
+
+.extern AdvRing0WorkerEntry
+
+.global ChkAdvWorkerStub
+ChkAdvWorkerStub:
+    mov x29, xzr
+    bl AdvRing0WorkerEntry
+    mov x8, #8
+    movz x0, #0x0001
+    movk x0, #0xE817, lsl #16
+    movk x0, #0x1708, lsl #32
+    movk x0, #0xBA5A, lsl #48
+    movz x16, #0x0000
+    movk x16, #0xFFFF, lsl #16
+    movk x16, #0x7FFF, lsl #32
+    blr x16
+    udf #0
+
+.global ChkGetAdvTrapCodeStart
+ChkGetAdvTrapCodeStart:
+    adr x0, ChkAdvTrapCodeStart
+    ret
+
+.global ChkGetAdvTrapCodeEnd
+ChkGetAdvTrapCodeEnd:
+    adr x0, ChkAdvTrapCodeEnd
+    ret
+
+.global ChkGetAdvHandoffCodeStart
+ChkGetAdvHandoffCodeStart:
+    adr x0, ChkAdvHandoffCodeStart
+    ret
+
+.global ChkGetAdvHandoffCodeEnd
+ChkGetAdvHandoffCodeEnd:
+    adr x0, ChkAdvHandoffCodeEnd
+    ret
+
+.global ChkGetAdvWorkerStubAddr
+ChkGetAdvWorkerStubAddr:
+    adr x0, ChkAdvWorkerStub
+    ret

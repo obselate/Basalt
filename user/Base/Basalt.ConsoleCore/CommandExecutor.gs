@@ -46,6 +46,36 @@ public class CommandExecutor {
     /// Requested window open target (0 = none, 1 = console, 2 = inspector).
     public var OpenWindowRequest uint32 = 0U
 
+    /// Requested interactive console modal mode (0 = none, 1 = file view pager, 2 = file edit text editor).
+    public var InteractiveMode uint32 = 0U
+
+    /// Normalized target file path buffer for interactive pager or editor requests.
+    public var InteractivePath[]uint8 = [256]uint8{}
+
+    /// Valid byte length of <see cref="InteractivePath"/>.
+    public var InteractivePathLen int32 = 0
+
+    /// Active keyboard layout identifier (`KeyboardLayouts.LayoutUs`..`LayoutDvorak`).
+    public var ActiveKeymap uint32 = KeyboardLayouts.LayoutUs
+
+    /// Optional connected HID.IN client channel endpoint handle for live keymap synchronization.
+    public var HidEp uint64 = 0UL
+
+    /// Optional mapped virtual base address of the 4 KB HID.IN session ring.
+    public var HidRingBase uint64 = 0UL
+
+    /// Active console account identifier buffer (default `"default"`).
+    public var CurrentUser[]uint8 = [32]uint8{}
+
+    /// Valid byte length of <see cref="CurrentUser"/>.
+    public var CurrentUserLen int32 = 0
+
+    /// Active user workspace home directory path buffer (default `"/users/default"`).
+    public var HomePath[]uint8 = [64]uint8{}
+
+    /// Valid byte length of <see cref="HomePath"/>.
+    public var HomePathLen int32 = 0
+
     /// Staged read-only VMO handles for first-boot `/apps` and `/lib` seeding.
     private var _stageVmos[]uint64 = [16]uint64{}
 
@@ -160,6 +190,19 @@ public class CommandExecutor {
         CwdInode = 1U
         CwdPath[0] = 47U
         CwdPathLen = 1
+        TextBuf.AppendLiteral(CurrentUser, ref CurrentUserLen, 32, "default")
+        TextBuf.AppendLiteral(HomePath, ref HomePathLen, 64, "/users/default")
+    }
+
+    /// Binds a live HID.IN client session and synchronizes the active keyboard layout table immediately.
+    /// @param hidEp Connected HID.IN client channel endpoint handle, or 0.
+    /// @param hidRingBase Mapped virtual base address of the 4 KB HID.IN session ring.
+    public func SetHidSession(hidEp uint64, hidRingBase uint64) void {
+        HidEp = hidEp
+        HidRingBase = hidRingBase
+        if hidEp != 0UL && hidRingBase != 0UL {
+            ConsoleUserAndKeymapHandler.PushKeymapToHid(this)
+        }
     }
 
     /// Registers one staged boot binary VMO so first-boot volume seeding can populate `/apps` and `/lib`.
@@ -269,6 +312,7 @@ public class CommandExecutor {
                 SeedStagedFile(appsId, "app_dx12.exe", 14)
             }
         }
+        ConsoleUserAndKeymapHandler.LoadPersistedConfig(this)
         RefreshStatusTelemetry()
     }
 
@@ -367,6 +411,8 @@ public class CommandExecutor {
     public func ExecuteLine(line[]uint8, len int32, parsed ParsedCommandLine, result ConsoleTable) void {
         ClearRequested = false
         OpenWindowRequest = 0U
+        InteractiveMode = ConsolePagerEditor.ModeNone
+        InteractivePathLen = 0
         result.Reset(ConsoleTable.KindEmpty)
 
         if !CommandParser.Parse(line, len, parsed) {
@@ -414,7 +460,11 @@ public class CommandExecutor {
             InstallCommandHandler.Execute(this, line, st, result)
         } else {
             result.SetError(
-                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
+                if CompEp != 0UL {
+                    "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
+                } else {
+                    "Unknown noun. Nouns: system, service, task, device, volume, file, cap, pkg, net, install (or help)"
+                }
             )
             return
         }
@@ -753,7 +803,7 @@ public class CommandExecutor {
             let tOff = st.TokOffs[st.TargetTok]
             let tLen = st.TokLens[st.TargetTok]
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "system") {
-                result.SetText("system [status] | audit | memory | cpus | reboot | halt")
+                result.SetText("system [status] | audit | memory | cpus | compat | keymap | user | log | reboot | halt")
                 return
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "service") {
@@ -774,11 +824,15 @@ public class CommandExecutor {
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "file") {
                 result.SetText(
-                    "file [list [path]] | cd <path> | read <path> [as:text|bytes] [limit:N] | write <path> text:\"...\" | mkdir <path> | copy <src> to:<dst> | move <src> to:<dst> | remove <path> | hash <path>"
+                    "file [list [path]] | cd <path|~> | read <path> [as:text|bytes] [limit:N] | view <path> | edit <path> | write <path> text:\"...\" | mkdir <path> | copy <src> to:<dst> | move <src> to:<dst> | remove <path> | hash <path>"
                 )
                 return
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "window") {
+                if CompEp == 0UL {
+                    result.SetError("Desktop compositor package not installed (UI.COMP offline)")
+                    return
+                }
                 result.SetText(
                     "window [list] | focus <id> | move <id> x:<n> y:<n> | resize <id> w:<n> h:<n> | close <id> | open console|inspector"
                 )
@@ -803,16 +857,18 @@ public class CommandExecutor {
         let _ = result.AddColumn("noun", false)
         let _ = result.AddColumn("default", false)
         let _ = result.AddColumn("verbs", false)
-        AddHelpRow(result, "system", "status", "audit memory cpus reboot halt")
+        AddHelpRow(result, "system", "status", "audit memory cpus compat keymap user log reboot halt")
         AddHelpRow(result, "service", "list", "inspect start stop restart")
         AddHelpRow(result, "task", "list", "run inspect stop")
         AddHelpRow(result, "device", "list", "inspect")
-        AddHelpRow(result, "volume", "status", "sync format")
-        AddHelpRow(result, "file", "list", "cd read write mkdir copy move remove hash")
-        AddHelpRow(result, "window", "list", "focus move resize close open")
+        AddHelpRow(result, "volume", "status", "list mount unmount sync format")
+        AddHelpRow(result, "file", "list", "cd read view edit write mkdir copy move remove hash")
+        if CompEp != 0UL {
+            AddHelpRow(result, "window", "list", "focus move resize close open")
+        }
         AddHelpRow(result, "cap", "list", "create attenuate revoke")
-        AddHelpRow(result, "pkg", "list", "info install remove run")
-        AddHelpRow(result, "net", "status", "dhcp dns ping fetch")
+        AddHelpRow(result, "pkg", "list", "info sync search install remove run")
+        AddHelpRow(result, "net", "status", "dhcp dns ping fetch time")
         AddHelpRow(result, "install", "status", "inspect run update rollback")
         AddHelpRow(result, "pipes", "table", "where sort select take")
     }
@@ -858,6 +914,11 @@ public class CommandExecutor {
             } else {
                 1UL
             }
+            let iommuActive = if BootInfoBase != 0UL {
+                SipAbi.ReadU8(BootInfoBase + 0x1CUL)
+            } else {
+                0U
+            }
             let iommuKind = if BootInfoBase != 0UL {
                 SipAbi.ReadU8(BootInfoBase + 0x1DUL)
             } else {
@@ -868,12 +929,16 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "iommu",
-                if iommuKind == 1U {
+                if iommuActive == 0U {
+                    "disabled"
+                } else if iommuKind == 1U {
                     "Intel VT-d"
                 } else if iommuKind == 2U {
                     "AMD-Vi"
+                } else if iommuKind == 3U {
+                    "ARM SMMUv3"
                 } else {
-                    "active"
+                    "unknown"
                 }
             )
             AddKvBytes(result, "memory_total", CachedTotalFrames * 4096UL)
@@ -892,6 +957,38 @@ public class CommandExecutor {
                 }
             )
             AddKvBytes(result, "volume_size", CachedVolumeTotalBlocks * 4096UL)
+            AddKvLiteral(result, "keymap", KeyboardLayouts.GetName(ActiveKeymap))
+            let uRow = result.AddRow()
+            if uRow >= 0 {
+                result.SetCellLiteral(uRow, 0, "account", 0UL)
+                result.SetCellSlice(uRow, 1, CurrentUser, 0, CurrentUserLen, 0UL)
+            }
+            var t0 uint64 = 0UL
+            var t1 uint64 = 0UL
+            var t2 uint64 = 0UL
+            var t3 uint64 = 0UL
+            let clkSt = SipServiceProtocol.CallSessionBlocking(
+                Ctx.DirEp,
+                Ctx.DirRingVaddr,
+                SipServiceProtocol.DirOpSystemControl,
+                0U,
+                Ctx.AllocReqId(),
+                8UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out t0,
+                out t1,
+                out t2,
+                out t3
+            )
+            if clkSt == SipServiceProtocol.RpcOk {
+                AddKvUtcTimestamp(result, "utc_time", t0)
+                let entFlags = uint32(t1 & 0xFFFFFFFFUL)
+                AddKvLiteral(result, "entropy_sources", FormatEntropySources(entFlags))
+            }
             return
         }
 
@@ -1116,8 +1213,10 @@ public class CommandExecutor {
                         "amd-vi"
                     } else if iommuBackend == 3UL {
                         "arm-smmuv3"
-                    } else {
+                    } else if iommuBackend == 0UL {
                         "none"
+                    } else {
+                        "unknown"
                     }
                 )
                 AddKvU64(result, "pcie_devices", pcieDevs)
@@ -1264,6 +1363,16 @@ public class CommandExecutor {
             return
         }
 
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "keymap") {
+            ConsoleUserAndKeymapHandler.ExecuteKeymap(this, line, st, result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "user") {
+            ConsoleUserAndKeymapHandler.ExecuteUser(this, line, st, result)
+            return
+        }
+
         if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "halt") {
             let cmd = if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") {
                 2UL
@@ -1301,7 +1410,9 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown system verb. Try: status, audit, memory, cpus, reboot, halt")
+        result.SetError(
+            "Unknown system verb. Try: status, audit, memory, cpus, compat, keymap, user, log, reboot, halt"
+        )
     }
 
     /// Executes the `service` noun (`list`, `inspect`, `start`, `stop`, `restart`).
@@ -1945,7 +2056,323 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown volume verb. Try: status, sync, format confirm:yes")
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "list") {
+            ExecuteVolumeList(result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "mount") {
+            ExecuteVolumeMount(line, st, result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "unmount") {
+            ExecuteVolumeUnmount(line, st, result)
+            return
+        }
+
+        result.SetError("Unknown volume verb. Try: status, list, mount, unmount, sync, format confirm:yes")
+    }
+
+    /// Executes `volume list`, displaying the root `/` volume and all active `/volumes/<label>` mounts via `FsOpListMounts`.
+    /// @param result Output structured table.
+    private func ExecuteVolumeList(result ConsoleTable) void {
+        result.Reset(ConsoleTable.KindTable)
+        let _ = result.AddColumn("mount", false)
+        let _ = result.AddColumn("fs", false)
+        let _ = result.AddColumn("mode", false)
+        let _ = result.AddColumn("backend", false)
+        let _ = result.AddColumn("capacity", true)
+
+        var totalB uint64 = 0UL
+        var usedB uint64 = 0UL
+        var inodes uint64 = 0UL
+        var gen uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out totalB,
+            out usedB,
+            out inodes,
+            out gen
+        )
+        let rootRow = result.AddRow()
+        if rootRow >= 0 {
+            result.SetCellLiteral(rootRow, 0, "/", 0UL)
+            result.SetCellLiteral(rootRow, 1, "basaltfs", 1UL)
+            result.SetCellLiteral(rootRow, 2, "rw", 0UL)
+            let rootBk = if CachedVolumeKind == 4U {
+                "BLK.AHCI"
+            } else if CachedVolumeKind == 2U {
+                "BLK.USB"
+            } else {
+                "BLK.NVME"
+            }
+            result.SetCellLiteral(rootRow, 3, rootBk, 0UL)
+            let capBuf = [32]uint8{}
+            var capLen int32 = 0
+            TextBuf.AppendHumanBytes(capBuf, ref capLen, 32, totalB * 4096UL)
+            result.SetCellSlice(rootRow, 4, capBuf, 0, capLen, totalB * 4096UL)
+            SipHeap.Release(capBuf)
+        }
+
+        var outVmo uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return
+        }
+        if !SipServiceProtocol.SendHandleBlocking(Ctx.FsEp, outGrant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var mCount uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let listSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpListMounts,
+            0U,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out mCount,
+            out r1,
+            out r2,
+            out r3
+        )
+        var mapped uint64 = 0UL
+        let mapSt = if listSt == SipServiceProtocol.RpcOk {
+            SipAbi.VmoMap(0UL, outVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped)
+        } else {
+            -1L
+        }
+        if mapSt == 0L {
+            let tmp = [48]uint8{}
+            var i uint64 = 0UL
+            while i < mCount && i < 4UL {
+                let rec = ScratchBase + (i * SipServiceProtocol.MountRecordBytes)
+                let fsKind = SipAbi.ReadU32(rec + 0x00UL)
+                let isRo = SipAbi.ReadU32(rec + 0x04UL)
+                let bTag = SipAbi.ReadU64(rec + 0x08UL)
+                let mBlocks = SipAbi.ReadU64(rec + 0x10UL)
+                let lblLen = int32(SipAbi.ReadU16(rec + 0x24UL))
+                let row = result.AddRow()
+                if row >= 0 {
+                    var pLen int32 = 0
+                    TextBuf.AppendLiteral(tmp, ref pLen, 48, "/volumes/")
+                    var c int32 = 0
+                    while c < lblLen && c < 24 && pLen < 48 {
+                        tmp[pLen] = SipAbi.ReadU8(rec + 0x28UL + uint64(c))
+                        pLen = pLen + 1
+                        c = c + 1
+                    }
+                    result.SetCellSlice(row, 0, tmp, 0, pLen, i + 1UL)
+                    let fsName = if fsKind == SipServiceProtocol.MountFsKindBasaltFs {
+                        "basaltfs"
+                    } else if fsKind == SipServiceProtocol.MountFsKindFat32 {
+                        "fat32"
+                    } else {
+                        "external"
+                    }
+                    result.SetCellLiteral(row, 1, fsName, uint64(fsKind))
+                    let modeName = if isRo != 0U {
+                        "ro"
+                    } else {
+                        "rw"
+                    }
+                    result.SetCellLiteral(row, 2, modeName, uint64(isRo))
+                    var tLen int32 = 0
+                    TextBuf.AppendTag8(tmp, ref tLen, 48, bTag)
+                    result.SetCellSlice(row, 3, tmp, 0, tLen, bTag)
+                    var cLen int32 = 0
+                    TextBuf.AppendHumanBytes(tmp, ref cLen, 48, mBlocks * 4096UL)
+                    result.SetCellSlice(row, 4, tmp, 0, cLen, mBlocks * 4096UL)
+                }
+                i = i + 1UL
+            }
+            SipHeap.Release(tmp)
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
+        }
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+    }
+
+    /// Executes `volume mount <label> [backend:usb|ahci|nvme] [fstype:auto|basaltfs|fat32] [ro:true]`.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output text or error result.
+    private func ExecuteVolumeMount(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError(
+                "Usage: volume mount <label> [backend:usb|ahci|nvme] [fstype:auto|basaltfs|fat32] [ro:true]"
+            )
+            return
+        }
+        let lOff = st.TokOffs[st.TargetTok]
+        let lLen = st.TokLens[st.TargetTok]
+        if lLen <= 0 || lLen > 31 || !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, lOff, lLen) {
+            result.SetError("Invalid mount label")
+            return
+        }
+
+        var backendTag = SipServiceProtocol.ServiceTagBlockUsb
+        var optOff int32 = 0
+        var optLen int32 = 0
+        if st.TryGetOption(line, "backend", out optOff, out optLen) {
+            if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "nvme") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.NVME"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockNvme
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "ahci") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.AHCI"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockAhci
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "usb") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.USB"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockUsb
+            } else {
+                backendTag = TextBuf.EncodeUpperTag8(line, optOff, optLen)
+            }
+        }
+
+        var fsKind = SipServiceProtocol.MountFsKindAuto
+        if st.TryGetOption(line, "fstype", out optOff, out optLen) {
+            if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "basaltfs") {
+                fsKind = SipServiceProtocol.MountFsKindBasaltFs
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "fat32") {
+                fsKind = SipServiceProtocol.MountFsKindFat32
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "auto") {
+                fsKind = SipServiceProtocol.MountFsKindAuto
+            } else {
+                result.SetError("Unsupported fstype. Try: auto, basaltfs, fat32")
+                return
+            }
+        }
+
+        var reqFlags = SipServiceProtocol.FsFlagRingPath
+        if st.TryGetOption(line, "ro", out optOff, out optLen) {
+            var roBool = false
+            if TextBuf.TryParseBool(line, optOff, optLen, out roBool) && roBool {
+                reqFlags = reqFlags | SipServiceProtocol.FsFlagMountReadOnly
+            }
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMountVolume,
+            reqFlags,
+            Ctx.AllocReqId(),
+            backendTag,
+            uint64(fsKind),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(lLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            if rpcSt == SipServiceProtocol.RpcErrExists {
+                result.SetError("Mount label already active")
+            } else if rpcSt == SipServiceProtocol.RpcErrUnsupportedFormat {
+                result.SetError("Unrecognized or unavailable filesystem on target backend")
+            } else if rpcSt == SipServiceProtocol.RpcErrNoSpace {
+                result.SetError("Maximum 4 mounted volumes reached")
+            } else {
+                result.SetError("Volume mount failed")
+            }
+            return
+        }
+        result.SetText("Volume mounted cleanly under /volumes/")
+    }
+
+    /// Executes `volume unmount <label>`, flushing and detaching a mounted volume under `/volumes/<label>`.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output text or error result.
+    private func ExecuteVolumeUnmount(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError("Usage: volume unmount <label>")
+            return
+        }
+        let lOff = st.TokOffs[st.TargetTok]
+        let lLen = st.TokLens[st.TargetTok]
+        if lLen <= 0 || lLen > 31 || !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, lOff, lLen) {
+            result.SetError("Invalid mount label")
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnmountVolume,
+            SipServiceProtocol.FsFlagRingPath,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(lLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            if rpcSt == SipServiceProtocol.RpcErrExists {
+                result.SetError("Volume is busy (open scoped session or write stream)")
+            } else if rpcSt == SipServiceProtocol.RpcErrNotFound {
+                result.SetError("Mount label not found")
+            } else {
+                result.SetError("Volume unmount failed")
+            }
+            return
+        }
+        if SipServiceProtocol.IsMountedInode(CwdInode) {
+            CwdInode = 1U
+            CwdPath[0] = 47U
+            CwdPathLen = 1
+        }
+        result.SetText("Volume unmounted cleanly")
     }
 
     /// Executes the `file` noun (`list`, `cd`, `read`, `write`, `mkdir`, `copy`, `move`, `remove`, `hash`).
@@ -2011,6 +2438,36 @@ public class CommandExecutor {
             var n1 uint64 = 0UL
             let tOff = st.TokOffs[st.TargetTok]
             let tLen = st.TokLens[st.TargetTok]
+            if tLen == 1 && line[tOff] == 126U {
+                var hParent uint32 = 0U
+                var hIno uint32 = 0U
+                var hKind uint32 = 0U
+                var hBl uint64 = 0UL
+                var hLeafOff int32 = 0
+                var hLeafLen int32 = 0
+                if !ResolvePathUtf8(
+                    HomePath,
+                    0,
+                    HomePathLen,
+                    out hParent,
+                    out hIno,
+                    out hKind,
+                    out hBl,
+                    out hLeafOff,
+                    out hLeafLen
+                ) ||
+                    hIno == 0U ||
+                    hKind != 1U {
+                    result.SetError("User home directory not found")
+                    return
+                }
+                CwdInode = hIno
+                CwdPathLen = 0
+                TextBuf.AppendSlice(CwdPath, ref CwdPathLen, 128, HomePath, 0, HomePathLen)
+                result.Reset(ConsoleTable.KindText)
+                TextBuf.AppendSlice(result.TextPool, ref result.TextLen, 4096, CwdPath, 0, CwdPathLen)
+                return
+            }
             if !ResolvePath(line, tOff, tLen, out pIno, out ino, out k, out bl, out n0, out n1) || k != 1U {
                 result.SetError("Directory not found")
                 return
@@ -2110,10 +2567,13 @@ public class CommandExecutor {
             return
         }
 
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open") {
-            let isOpen = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open")
+        let isInfoVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info")
+        let isStatVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "stat")
+        let isOpenVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open")
+        if isInfoVerb || isStatVerb || isOpenVerb {
+            let isOpen = isOpenVerb
             if st.TargetTok < 0 {
-                result.SetError("Usage: file info|open <path>")
+                result.SetError("Usage: file info|stat|open <path>")
                 return
             }
             var pIno uint32 = 0U
@@ -2148,6 +2608,7 @@ public class CommandExecutor {
                 AddKvU64(result, "inode", uint64(ino))
                 AddKvLiteral(result, "kind", "dir")
                 AddKvU64(result, "entries", bl)
+                AppendInodeTimestamps(result, ino)
                 return
             }
 
@@ -2211,6 +2672,7 @@ public class CommandExecutor {
             AddKvHex(result, "fnv1a_64", fileHash, 16)
             AddKvLiteral(result, "format", FileFormatInspector.FormatLabel(fmtCode))
             AddKvLiteral(result, "handler", FileFormatInspector.DefaultHandler(fmtCode))
+            AppendInodeTimestamps(result, ino)
             return
         }
 
@@ -2517,7 +2979,61 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown file verb. Try: list, cd, read, write, mkdir, copy, move, remove, hash, info, open")
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "view") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "edit") {
+            let isEdit = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "edit")
+            if st.TargetTok < 0 {
+                result.SetError(
+                    if isEdit {
+                        "Usage: file edit <path>"
+                    } else {
+                        "Usage: file view <path>"
+                    }
+                )
+                return
+            }
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            var pIno uint32 = 0U
+            var ino uint32 = 0U
+            var k uint32 = 0U
+            var bl uint64 = 0UL
+            var lOff int32 = 0
+            var lLen int32 = 0
+            if !ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out bl, out lOff, out lLen) ||
+                pIno == 0U ||
+                lLen <= 0 ||
+                lLen > 255 {
+                result.SetError("Invalid file path or missing parent directory")
+                return
+            }
+            if !isEdit {
+                if ino == 0U || k != 2U {
+                    result.SetError("File not found")
+                    return
+                }
+            } else if ino != 0U && k != 2U {
+                result.SetError("Cannot edit a directory")
+                return
+            }
+            BuildNormalizedTargetPath(line, tOff, tLen, InteractivePath, out InteractivePathLen)
+            InteractiveMode = if isEdit {
+                ConsolePagerEditor.ModeEdit
+            } else {
+                ConsolePagerEditor.ModeView
+            }
+            result.SetText(
+                if isEdit {
+                    "Opened editor"
+                } else {
+                    "Opened pager"
+                }
+            )
+            return
+        }
+
+        result.SetError(
+            "Unknown file verb. Try: list, cd, read, view, edit, write, mkdir, copy, move, remove, hash, info, open"
+        )
     }
 
     /// Executes the `window` noun (`list`, `focus`, `move`, `resize`, `close`, `open`).
@@ -3350,7 +3866,96 @@ public class CommandExecutor {
         return found
     }
 
-    /// Writes an ASCII or UTF-8 slice into a BasaltFS v2 file with up to 255-byte UTF-8 leaf filename.
+    /// Reads a BasaltFS v2 file at <paramref name="pathBuf"/> directly into <paramref name="outBuf"/> up to <paramref name="outCap"/> bytes.
+    /// @param pathBuf Absolute or CWD-relative UTF-8 path buffer.
+    /// @param pathLen Valid byte length of <paramref name="pathBuf"/>.
+    /// @param outBuf Destination byte buffer.
+    /// @param outCap Maximum capacity of <paramref name="outBuf"/>.
+    /// @param outLen Receives byte length copied into <paramref name="outBuf"/>.
+    /// @param outExisted Receives true when the regular file existed on disk.
+    /// @returns True when lookup succeeded (even if the file does not yet exist for `file edit`), or false on I/O error or directory collision.
+    public func ReadFileIntoBuffer(
+        pathBuf[]uint8,
+        pathLen int32,
+        outBuf[]uint8,
+        outCap int32,
+        out outLen int32,
+        out outExisted bool
+    ) bool {
+        outLen = 0
+        outExisted = false
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var kind uint32 = 0U
+        var bLen uint64 = 0UL
+        var leafOff int32 = 0
+        var leafLen int32 = 0
+        if !ResolvePathUtf8(pathBuf, 0, pathLen, out pIno, out ino, out kind, out bLen, out leafOff, out leafLen) ||
+            pIno == 0U {
+            return false
+        }
+        if ino == 0U {
+            return true
+        }
+        if kind != 2U {
+            return false
+        }
+        outExisted = true
+        if bLen == 0UL {
+            return true
+        }
+        var roVmo uint64 = 0UL
+        var readLen uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(Ctx, ino, out roVmo, out readLen) {
+            return false
+        }
+        let copyLen = if readLen > uint64(outCap) {
+            outCap
+        } else {
+            int32(readLen)
+        }
+        let mapBytes = ((uint64(copyLen) + 4095UL) & 0xFFFFFFFFFFFFF000UL)
+        let allocMap = if mapBytes == 0UL {
+            4096UL
+        } else {
+            mapBytes
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, roVmo, ScratchBase, 0UL, allocMap, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return false
+        }
+        var i int32 = 0
+        while i < copyLen {
+            outBuf[i] = SipAbi.ReadU8(ScratchBase + uint64(i))
+            i = i + 1
+        }
+        let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchBase, 0UL, allocMap)
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        outLen = copyLen
+        return true
+    }
+
+    /// Resolves a relative or absolute path token against <see cref="CwdPath"/> into <paramref name="dst"/>.
+    /// @param src Source line buffer.
+    /// @param off Path token offset.
+    /// @param len Path token length.
+    /// @param dst Destination path buffer (256 bytes).
+    /// @param outLen Receives written normalized path length.
+    private func BuildNormalizedTargetPath(src[]uint8, off int32, len int32, dst[]uint8, out outLen int32) void {
+        outLen = 0
+        if len > 0 && src[off] == 47U {
+            TextBuf.AppendSlice(dst, ref outLen, 255, src, off, len)
+            return
+        }
+        TextBuf.AppendSlice(dst, ref outLen, 255, CwdPath, 0, CwdPathLen)
+        if outLen == 0 || dst[outLen - 1] != 47U {
+            TextBuf.AppendByte(dst, ref outLen, 255, 47U)
+        }
+        TextBuf.AppendSlice(dst, ref outLen, 255, src, off, len)
+    }
+
+    /// Writes a byte slice into BasaltFS v2 under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
     /// @param dirInode Parent directory inode identifier.
     /// @param nameBuf Source buffer containing the leaf filename bytes.
     /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
@@ -3359,7 +3964,7 @@ public class CommandExecutor {
     /// @param off Starting payload offset.
     /// @param len Payload byte length.
     /// @returns True on success.
-    private func WriteBytesFileUtf8(
+    public func WriteBytesFileUtf8(
         dirInode uint32,
         nameBuf[]uint8,
         nameOff int32,
@@ -3772,6 +4377,76 @@ public class CommandExecutor {
         if r >= 0 {
             tbl.SetCellLiteral(r, 0, key, 0UL)
             tbl.SetCellSlice(r, 1, tmp, 0, len, val)
+        }
+    }
+
+    /// Appends an ISO-8601 UTC timestamp row or "unsynced" when <paramref name="unixSec"/> is zero.
+    /// @param tbl Target key-value table.
+    /// @param key Key label.
+    /// @param unixSec Unix UTC seconds, or 0 when unsynchronized.
+    private func AddKvUtcTimestamp(tbl ConsoleTable, key string, unixSec uint64) void {
+        if unixSec == 0UL {
+            AddKvLiteral(tbl, key, "unsynced")
+            return
+        }
+        let isoBuf = [24]uint8{}
+        let isoLen = UtcWallClock.FormatIso8601Utc(unixSec, isoBuf, 0)
+        AddKvSlice(tbl, key, isoBuf, 0, isoLen)
+    }
+
+    /// Maps a BasaltBootPlatformExt entropy source bitmask to a concise human-readable description.
+    /// @param flags Hardware entropy source bitmask.
+    /// @returns Static descriptive label.
+    private func FormatEntropySources(flags uint32) string {
+        let hasUefi = (flags & HardwareCsprng.SourceUefiRng) != 0U
+        let hasCpu = (flags & HardwareCsprng.SourceCpuRng) != 0U
+        let hasRdSeed = (flags & HardwareCsprng.SourceCpuRdSeed) != 0U
+        if hasUefi && hasRdSeed {
+            return "uefi-rng,cpu-rdseed,cpu-rdrand"
+        }
+        if hasUefi && hasCpu {
+            return "uefi-rng,cpu-rng"
+        }
+        if hasRdSeed {
+            return "cpu-rdseed,cpu-rdrand"
+        }
+        if hasCpu {
+            return "cpu-rng"
+        }
+        if hasUefi {
+            return "uefi-rng"
+        }
+        return "unavailable"
+    }
+
+    /// Queries BasaltFS v2 created and modified UTC timestamps for <paramref name="ino"/> and appends rows to <paramref name="tbl"/>.
+    /// @param tbl Target key-value table.
+    /// @param ino Target inode identifier.
+    private func AppendInodeTimestamps(tbl ConsoleTable, ino uint32) void {
+        var cUtc uint64 = 0UL
+        var mUtc uint64 = 0UL
+        var kOut uint64 = 0UL
+        var bOut uint64 = 0UL
+        let tsSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpQueryTimestamps,
+            0U,
+            Ctx.AllocReqId(),
+            uint64(ino),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out cUtc,
+            out mUtc,
+            out kOut,
+            out bOut
+        )
+        if tsSt == SipServiceProtocol.RpcOk {
+            AddKvUtcTimestamp(tbl, "created_utc", cUtc)
+            AddKvUtcTimestamp(tbl, "modified_utc", mUtc)
         }
     }
 }

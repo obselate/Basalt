@@ -1,59 +1,25 @@
-# Basalt OS FAQ
+# Frequently asked questions
 
-Plain answers to common questions. For technical specs, see [architecture.md](architecture.md) and [engineering-invariants.md](engineering-invariants.md).
+## Can I install Basalt on my computer?
 
-## Why is there no Windows-style Registry?
+Use a [disposable VM](verification.md#boot-the-x64-console) for now. The installer can write to disk, the images use development keys and recovery after an interrupted update is unfinished.
 
-Windows needed a global database because driver bindings, settings, and ACLs were scattered everywhere. In Basalt, services discover each other through Supervisor, and app configs are plain files inside the app's own folder (install or delete an app by adding or removing its folder). Windows apps that expect a registry can use an optional Ring-3 `.NET` package with an isolated per-app overlay and zero kernel code.
+## What can I do at the console?
 
-## How do permissions work without `chmod +x` or `sudo`?
+Try `system status` to see the CPU count, memory and storage backend. Run `pkg list` to see installed packages and `system halt` to stop the VM.
 
-Native tasks start empty except for one channel back to their parent, and foreign Windows or Linux tasks start with zero kernel handles. A process can only touch resources whose handles its parent or Supervisor gave it, enforced by Ring 0 on every call. Disk files have no `rwx` or owner bits: launching a binary maps it read-execute in memory, and passing a file to a viewer grants read-only access to just that app.
+## Why am I using a RAM disk?
 
-## How are organizational policies enforced?
+The console can run without persistent storage. In the x64 example, Basalt keeps PCIe drivers disabled because the VM has no IOMMU. The temporary filesystem disappears at shutdown.
 
-A Ring-3 Policy Broker sits between Supervisor and the user's desktop, with zero policy code in Ring 0. At login it hands the session a filtered service directory and scoped folders, checks app signatures against org allowlists before launching, and can revoke live access immediately if policy changes.
+## How do permissions work?
 
-## Isn't a central capability broker a single point of failure?
+A capability is a handle with specific rights. For example, a service can give an application read access to one file without granting access to the rest of the volume. The [architecture guide](architecture.md) explains how the kernel and services share that work.
 
-Yes, if it gets bloated. A tiny broker is far easier to audit than millions of lines of scattered ACL hooks, though five risks matter: untrusted parsers (certs, JSON, archives) inside the broker mean one bug equals full takeover, transfer rights left on leaf handles let apps leak permissions behind the broker's back, buggy shared services can leak across sessions if sessions are not pinned, a deadlocked broker halts new launches (while open peer-to-peer rings keep running), and software cannot defeat broken PCIe hardware, firmware backdoors, or CPU side channels.
+## Do I need .NET on the target machine?
 
-## Does all of Ring 0 and Ring 3 have to be bulletproof?
+No. The build machine compiles the kernel and services ahead of time. The [C#](../samples/FullBclCSharpApp/) and [F#](../samples/FullBclFSharpApp/) samples also show how an application can include its own runtime.
 
-No. Only Ring 0 (~26k lines) and root Supervisor (~2.5k lines) hold machine-wide authority, versus 20 to 50 million lines in monolithic kernels. The rest of Ring 3 (USB, NVMe, network, GPU drivers, filesystems, and apps) sits behind hardware IOMMU locks and scoped handles, containing any crash or exploit to that one component.
+## Can I run Linux or Windows programs?
 
-## Can `C#` and `.NET` NativeAOT power a full OS?
-
-Yes. Unlike interpreted or JIT-based managed OS attempts with global GC pauses, Basalt compiles Ring-0 `C#` and Ring-3 `G#` ahead of time into native `x86_64` and `ARM64` machine code. Ring 0 has zero garbage collection, and each Ring-3 service uses a private local heap reclaimed instantly on exit or restart.
-
-## Why are `clang`, `lld-link`, and `ld.lld` needed if Basalt avoids C dependencies?
-
-Native Basalt links zero `libc`, zero C runtime, and zero C libraries. `clang` only assembles small `.S` CPU stubs (and foreign test binaries), and `lld-link` / `ld.lld` link NativeAOT objects into reproducible binaries. Disk image packing is pure C#, so no C package version can hold builds hostage.
-
-## How do unmodified Linux and Windows apps run without a VM?
-
-Foreign apps run natively on the CPU inside isolated Ring-3 Pico-processes. When the binary executes `syscall`, Ring 0 bounces its registers back to that process's own Ring-3 host library to translate the call onto Basalt memory, IPC rings, and Vulkan. Basalt only implements the thin bottom OS boundary while unmodified user-mode `.dll` and `.so` libraries (including DirectX-to-Vulkan layers) run untouched above it.
-
-## Does every GPU and device still need its own driver?
-
-Standard classes (NVMe, USB 2.0/3.x xHCI controllers, hubs, keyboards, mice, USB drives, and UEFI display scanout) each need only one universal Ring-3 driver. Vendor GPUs for 3D acceleration, Wi-Fi chips, and proprietary buses (like the Surface Type Cover) still need hardware-specific drivers, which can be installed as unprivileged Ring-3 `.NET` packages.
-
-## Why doesn't the console copy Linux shell syntax?
-
-Unix shells mix decades of inconsistent flags and fragile text scraping. Basalt uses one `<noun> <verb> [target] [key:value]` grammar with structured tables and four universal pipe stages (`where`, `sort`, `select`, `take`), while still letting you run unmodified Linux or Windows CLI tools when needed.
-
-## How do `.bpkg` packages avoid `npm`, Linux `/usr/lib`, and `NixOS` store bloat?
-
-Authors compile standard `.csproj` or `.gsproj` projects with `dotnet publish` NativeAOT, where whole-program dead-code trimming strips unused library code down to roughly 35 to 160 KB per core service. Each package installs into one clean `/pkgs/<publisher>.<name>/` folder with zero runtime dependency solver, zero `/nix/store` hash paths, and zero garbage collection. Heavy subsystems (`GPU.VK`, `UI.COMP`, `NET.EXE`, `FS.EXE`) are shared over Ring-3 IPC rather than bundled per app, and identical read-only assets can deduplicate by `SHA-256` hash in `BasaltFS v2`.
-
-## Why pair `Ed25519` with post-quantum `ML-DSA-65` for package signing?
-
-Classically, `Ed25519` remains strong, but any elliptic-curve signature alone is vulnerable to future quantum computers running Shor's algorithm. Pairing `Ed25519` with NIST FIPS 204 `ML-DSA-65` adds only ~3.4 KB per bundle and forces an attacker to break both classical curves and post-quantum lattices. Publisher keys pin `<publisher>.*` namespaces on first install, while local developer builds auto-sign with a local machine key for zero ceremony.
-
-## Can Basalt run JIT `.NET` applications or only NativeAOT?
-
-Base OS services stay 100% NativeAOT for fast startup and zero JIT attack surface. Standard JIT `.NET` workloads can still run through an optional `basalt.dotnet.jit` package because Ring 0 already supports strict `W^X` `RW` to `RX` page transitions (`MapProt.Replace`, never simultaneous `RWX`), gated by an explicit `codegen.wx` capability in `manifest.json`.
-
-## How do file formats, duplicate filenames, and foreign disk formats work?
-
-`BasaltFS v2` stores any raw byte stream, while user actions (`file read`, `file info`, `file open`, `task run`, `pkg install`) validate actual header magic bytes instead of trusting filename extensions or a registry, passing only a single-file handle to declared viewer apps. Same-directory duplicate names fail with `RpcErrExists` on create/mkdir/rename or swap atomically via Copy-on-Write on overwrite. Foreign filesystems like NTFS or ext4 are left untouched by `FS.EXE` and can be added as unprivileged Ring-3 `.bpkg` drivers bound only to one partition block ring.
+The experimental compatibility host runs selected [test programs](../user/Verify/Guests/). General application compatibility is unconfirmed. See [optional packages](roadmap.md#outside-the-base-os).

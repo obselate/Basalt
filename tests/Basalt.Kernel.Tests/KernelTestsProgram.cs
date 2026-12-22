@@ -82,6 +82,9 @@ namespace Basalt.Kernel.Tests
                 BpkgCryptoAndManifestTests.RunAll();
                 AuthenticodeAndInstallerTests.RunAll();
                 AdversarialAcpiCorpusTests.RunAll();
+                BasaltSdkTests.RunAll();
+                Ring0AdversarialFuzzTests.Run(seed, fuzzOps, ResetKernelWorld);
+                Ring3SupervisorCryptoAdversarialTests.Run(seed);
 
                 sw.Stop();
                 Console.WriteLine($"[HOST-TEST] All 25 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
@@ -113,6 +116,7 @@ namespace Basalt.Kernel.Tests
         private static void ResetKernelWorld()
         {
             KernelPlatform.ResetArena();
+            ShardedLockTable.ResetForTests();
             PhysicalAllocator.InitializeFromRange(PhysicalAllocator.MinUsablePhys, KernelPlatform.ArenaSize);
             Assert(PageTables.InitializeHostRootPml4(), "InitializeHostRootPml4 failed");
             TaskManager.Reset();
@@ -1494,6 +1498,143 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.IommuFrames == 0, $"Suite 14 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations} iommu={finalAudit.IommuFrames}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 14 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+
+            TestPciPowerD0BarReassignAndLegacyMsiSelect();
+        }
+
+        /// <summary>Verifies PCI-PM D3hot-to-D0 wake, root-bus zero-BAR aperture assignment, and Call 14 LegacyMsiVectorSelect mutual exclusion.</summary>
+        private static void TestPciPowerD0BarReassignAndLegacyMsiSelect()
+        {
+            ResetKernelWorld();
+            AcpiIommu.Reset();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            const ulong ecamBasePhys = 0x0010_0000UL;
+            for (byte dev = 0; dev < 32; dev++)
+            {
+                ulong f0 = ecamBasePhys + ((ulong)dev << 15);
+                KernelPlatform.WriteMmioU32(f0, 0xFFFF_FFFFu);
+            }
+
+            KernelPlatform.SimulatedEcamBasePhys = ecamBasePhys;
+            KernelPlatform.SimulatedEcamByteLen = 0x10_0000UL;
+            KernelPlatform.SimulatedBarSizeMaskLow = 0xFFFF_F000u;
+
+            ulong lowerEcam = ecamBasePhys + (10UL << 15);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x00u, 0x467D_8086u);
+            KernelPlatform.WriteMmioU16(lowerEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(lowerEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x08u, 0x0880_0001u);
+            KernelPlatform.WriteMmioU8(lowerEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x10u, 0x2400_0004u);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x14u, 0x0000_0061u);
+
+            ulong upperEcam = ecamBasePhys + (21UL << 15);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x00u, 0x51E8_8086u);
+            KernelPlatform.WriteMmioU16(upperEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(upperEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x08u, 0x0C80_0001u);
+            KernelPlatform.WriteMmioU8(upperEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x10u, 0xFEEC_B004u);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x14u, 0x0000_007Fu);
+
+            ulong anchorEcam = ecamBasePhys + (22UL << 15);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x00u, 0x51E0_8086u);
+            KernelPlatform.WriteMmioU16(anchorEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(anchorEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x08u, 0x0780_0001u);
+            KernelPlatform.WriteMmioU8(anchorEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x10u, 0xFEEC_A004u);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x14u, 0x0000_007Fu);
+
+            ulong uartEcam = ecamBasePhys + (30UL << 15);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x00u, 0x51A8_8086u);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x04u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x06u, (ushort)0x0010);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x08u, 0x0780_0001u);
+            KernelPlatform.WriteMmioU8(uartEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x10u, 0x0000_0004u);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x14u, 0x0000_0000u);
+            KernelPlatform.WriteMmioU8(uartEcam + 0x34u, 0x80);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x80u, (ushort)0x0001);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x84u, (ushort)0x0003);
+
+            byte[] mcfg = new byte[60];
+            mcfg[0] = (byte)'M'; mcfg[1] = (byte)'C'; mcfg[2] = (byte)'F'; mcfg[3] = (byte)'G';
+            BitConverter.TryWriteBytes(mcfg.AsSpan(4, 4), (uint)mcfg.Length);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(44, 8), ecamBasePhys);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(52, 2), (ushort)0);
+            mcfg[54] = 0; mcfg[55] = 0;
+            FixAcpiChecksum(mcfg);
+            fixed (byte* mp = mcfg)
+            {
+                AcpiIommu.ParseMcfgTable(mp, (uint)mcfg.Length);
+            }
+
+            PhysicalAllocator.MaxPhysicalAddress = 0x0000_0080_0000_0000UL;
+            uint found = PciConfig.DiscoverEndpoints(maxBusToScan: 0);
+            Assert(found == 4u, $"Expected 4 discovered bus-0 endpoints, got {found}");
+            Assert((KernelPlatform.ReadMmioU16(uartEcam + 0x84u) & 3u) == 0u, "D3hot endpoint must transition to D0");
+
+            DeviceDescriptor* uartDesc = null;
+            for (uint id = 1u; id <= IommuDomainStore.DeviceCount; id++)
+            {
+                DeviceDescriptor* d = IommuDomainStore.GetDevicePtr(id);
+                if (d != null && d->VendorDeviceId == 0x51A8_8086u)
+                {
+                    uartDesc = d;
+                    break;
+                }
+            }
+            Assert(uartDesc != null, "LPSS UART endpoint missing from IommuDomainStore");
+            Assert(uartDesc->BarBasePhys[0] == 0x007F_FEEC_9000UL && uartDesc->BarByteSize[0] == PageTables.Page4K, $"Unexpected reassigned BAR0: 0x{uartDesc->BarBasePhys[0]:X16} sz={uartDesc->BarByteSize[0]}");
+            Assert(KernelPlatform.ReadMmioU32(uartEcam + 0x10u) == 0xFEEC_9004u && KernelPlatform.ReadMmioU32(uartEcam + 0x14u) == 0x0000_007Fu, "Reassigned 64-bit BAR0 not written to ECAM");
+
+            ulong dualEcam = ecamBasePhys + (20UL << 15);
+            KernelPlatform.WriteMmioU16(dualEcam + 0x82u, (ushort)0x8003);
+            KernelPlatform.WriteMmioU16(dualEcam + 0x92u, (ushort)0x0080);
+            DeviceDescriptor dualDesc = default;
+            dualDesc.Segment = 0;
+            dualDesc.Bdf = PciConfig.PackBdf(0, 20, 3);
+            dualDesc.VendorDeviceId = 0x51F0_8086u;
+            dualDesc.ClassRev = 0x0280_0001u;
+            dualDesc.EcamPhys = dualEcam;
+            dualDesc.UnitIndex = 0;
+            dualDesc.MsixCapOffset = 0x80;
+            dualDesc.MsixTableBir = 0;
+            dualDesc.MsixPbaBir = 0;
+            dualDesc.MsixTableCount = 4;
+            dualDesc.MsixTableOffset = 0x2000;
+            dualDesc.MsixPbaOffset = 0x3000;
+            dualDesc.MsiCapOffset = 0x90;
+            dualDesc.BarBasePhys[0] = 0x0008_0000UL;
+            dualDesc.BarByteSize[0] = 4UL * PageTables.Page4K;
+
+            uint dualDevId = IommuDomainStore.RegisterDiscoveredDevice(in dualDesc);
+            Assert(dualDevId != 0u, "Dual MSI/MSI-X device registration failed");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            TaskControlBlock* drv = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(drv != null, "CreateHostTask failed in PCI-PM/MSI regression test");
+            Assert(IommuDomainStore.GrantDeviceToTask(drv, dualDevId, out ulong dualCap) == KernelStatus.Ok, "GrantDeviceToTask failed for dual MSI/MSI-X device");
+
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out ulong msiIrq) == KernelStatus.Ok, "LegacyMsiVectorSelect BindIrqEvent failed");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x82u) & 0x8000u) == 0u, "LegacyMsiVectorSelect must disable MSI-X Enable");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x92u) & 0x0001u) == 1u, "LegacyMsiVectorSelect must enable PCI MSI");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, 0u, out _) == KernelStatus.Busy, "Concurrent MSI-X bind while PCI MSI active must return Busy");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out _) == KernelStatus.Busy, "Duplicate LegacyMsiVectorSelect bind must return Busy");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(drv, 3UL, msiIrq, 0UL, 0UL, 0UL, 0UL, 0UL, 100UL, out _, out _) == KernelStatus.Ok, "CapRevoke for LegacyMsiVectorSelect failed");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x92u) & 0x0001u) == 0u, "CapRevoke must disable PCI MSI");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, 0u, out ulong msixIrq) == KernelStatus.Ok, "MSI-X bind after PCI MSI revoke must succeed");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out _) == KernelStatus.Busy, "LegacyMsiVectorSelect bind while MSI-X active must return Busy");
+            Assert(SyscallContractCore.DispatchDualTargetCall(drv, 3UL, msixIrq, 0UL, 0UL, 0UL, 0UL, 0UL, 101UL, out _, out _) == KernelStatus.Ok, "CapRevoke for MSI-X failed");
+
+            TaskManager.DestroyHostTask(drv);
+            KernelPlatform.SimulatedEcamByteLen = 0UL;
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.IommuFrames == 0, $"PCI-PM/MSI regression audit failed: delta={audit.FrameAccountingDelta} iommu={audit.IommuFrames}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"PCI-PM/MSI regression leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Suite 15: verifies Stage 6 RingVmoGeneration ABA guard, undelivered inbox cleanup, FrozenTaskSnapshot layout, Pico epoch invalidation, and strict MapProt validation.</summary>
@@ -2524,11 +2665,347 @@ namespace Basalt.Kernel.Tests
                 }
             }
 
+            TestEventPortScalingAndLifecycle();
+
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL,
                 $"Suite 21 final audit failed: delta={finalAudit.FrameAccountingDelta}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline,
                 $"Suite 21 frame conservation mismatch: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies Call 9 Event Port validation, 72-channel multiplexing, initial readiness, transfer, revoke, IRQ, thread exit, overflow, coalescing, and concurrent stress.</summary>
+        private static void TestEventPortScalingAndLifecycle()
+        {
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* owner = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* peerTask = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(owner != null && peerTask != null, "EventPort test task allocation failed");
+
+            Assert(VmoStore.Create(owner, 2UL * PageTables.Page4K, 0, out ulong portRingVmo) == KernelStatus.Ok, "EventPort 8 KB ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(owner, portRingVmo, 256u, out ulong portEp, out ulong portWakePeer) == KernelStatus.Ok, "EventPort channel create failed");
+            Assert(VmoStore.Create(owner, PageTables.Page4K, 0, out ulong smallVmo) == KernelStatus.Ok, "EventPort small ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(owner, smallVmo, 512u, out ulong underEp, out ulong underPeer) == KernelStatus.Ok, "Undersized port channel create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong chA, out ulong chB) == KernelStatus.Ok, "Test channel create failed");
+
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, portEp, 0UL, WaitMode.PortBind, 1UL, 0UL, 1UL) == KernelStatus.InvalidArgument, "Self-bind must fail InvalidArgument");
+            Assert(EventPortStore.DispatchPortControl(owner, underEp, chA, 0UL, WaitMode.PortBind, 2UL, 0UL, 1UL) == KernelStatus.InvalidArgument, "Undersized ring VMO must fail InvalidArgument");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0x80UL, WaitMode.PortBind, 3UL, 0UL, 1UL) == KernelStatus.InvalidArgument, "Invalid event mask must fail InvalidArgument");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0UL, WaitMode.PortBind, 4UL, 1UL, 1UL) == KernelStatus.InvalidArgument, "Non-zero reserved arg5 must fail InvalidArgument");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 1UL, WaitMode.PortUnbind, 0UL, 0UL, 1UL) == KernelStatus.InvalidArgument, "PortUnbind with mask must fail InvalidArgument");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0UL, WaitMode.PortUnbind, 9UL, 0UL, 1UL) == KernelStatus.InvalidArgument, "PortUnbind with key must fail InvalidArgument");
+
+            uint chAObjId = 0u;
+            ulong roPortHandle = 0UL;
+            ulong woWatchHandle = 0UL;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskManager.TryResolveHandleLocked(owner, portEp, ObjectKind.Channel, out CapabilitySlot* pSlot), "Resolve portEp failed");
+                Assert(TaskManager.TryResolveHandleLocked(owner, chA, ObjectKind.Channel, out CapabilitySlot* wSlot), "Resolve chA failed");
+                chAObjId = wSlot->ObjectId;
+                Assert(TaskManager.TryInsertHandleLocked(owner, ObjectKind.Channel, RightsMask.Read, pSlot->ObjectId, 1, out roPortHandle, out _), "Insert RO port handle failed");
+                Assert(TaskManager.TryInsertHandleLocked(owner, ObjectKind.Channel, RightsMask.Write, chAObjId, 1, out woWatchHandle, out _), "Insert WO watch handle failed");
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(EventPortStore.DispatchPortControl(owner, roPortHandle, chA, 0UL, WaitMode.PortBind, 1UL, 0UL, 1UL) == KernelStatus.AccessDenied, "RO port endpoint must fail AccessDenied");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, woWatchHandle, 0UL, WaitMode.PortBind, 1UL, 0UL, 1UL) == KernelStatus.AccessDenied, "WO watched handle must fail AccessDenied");
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                TaskManager.ClearSlotForLinearMoveLocked(owner, HandleCodec.GetSlotIndex(roPortHandle));
+                TaskManager.ClearSlotForLinearMoveLocked(owner, HandleCodec.GetSlotIndex(woWatchHandle));
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0UL, WaitMode.PortBind, 0x1111UL, 0UL, 10UL) == KernelStatus.Ok, "Initial PortBind failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, (ulong)PortEvents.Readable, WaitMode.PortBind, 0x2222UL, 0UL, 11UL) == KernelStatus.Ok, "Idempotent rebind failed");
+            Assert(ChannelStore.Signal(peerTask, chB, 12UL) == KernelStatus.Ok, "Signal chB after rebind failed");
+            Assert(ChannelStore.Signal(peerTask, chB, 13UL) == KernelStatus.Ok, "Duplicate signal chB failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out ulong gotKey, out uint gotEv) && gotKey == 0x2222UL && gotEv == (uint)PortEvents.Readable, "Rebound key or coalesced packet mismatch");
+            Assert(!TryPopEventPortPacket(owner, portEp, out _, out _), "Duplicate signal must coalesce into a single packet");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0UL, WaitMode.PortUnbind, 0UL, 0UL, 14UL) == KernelStatus.Ok, "PortUnbind failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, chA, 0UL, WaitMode.PortUnbind, 0UL, 0UL, 15UL) == KernelStatus.Ok, "Idempotent repeat PortUnbind failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, 0UL, 0UL, WaitMode.PortUnbind, 0UL, 0UL, 16UL) == KernelStatus.Ok, "Unbind-all failed");
+            ChannelStore.BeginWait(owner, 12u, 0u, 0UL, portEp, 1u, WaitMode.WaitAny, 0UL, 17UL, out _, out _, out _);
+
+            const int MuxCount = 72;
+            ulong[] muxA = new ulong[MuxCount];
+            ulong[] muxB = new ulong[MuxCount];
+            for (int i = 0; i < MuxCount; i++)
+            {
+                Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out muxA[i], out muxB[i]) == KernelStatus.Ok, $"Mux channel {i} create failed");
+                Assert(EventPortStore.DispatchPortControl(owner, portEp, muxA[i], 0UL, WaitMode.PortBind, 0x5000_0000UL | (uint)i, 0UL, 20UL) == KernelStatus.Ok, $"Mux PortBind {i} failed");
+            }
+            TaskManager.TotalWakeupCount = 0u;
+            ChannelStore.BeginWait(owner, 12u, 0u, 0UL, portEp, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 30UL, out _, out _, out bool portBlocked);
+            Assert(portBlocked, "Unsignaled EventPort wait must block");
+            for (int i = 0; i < MuxCount; i++)
+            {
+                Assert(ChannelStore.Signal(peerTask, muxB[i], 31UL + (uint)i) == KernelStatus.Ok, $"Mux signal {i} failed");
+            }
+            Assert(TaskManager.TotalWakeupCount >= 1u && TaskManager.LastWokenThreadId == 12u && TaskManager.LastWokenStatus == KernelStatus.Ok, "EventPort signal must wake blocked waiter");
+            bool[] seen = new bool[MuxCount];
+            int drained = 0;
+            while (TryPopEventPortPacket(owner, portEp, out ulong k, out uint ev))
+            {
+                int idx = (int)(k & 0xFFFFUL);
+                Assert((k & 0xFFFF_FFFF_FFFF_0000UL) == 0x5000_0000UL && idx >= 0 && idx < MuxCount && !seen[idx] && ev == (uint)PortEvents.Readable, $"Unexpected mux packet key=0x{k:X} ev={ev}");
+                seen[idx] = true;
+                drained++;
+            }
+            Assert(drained == MuxCount, $"Expected {MuxCount} distinct mux packets, got {drained}");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong preSigA, out ulong preSigB) == KernelStatus.Ok, "Pre-signaled channel create failed");
+            Assert(ChannelStore.Signal(peerTask, preSigB, 100UL) == KernelStatus.Ok, "Pre-signal failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, preSigA, 0UL, WaitMode.PortBind, 0x6001UL, 0UL, 101UL) == KernelStatus.Ok, "Pre-signaled bind failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6001UL && gotEv == (uint)PortEvents.Readable, "Pre-signaled immediate Readable packet mismatch");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong preClsA, out ulong preClsB) == KernelStatus.Ok, "Pre-closed channel create failed");
+            Assert(SyscallContractCore.DispatchCapRevoke(peerTask, preClsB, 0UL, 102UL) == KernelStatus.Ok, "Pre-close peer revoke failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, preClsA, 0UL, WaitMode.PortBind, 0x6002UL, 0UL, 103UL) == KernelStatus.Ok, "Pre-closed bind failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6002UL && gotEv == (uint)PortEvents.PeerClosed, "Pre-closed immediate PeerClosed packet mismatch");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong mvCarrierA, out ulong mvCarrierB) == KernelStatus.Ok, "Transfer carrier create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong mvEpA, out ulong mvEpB) == KernelStatus.Ok, "Transferred ep create failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, mvEpA, 0UL, WaitMode.PortBind, 0x6010UL, 0UL, 110UL) == KernelStatus.Ok, "Bind mvEpA failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, mvCarrierA, 0UL, WaitMode.PortBind, 0x6011UL, 0UL, 110UL) == KernelStatus.Ok, "Bind mvCarrierA failed");
+            Assert(ChannelStore.TransferHandle(owner, mvCarrierA, mvEpA, 111UL, out _) == KernelStatus.Ok, "Transfer mvEpA failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6010UL && gotEv == (uint)PortEvents.HandleMoved, "Transfer must emit HandleMoved on sender watcher");
+
+            Assert(VmoStore.Create(peerTask, PageTables.Page4K, 0, out ulong peerSmallVmo) == KernelStatus.Ok, "Peer small ring VMO create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(peerTask, owner, peerSmallVmo, 16u, out ulong peerWatchA, out ulong peerWatchB) == KernelStatus.Ok, "Peer watch channel create failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, peerWatchB, 0UL, WaitMode.PortBind, 0x6012UL, 0UL, 112UL) == KernelStatus.Ok, "Bind peerWatchB failed");
+            Assert(VmoStore.Create(peerTask, PageTables.Page4K, 0, out ulong giftVmo) == KernelStatus.Ok, "Gift VMO create failed");
+            Assert(ChannelStore.TransferHandle(peerTask, peerWatchA, giftVmo, 113UL, out _) == KernelStatus.Ok, "Transfer giftVmo failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6012UL && gotEv == (uint)PortEvents.Readable, "Transfer must emit Readable on peer watcher");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong revA, out ulong revB) == KernelStatus.Ok, "Revoke test channel create failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, revA, 0UL, WaitMode.PortBind, 0x6020UL, 0UL, 120UL) == KernelStatus.Ok, "Bind revA failed");
+            Assert(SyscallContractCore.DispatchCapRevoke(owner, revA, 0UL, 121UL) == KernelStatus.Ok, "Revoke revA failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6020UL && gotEv == (uint)PortEvents.Revoked, "Local revoke must emit Revoked");
+            Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ulong pRevA, out ulong pRevB) == KernelStatus.Ok, "Peer revoke test channel create failed");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, pRevA, 0UL, WaitMode.PortBind, 0x6021UL, 0UL, 122UL) == KernelStatus.Ok, "Bind pRevA failed");
+            Assert(SyscallContractCore.DispatchCapRevoke(peerTask, pRevB, 0UL, 123UL) == KernelStatus.Ok, "Revoke pRevB failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6021UL && gotEv == (uint)PortEvents.PeerClosed, "Peer revoke must emit PeerClosed");
+
+            IommuDomainStore.ResetAllForTests();
+            DeviceDescriptor irqDesc = default;
+            irqDesc.Bdf = (ushort)((5 << 3) | 0);
+            irqDesc.VendorDeviceId = 0x0010_1B36u;
+            irqDesc.ClassRev = 0x0108_0202u;
+            irqDesc.MsixCapOffset = 0x80;
+            irqDesc.MsixTableBir = 0;
+            irqDesc.MsixPbaBir = 0;
+            irqDesc.MsixTableCount = 4;
+            irqDesc.MsixTableOffset = 0x2000;
+            irqDesc.MsixPbaOffset = 0x3000;
+            irqDesc.BarBasePhys[0] = 0x0008_0000UL;
+            irqDesc.BarByteSize[0] = 4UL * PageTables.Page4K;
+            uint irqDevId = IommuDomainStore.RegisterDiscoveredDevice(in irqDesc);
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(IommuDomainStore.GrantDeviceToTask(owner, irqDevId, out ulong irqDevCap) == KernelStatus.Ok, "IRQ test device grant failed");
+            Assert(IommuDomainStore.BindIrqEvent(owner, irqDevCap, 0u, out ulong irq0) == KernelStatus.Ok, "BindIrqEvent 0 failed");
+            IommuDomainStore.SignalIrqEventFromIsr(1u, 130UL);
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, irq0, 0UL, WaitMode.PortBind, 0x6030UL, 0UL, 131UL) == KernelStatus.Ok, "Pre-signaled IRQ bind failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6030UL && gotEv == (uint)PortEvents.Irq, "Pre-signaled IRQ must emit immediate Irq packet");
+            IommuDomainStore.SignalIrqEventFromIsr(1u, 132UL);
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6030UL && gotEv == (uint)PortEvents.Irq, "ISR fire must emit Irq packet");
+            Assert(SyscallContractCore.DispatchCapRevoke(owner, irq0, 0UL, 133UL) == KernelStatus.Ok, "Revoke irq0 failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6030UL && gotEv == (uint)PortEvents.PeerClosed, "IRQ close must emit PeerClosed");
+            Assert(!EventPortStore.HasIrqBindings(1u), "IRQ close must auto-unbind all watchers");
+
+            TaskManager.HostThreadGenerations[14] = 1u;
+            TaskManager.HostThreadGenerations[15] = 1u;
+            TaskManager.HostThreadGenerations[16] = 1u;
+            TaskManager.HostExitedThreadMask |= 1UL << 14;
+            ulong thExited = 0UL;
+            ulong thLive = 0UL;
+            ulong thClose = 0UL;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskManager.TryInsertHandleLocked(owner, ObjectKind.Thread, RightsMask.Read, 15u, 0, out thExited, out _), "Insert exited thread handle failed");
+                Assert(TaskManager.TryInsertHandleLocked(owner, ObjectKind.Thread, RightsMask.Read, 16u, 0, out thLive, out _), "Insert live thread handle failed");
+                Assert(TaskManager.TryInsertHandleLocked(owner, ObjectKind.Thread, RightsMask.Read, 17u, 0, out thClose, out _), "Insert close thread handle failed");
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, thExited, 0UL, WaitMode.PortBind, 0x6040UL, 0UL, 140UL) == KernelStatus.Ok, "Exited thread bind failed");
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6040UL && gotEv == (uint)PortEvents.ThreadExited, "Already-exited thread must emit immediate ThreadExited");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, thLive, 0UL, WaitMode.PortBind, 0x6041UL, 0UL, 141UL) == KernelStatus.Ok, "Live thread bind failed");
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                EventPortStore.NotifyThreadExitedLocked(16u, 1u);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(TryPopEventPortPacket(owner, portEp, out gotKey, out gotEv) && gotKey == 0x6041UL && gotEv == (uint)PortEvents.ThreadExited, "Thread exit notification mismatch");
+            Assert(EventPortStore.DispatchPortControl(owner, portEp, thClose, 0UL, WaitMode.PortBind, 0x6042UL, 0UL, 142UL) == KernelStatus.Ok, "Close thread bind failed");
+            Assert(SyscallContractCore.DispatchCapRevoke(owner, thClose, 0UL, 143UL) == KernelStatus.Ok, "Revoke thClose failed");
+            TaskManager.HostExitedThreadMask &= ~(1UL << 14);
+            TaskManager.HostThreadGenerations[14] = 0u;
+            TaskManager.HostThreadGenerations[15] = 0u;
+            TaskManager.HostThreadGenerations[16] = 0u;
+
+            Assert(VmoStore.Create(owner, PageTables.Page4K, 0, out ulong ovVmo) == KernelStatus.Ok, "Overflow ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(owner, ovVmo, 4u, out ulong ovPortEp, out ulong ovPortWake) == KernelStatus.Ok, "Overflow EventPort create failed");
+            ulong canary = 0xDEAD_BEEF_CAFE_BABEUL;
+            WriteEventPortRingBytes(owner, ovPortEp, 128UL, (byte*)&canary, 8UL);
+            ulong[] ovA = new ulong[6];
+            ulong[] ovB = new ulong[6];
+            for (int i = 0; i < 6; i++)
+            {
+                Assert(ChannelStore.CreateCrossTaskChannel(owner, peerTask, smallVmo, 16u, out ovA[i], out ovB[i]) == KernelStatus.Ok, $"Overflow channel {i} create failed");
+                Assert(EventPortStore.DispatchPortControl(owner, ovPortEp, ovA[i], 0UL, WaitMode.PortBind, 0x7000UL | (uint)i, 0UL, 150UL) == KernelStatus.Ok, $"Overflow bind {i} failed");
+                Assert(ChannelStore.Signal(peerTask, ovB[i], 151UL + (uint)i) == KernelStatus.Ok, $"Overflow signal {i} failed");
+            }
+            Assert(ReadEventPortOverflowCount(owner, ovPortEp) == 2u, "Expected OverflowCount == 2 after 6 events on 4-slot ring");
+            ulong canaryAfter = 0UL;
+            ReadEventPortRingBytes(owner, ovPortEp, 128UL, (byte*)&canaryAfter, 8UL);
+            Assert(canaryAfter == canary, "Overflow ring write corrupted canary past capacity");
+
+            Assert(SyscallContractCore.DispatchCapRevoke(owner, ovPortEp, 0UL, 160UL) == KernelStatus.Ok, "Close overflow port endpoint failed");
+            Assert(SyscallContractCore.DispatchCapRevoke(owner, portEp, 0UL, 161UL) == KernelStatus.Ok, "Close main port endpoint failed");
+
+            TaskControlBlock* raceTask = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(raceTask != null, "Race task create failed");
+            Assert(VmoStore.Create(raceTask, 2UL * PageTables.Page4K, 0, out ulong raceRing) == KernelStatus.Ok, "Race ring create failed");
+            Assert(VmoStore.Create(raceTask, PageTables.Page4K, 0, out ulong raceSmallVmo) == KernelStatus.Ok, "Race channel VMO create failed");
+            Assert(ChannelStore.CreateChannel(raceTask, raceRing, 256u, out ulong racePortEp, out _) == KernelStatus.Ok, "Race port create failed");
+            Thread[] workers = new Thread[4];
+            Exception raceError = null;
+            int okOps = 0;
+            for (int w = 0; w < workers.Length; w++)
+            {
+                int workerId = w;
+                workers[w] = new Thread(() =>
+                {
+                    try
+                    {
+                        for (int iter = 0; iter < 150; iter++)
+                        {
+                            if (ChannelStore.CreateChannel(raceTask, raceSmallVmo, 16u, out ulong cA, out ulong cB) != KernelStatus.Ok)
+                            {
+                                continue;
+                            }
+                            _ = EventPortStore.DispatchPortControl(raceTask, racePortEp, cA, 0UL, WaitMode.PortBind, ((ulong)(uint)workerId << 32) | (uint)iter, 0UL, 200UL + (uint)iter);
+                            _ = ChannelStore.Signal(raceTask, cB, 300UL + (uint)iter);
+                            if ((iter & 1) == 0)
+                            {
+                                _ = EventPortStore.DispatchPortControl(raceTask, racePortEp, cA, 0UL, WaitMode.PortUnbind, 0UL, 0UL, 400UL + (uint)iter);
+                            }
+                            _ = SyscallContractCore.DispatchCapRevoke(raceTask, cA, 0UL, 500UL + (uint)iter);
+                            _ = SyscallContractCore.DispatchCapRevoke(raceTask, cB, 0UL, 501UL + (uint)iter);
+                            Interlocked.Increment(ref okOps);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        raceError = ex;
+                    }
+                });
+                workers[w].Start();
+            }
+            for (int w = 0; w < workers.Length; w++)
+            {
+                workers[w].Join();
+            }
+            Assert(raceError == null, $"EventPort concurrent stress threw: {raceError?.Message}");
+            Assert(okOps >= 100, $"EventPort concurrent stress executed too few iterations: {okOps}");
+
+            AuditReport epAudit = KernelAudit.VerifyAll();
+            Assert(epAudit.Passed && epAudit.FrameAccountingDelta == 0UL && epAudit.HandleIntegrityViolations == 0UL,
+                $"EventPort audit failed: delta={epAudit.FrameAccountingDelta} handles={epAudit.HandleIntegrityViolations}");
+
+            TaskManager.DestroyHostTask(raceTask);
+            TaskManager.DestroyHostTask(peerTask);
+            TaskManager.DestroyHostTask(owner);
+            IommuDomainStore.ResetAllForTests();
+            Assert(PhysicalAllocator.FreeFrameCount == baseline,
+                $"EventPort lifecycle leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Pops one <see cref="EventPortPacket"/> from an Event Port channel endpoint's ring VMO during host tests.</summary>
+        /// <param name="task">Task owning <paramref name="portEp"/>.</param>
+        /// <param name="portEp">Event Port channel endpoint handle.</param>
+        /// <param name="userKey">Receives the packet correlation key.</param>
+        /// <param name="events">Receives the packet event flags.</param>
+        /// <returns>True when a packet was popped, or false when the ring is empty.</returns>
+        private static bool TryPopEventPortPacket(TaskControlBlock* task, ulong portEp, out ulong userKey, out uint events)
+        {
+            userKey = 0UL;
+            events = 0u;
+            uint writeSeq = 0u;
+            uint readSeq = 0u;
+            uint capMask = 0u;
+            ReadEventPortRingBytes(task, portEp, 0x00UL, (byte*)&writeSeq, 4UL);
+            ReadEventPortRingBytes(task, portEp, 0x04UL, (byte*)&readSeq, 4UL);
+            ReadEventPortRingBytes(task, portEp, 0x08UL, (byte*)&capMask, 4UL);
+            if (writeSeq == readSeq)
+            {
+                return false;
+            }
+            ulong slotOff = EventPortStore.RingHeaderBytes + ((ulong)(readSeq & capMask) * EventPortStore.PacketStride);
+            EventPortPacket pkt = default;
+            ReadEventPortRingBytes(task, portEp, slotOff, (byte*)&pkt, (ulong)sizeof(EventPortPacket));
+            uint nextRead = readSeq + 1u;
+            WriteEventPortRingBytes(task, portEp, 0x04UL, (byte*)&nextRead, 4UL);
+            userKey = pkt.UserKey;
+            events = pkt.Events;
+            return true;
+        }
+
+        /// <summary>Reads the OverflowCount header word from an Event Port ring VMO during host tests.</summary>
+        /// <param name="task">Task owning <paramref name="portEp"/>.</param>
+        /// <param name="portEp">Event Port channel endpoint handle.</param>
+        /// <returns>Current recorded ring overflow count.</returns>
+        private static uint ReadEventPortOverflowCount(TaskControlBlock* task, ulong portEp)
+        {
+            uint overflow = 0u;
+            ReadEventPortRingBytes(task, portEp, 0x0CUL, (byte*)&overflow, 4UL);
+            return overflow;
+        }
+
+        /// <summary>Reads raw bytes from an Event Port endpoint's backing ring VMO under lock ordering.</summary>
+        /// <param name="task">Task owning <paramref name="portEp"/>.</param>
+        /// <param name="portEp">Event Port channel endpoint handle.</param>
+        /// <param name="offset">Byte offset within the ring VMO.</param>
+        /// <param name="dst">Destination byte pointer.</param>
+        /// <param name="len">Number of bytes to read.</param>
+        private static void ReadEventPortRingBytes(TaskControlBlock* task, ulong portEp, ulong offset, byte* dst, ulong len)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskManager.TryResolveHandleLocked(task, portEp, ObjectKind.Channel, out CapabilitySlot* slot), "Resolve portEp for read failed");
+                uint vmoId = ChannelStore.GetEndpointPtr(slot->ObjectId)->RingVmoId;
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(VmoStore.ReadBytesByIdLocked(vmoId, offset, dst, len) == KernelStatus.Ok, "ReadEventPortRingBytes failed");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+        }
+
+        /// <summary>Writes raw bytes into an Event Port endpoint's backing ring VMO under lock ordering.</summary>
+        /// <param name="task">Task owning <paramref name="portEp"/>.</param>
+        /// <param name="portEp">Event Port channel endpoint handle.</param>
+        /// <param name="offset">Byte offset within the ring VMO.</param>
+        /// <param name="src">Source byte pointer.</param>
+        /// <param name="len">Number of bytes to write.</param>
+        private static void WriteEventPortRingBytes(TaskControlBlock* task, ulong portEp, ulong offset, byte* src, ulong len)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskManager.TryResolveHandleLocked(task, portEp, ObjectKind.Channel, out CapabilitySlot* slot), "Resolve portEp for write failed");
+                uint vmoId = ChannelStore.GetEndpointPtr(slot->ObjectId)->RingVmoId;
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(VmoStore.WriteBytesByIdLocked(vmoId, offset, src, len) == KernelStatus.Ok, "WriteEventPortRingBytes failed");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
         }
 
         /// <summary>Suite 22: Verifies ARM64 ACPI IORT parsing (ITS Group, SMMUv3, PCI Root Complex StreamID and ITS DeviceID mapping) and VMSAv8-64 SMMUv3 page-table attributes.</summary>

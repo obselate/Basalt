@@ -26,6 +26,9 @@ namespace Basalt.Kernel.Io
         /// <summary>True when hardware IOMMU page walks snoop CPU caches without requiring CLFLUSH.</summary>
         internal static bool IsPageWalkCoherent;
 
+        /// <summary>True when all active hardware IOMMU units support 2 MB Second-Level Page Table superpage leaves.</summary>
+        internal static bool SupportsSuperpage2M;
+
         /// <summary>Number of Second-Level Page Table levels (3 for 39-bit AGAW, 4 for 48-bit AGAW, 5 for 57-bit AGAW).</summary>
         internal static int SlptLevels;
 
@@ -122,6 +125,7 @@ namespace Basalt.Kernel.Io
             BackendKind = IommuBackendKind.None;
             IsHardwareActive = false;
             IsPageWalkCoherent = true;
+            SupportsSuperpage2M = false;
             SlptLevels = 4;
             AgawCode = 2;
             MaxIovaAddress = 1UL << 48;
@@ -237,18 +241,26 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Activates the IOMMU capability layer with verified DMA and interrupt remapping parameters.</summary>
-        /// <param name="kind">Active hardware backend kind (Intel VT-d or AMD-Vi).</param>
+        /// <param name="kind">Active hardware backend kind (Intel VT-d, AMD-Vi, or ARM SMMUv3).</param>
         /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit, 5 for 57-bit).</param>
         /// <param name="agawCode">VT-d Context Entry AW code (1, 2, or 3).</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
         /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix widths, or 0 for default.</param>
-        internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent, ulong maxIovaOverride = 0UL)
+        /// <param name="supportsSuperpage2M">True when every active IOMMU unit supports verified 2 MB SLPT superpage leaves.</param>
+        internal static void ActivateHardware(
+            IommuBackendKind kind,
+            int slptLevels,
+            byte agawCode,
+            bool coherent,
+            ulong maxIovaOverride = 0UL,
+            bool supportsSuperpage2M = true)
         {
             BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi || kind == IommuBackendKind.ArmSmmuV3)
                 ? kind
                 : IommuBackendKind.None;
             IsHardwareActive = BackendKind != IommuBackendKind.None;
             IsPageWalkCoherent = coherent;
+            SupportsSuperpage2M = IsHardwareActive && supportsSuperpage2M;
             SlptLevels = slptLevels == 3 ? 3 : (slptLevels == 5 ? 5 : 4);
             AgawCode = agawCode;
             MaxIovaAddress = maxIovaOverride != 0UL
@@ -281,6 +293,8 @@ namespace Basalt.Kernel.Io
                     slot->Quarantined = 0;
                     slot->PermanentlyQuarantined = 0;
                     slot->SlptRootPhys = 0;
+                    slot->SlptFrameCount = 0;
+                    slot->SlptQuotaGroupId = 0;
                     slot->RmrrSlptRootPhys = 0;
                     for (int b = 0; b < 6; b++)
                     {
@@ -761,12 +775,10 @@ namespace Basalt.Kernel.Io
             {
                 return FinishUnbindWithLeafReclaimLocked(dev, match, vmoId, iova, unbindPages);
             }
+            bool touched2M = false;
             if (dev->SlptRootPhys != 0)
             {
-                for (uint p = 0; p < unbindPages; p++)
-                {
-                    UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
-                }
+                UnmapSlptRange(dev->SlptRootPhys, iova, unbindPages, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out touched2M);
             }
             match->Active = 0;
             VmoStore.OnDmaUnboundLocked(vmoId);
@@ -775,7 +787,10 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount--;
             }
 
-            if (!KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true))
+            bool synced = touched2M
+                ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
+                : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
+            if (!synced)
             {
                 QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
                 return KernelStatus.HardwareError;
@@ -799,10 +814,7 @@ namespace Basalt.Kernel.Io
             uint unbindPages)
         {
             ulong* unlinkedSlpt = stackalloc ulong[16];
-            for (uint p = 0; p < unbindPages; p++)
-            {
-                UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
-            }
+            UnmapSlptRange(dev->SlptRootPhys, iova, unbindPages, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out bool touched2M);
             uint unlinkedSlptCount = UnlinkEmptySlptLeafTablesInRange(
                 dev->SlptRootPhys,
                 iova,
@@ -817,18 +829,22 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount--;
             }
 
-            if (!KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true))
+            bool synced = (touched2M || unlinkedSlptCount > 0u)
+                ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
+                : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
+            if (!synced)
             {
                 for (uint f = 0; f < unlinkedSlptCount; f++)
                 {
                     QuarantineFrameInternal(unlinkedSlpt[f], alreadyCountedInAllocated: true);
+                    TaskQuotaStore.RecordQuarantinedFramesLocked(dev->SlptQuotaGroupId, 1UL);
                 }
                 QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
                 return KernelStatus.HardwareError;
             }
             for (uint f = 0; f < unlinkedSlptCount; f++)
             {
-                FreeSlptFrame(unlinkedSlpt[f]);
+                FreeSlptFrame(unlinkedSlpt[f], dev->SlptQuotaGroupId);
             }
             return KernelStatus.Ok;
         }
@@ -844,9 +860,12 @@ namespace Basalt.Kernel.Io
             SyncDeviceMsixStateLocked(dev, enable: false);
             if (dev->BoundVmoCount == 0 && dev->SlptRootPhys != 0)
             {
-                QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                uint slptQg = dev->SlptQuotaGroupId;
+                QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 dev->SlptRootPhys = 0;
                 dev->SlptFrameCount = 0;
+                dev->SlptQuotaGroupId = 0;
+                TaskQuotaStore.ReleaseReferenceLocked(slptQg);
             }
             dev->Quarantined = 1u;
             dev->PermanentlyQuarantined = 1u;
@@ -958,42 +977,93 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.OutOfMemory;
             }
 
+            if (dev->SlptRootPhys != 0 && dev->BoundVmoCount == 0 && dev->SlptQuotaGroupId != caller->QuotaGroupId)
+            {
+                ulong warmFrames = 1UL + dev->SlptFrameCount;
+                uint newQg = caller->QuotaGroupId;
+                uint oldQg = dev->SlptQuotaGroupId;
+                if (newQg != 0u)
+                {
+                    if (!TaskQuotaStore.AddReferenceLocked(newQg))
+                    {
+                        return KernelStatus.OutOfMemory;
+                    }
+                    if (!TaskQuotaStore.TryChargeFramesLocked(newQg, warmFrames))
+                    {
+                        TaskQuotaStore.ReleaseReferenceLocked(newQg);
+                        return KernelStatus.OutOfMemory;
+                    }
+                }
+                if (oldQg != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(oldQg, warmFrames);
+                    TaskQuotaStore.ReleaseReferenceLocked(oldQg);
+                }
+                dev->SlptQuotaGroupId = newQg;
+            }
+
             bool createdRoot = false;
             if (dev->SlptRootPhys == 0)
             {
-                ulong rootPhys = AllocSlptFrame();
-                if (rootPhys == 0)
+                uint slptQg = caller->QuotaGroupId;
+                if (!TaskQuotaStore.AddReferenceLocked(slptQg))
                 {
                     return KernelStatus.OutOfMemory;
                 }
-                if (dev->HasRmrr != 0 && !SeedActiveSlptRmrrMappings(dev, rootPhys))
+                ulong rootPhys = AllocSlptFrame(slptQg);
+                if (rootPhys == 0)
                 {
-                    DestroySlptTree(rootPhys, SlptLevels);
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;
                 dev->SlptFrameCount = 0u;
+                dev->SlptQuotaGroupId = slptQg;
+                if (dev->HasRmrr != 0 && !SeedActiveSlptRmrrMappings(dev, rootPhys, slptQg))
+                {
+                    DestroySlptTree(rootPhys, SlptLevels, slptQg);
+                    dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0u;
+                    dev->SlptQuotaGroupId = 0u;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    return KernelStatus.OutOfMemory;
+                }
                 createdRoot = true;
             }
 
-            for (uint p = 0; p < vmo->PageCount; p++)
+            uint p = 0u;
+            while (p < vmo->PageCount)
             {
-                ulong framePhys = VmoStore.GetBackingFramePhys(vmo, p);
                 ulong pageIova = iova + ((ulong)p * PageTables.Page4K);
-                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount))
+                if (SupportsSuperpage2M &&
+                    (pageIova & (PageTables.Page2M - 1UL)) == 0UL &&
+                    (vmo->PageCount - p) >= 512u &&
+                    TryVerifyContiguous2MRun(vmo, p, out ulong basePhys2M) &&
+                    MapSlpt2M(dev->SlptRootPhys, pageIova, basePhys2M, rights, &dev->SlptFrameCount, quotaGroupId: dev->SlptQuotaGroupId))
                 {
-                    for (uint k = 0; k < p; k++)
+                    p += 512u;
+                    continue;
+                }
+
+                ulong framePhys = VmoStore.GetBackingFramePhys(vmo, p);
+                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount, isDeviceMmio: false, quotaGroupId: dev->SlptQuotaGroupId))
+                {
+                    if (p > 0u)
                     {
-                        UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)k * PageTables.Page4K));
+                        UnmapSlptRange(dev->SlptRootPhys, iova, p, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
                     }
                     if (createdRoot)
                     {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        uint slptQg = dev->SlptQuotaGroupId;
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         dev->SlptRootPhys = 0;
                         dev->SlptFrameCount = 0u;
+                        dev->SlptQuotaGroupId = 0u;
+                        TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
                     return KernelStatus.OutOfMemory;
                 }
+                p++;
             }
 
             DmaBindingEntry* binding = GetBindingPtr(freeBindIdx);
@@ -1016,18 +1086,18 @@ namespace Basalt.Kernel.Io
                 VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
-                for (uint p = 0; p < vmo->PageCount; p++)
-                {
-                    UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
-                }
+                UnmapSlptRange(dev->SlptRootPhys, iova, vmo->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
                 binding->Active = 0;
                 VmoStore.OnDmaUnboundLocked(vmoId);
                 dev->BoundVmoCount--;
                 if (createdRoot && dev->SlptRootPhys != 0)
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    uint slptQg = dev->SlptQuotaGroupId;
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0u;
+                    dev->SlptQuotaGroupId = 0u;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
@@ -1152,7 +1222,8 @@ namespace Basalt.Kernel.Io
                         writable: true,
                         flushLocalTlb: false,
                         mutationEpoch: &caller->Pml4MutationEpoch,
-                        userTableFrameCount: &caller->UserTableFrameCount))
+                        userTableFrameCount: &caller->UserTableFrameCount,
+                        quotaGroupId: caller->QuotaGroupId))
                     {
                         UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
                         return KernelStatus.OutOfMemory;
@@ -1167,8 +1238,8 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
                 bool mappedPage = useWriteCombining
-                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
-                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount, quotaGroupId: caller->QuotaGroupId)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount, quotaGroupId: caller->QuotaGroupId);
                 if (!mappedPage)
                 {
                     UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
@@ -1296,13 +1367,55 @@ namespace Basalt.Kernel.Io
             }
         }
 
+        /// <summary>Verifies that 512 consecutive 4 KB pages in <paramref name="vmo"/> starting at <paramref name="startPage"/> form a single 2 MB-aligned contiguous physical run.</summary>
+        /// <param name="vmo">Active RAM-backed VMO descriptor.</param>
+        /// <param name="startPage">Zero-based starting page index inside <paramref name="vmo"/>.</param>
+        /// <param name="basePhys">Receives the 2 MB-aligned physical base address when contiguous.</param>
+        /// <returns>True only when all 512 pages are physically contiguous and 2 MB-aligned within <paramref name="vmo"/>.</returns>
+        private static bool TryVerifyContiguous2MRun(VmoObject* vmo, uint startPage, out ulong basePhys)
+        {
+            basePhys = 0UL;
+            if (vmo == null || startPage > vmo->PageCount || (vmo->PageCount - startPage) < 512u)
+            {
+                return false;
+            }
+            ulong first = VmoStore.GetBackingFramePhys(vmo, startPage);
+            if (first == 0UL || (first & (PageTables.Page2M - 1UL)) != 0UL)
+            {
+                return false;
+            }
+            for (uint k = 1u; k < 512u; k++)
+            {
+                if (VmoStore.GetBackingFramePhys(vmo, startPage + k) != first + ((ulong)k * PageTables.Page4K))
+                {
+                    return false;
+                }
+            }
+            basePhys = first;
+            return true;
+        }
+
         /// <summary>Unbinds all IOMMU DMA mappings referencing <paramref name="vmoId"/> and confirms synchronous IOTLB invalidation BEFORE frame release.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier being revoked or destroyed.</param>
         /// <param name="derivedOnly">True on VmoRevoke (unbinding derived DMA grants only), or false on VMO destruction.</param>
         /// <returns>True when every touched hardware IOMMU unit confirmed invalidation, or false if any timeout occurred.</returns>
         internal static bool UnbindVmoDmaLocked(uint vmoId, bool derivedOnly)
         {
-            ulong touchedDeviceMask = 0UL;
+            return UnbindVmoDmaLocked(vmoId, derivedOnly, allowDeferredFlush: false, out _);
+        }
+
+        /// <summary>Unbinds all IOMMU DMA mappings referencing <paramref name="vmoId"/>, optionally deferring IOTLB flush into the 256-frame holding pen strictly for destroyed zero-handle VMOs.</summary>
+        /// <param name="vmoId">Zero-based VMO descriptor identifier being revoked or destroyed.</param>
+        /// <param name="derivedOnly">True on CapRevoke (always 100% synchronous), or false on VMO destruction.</param>
+        /// <param name="allowDeferredFlush">True only when destroying a zero-handle VMO eligible for bounded 256-frame holding-pen batching.</param>
+        /// <param name="deferredDeviceId">Receives the dirty one-based device identifier when caller must enqueue backing frames into the holding pen, or 0 when flushed synchronously.</param>
+        /// <returns>True when hardware invalidation succeeded or was safely queued in the holding pen, or false if any synchronous invalidation timed out.</returns>
+        internal static bool UnbindVmoDmaLocked(uint vmoId, bool derivedOnly, bool allowDeferredFlush, out uint deferredDeviceId)
+        {
+            deferredDeviceId = 0u;
+            uint* touchedIds = stackalloc uint[(int)MaxPendingFlushDevices];
+            uint touchedCount = 0u;
+            bool touchedOverflow = false;
             for (int i = 0; i < MaxDmaBindings; i++)
             {
                 DmaBindingEntry* b = GetBindingPtr(i);
@@ -1318,34 +1431,87 @@ namespace Basalt.Kernel.Io
                 DeviceDescriptor* dev = GetDevicePtr(b->DeviceId);
                 if (dev != null && dev->Active != 0 && dev->SlptRootPhys != 0)
                 {
-                    for (uint p = 0; p < b->PageCount; p++)
-                    {
-                        UnmapSlpt4K(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K));
-                    }
+                    UnmapSlptRange(dev->SlptRootPhys, b->IovaBase, b->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
                     if (dev->BoundVmoCount > 0)
                     {
                         dev->BoundVmoCount--;
                     }
-                    touchedDeviceMask |= 1UL << (int)(b->DeviceId - 1u);
+                    bool recorded = false;
+                    for (uint t = 0; t < touchedCount; t++)
+                    {
+                        if (touchedIds[t] == b->DeviceId)
+                        {
+                            recorded = true;
+                            break;
+                        }
+                    }
+                    if (!recorded)
+                    {
+                        if (touchedCount < MaxPendingFlushDevices)
+                        {
+                            touchedIds[touchedCount++] = b->DeviceId;
+                        }
+                        else
+                        {
+                            touchedOverflow = true;
+                        }
+                    }
                 }
                 b->Active = 0;
                 VmoStore.OnDmaUnboundLocked(vmoId);
             }
 
-            if (touchedDeviceMask == 0UL)
+            if (touchedCount == 0u && !touchedOverflow)
             {
                 return true;
             }
 
-            bool allConfirmed = true;
-            for (uint id = 1u; id <= MaxDevices; id++)
+            if (!derivedOnly && allowDeferredFlush && touchedCount == 1u && !touchedOverflow)
             {
-                if ((touchedDeviceMask & (1UL << (int)(id - 1u))) == 0UL)
+                uint singleDevId = touchedIds[0];
+                DeviceDescriptor* singleDev = GetDevicePtr(singleDevId);
+                VmoObject* vmo = VmoStore.GetVmoPtr(vmoId);
+                if (singleDev != null &&
+                    singleDev->Active != 0 &&
+                    singleDev->SlptRootPhys != 0UL &&
+                    singleDev->BoundVmoCount > 0u &&
+                    vmo != null &&
+                    vmo->Active != 0 &&
+                    vmo->PageCount > 0u &&
+                    vmo->PageCount <= MaxPendingFlushFrames)
                 {
-                    continue;
+                    if (!CanAcceptPendingFlushLocked(vmo->PageCount, singleDevId))
+                    {
+                        _ = DrainPendingDestroyedVmoFlushesLocked();
+                    }
+                    if (singleDev->Active != 0 &&
+                        singleDev->Quarantined == 0u &&
+                        singleDev->PermanentlyQuarantined == 0u &&
+                        singleDev->SlptRootPhys != 0UL &&
+                        CanAcceptPendingFlushLocked(vmo->PageCount, singleDevId) &&
+                        RecordPendingFlushDirtyDeviceLocked(singleDevId))
+                    {
+                        deferredDeviceId = singleDevId;
+                        return true;
+                    }
                 }
+            }
+
+            bool allConfirmed = true;
+            if (PendingFlushFrameCount > 0u)
+            {
+                if (!DrainPendingDestroyedVmoFlushesLocked())
+                {
+                    allConfirmed = false;
+                }
+            }
+
+            uint scanLimit = touchedOverflow ? (uint)MaxDevices : touchedCount;
+            for (uint idx = 0u; idx < scanLimit; idx++)
+            {
+                uint id = touchedOverflow ? (idx + 1u) : touchedIds[idx];
                 DeviceDescriptor* dev = GetDevicePtr(id);
-                if (dev == null || dev->Active == 0)
+                if (dev == null || dev->Active == 0 || (touchedOverflow && dev->SlptRootPhys == 0UL))
                 {
                     continue;
                 }
@@ -1356,16 +1522,19 @@ namespace Basalt.Kernel.Io
                     synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                     if (dev->SlptRootPhys != 0)
                     {
+                        uint slptQg = dev->SlptQuotaGroupId;
                         if (synced)
                         {
-                            DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                            DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         }
                         else
                         {
-                            QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                            QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         }
                         dev->SlptRootPhys = 0;
                         dev->SlptFrameCount = 0;
+                        dev->SlptQuotaGroupId = 0;
+                        TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
                 }
                 else
@@ -1391,6 +1560,10 @@ namespace Basalt.Kernel.Io
         internal static bool OnTaskDestroyedLocked(uint taskId)
         {
             bool allSynced = true;
+            if (PendingFlushFrameCount > 0u && !DrainPendingDestroyedVmoFlushesLocked())
+            {
+                allSynced = false;
+            }
             TaskControlBlock* task = TaskManager.GetTaskById(taskId);
             for (uint id = 1u; id <= MaxDevices; id++)
             {
@@ -1514,6 +1687,10 @@ namespace Basalt.Kernel.Io
             ownerTaskId = dev->OwnerTaskId;
             TaskControlBlock* owner = TaskManager.GetTaskById(ownerTaskId);
             ownerTaskGen = owner != null ? owner->ObjectGeneration : 0u;
+            if (PendingFlushFrameCount > 0u)
+            {
+                _ = DrainPendingDestroyedVmoFlushesLocked();
+            }
             dev->Quarantined = 1u;
             dev->CachedCommandState = 0;
             SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
@@ -1534,9 +1711,12 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount = 0;
                 if (dev->SlptRootPhys != 0)
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    uint slptQg = dev->SlptQuotaGroupId;
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0;
+                    dev->SlptQuotaGroupId = 0;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
             }
             return true;
@@ -1547,6 +1727,10 @@ namespace Basalt.Kernel.Io
         /// <returns>Count of active DMA bindings revoked synchronously across all owned devices.</returns>
         internal static uint RevokeTaskDmaOnFreezeLocked(uint taskId)
         {
+            if (PendingFlushFrameCount > 0u)
+            {
+                _ = DrainPendingDestroyedVmoFlushesLocked();
+            }
             uint revokedBindings = 0;
             for (uint id = 1u; id <= MaxDevices; id++)
             {
@@ -1562,6 +1746,7 @@ namespace Basalt.Kernel.Io
 
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
+                QuiesceDeviceWithFlrLocked(dev);
                 bool synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
 
                 for (int i = 0; i < MaxDmaBindings; i++)
@@ -1587,19 +1772,50 @@ namespace Basalt.Kernel.Io
 
                 if (dev->SlptRootPhys != 0)
                 {
+                    uint slptQg = dev->SlptQuotaGroupId;
                     if (synced)
                     {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     }
                     else
                     {
-                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     }
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0;
+                    dev->SlptQuotaGroupId = 0;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
             }
             return revokedBindings;
+        }
+
+        /// <summary>Executes PCIe Function Level Reset on <paramref name="dev"/> when supported without RMRR continuity and clears cached MSI-X table state.</summary>
+        /// <param name="dev">Target device descriptor being quiesced prior to IOMMU domain teardown.</param>
+        private static void QuiesceDeviceWithFlrLocked(DeviceDescriptor* dev)
+        {
+            if (dev == null || dev->HasPcieFlr == 0 || dev->HasRmrr != 0 || dev->EcamPhys == 0UL)
+            {
+                return;
+            }
+            _ = PciConfig.PerformFunctionLevelReset(dev);
+            uint devId = dev->DomainId;
+            ulong barStart = 0UL;
+            ulong barEnd = 0UL;
+            if (dev->MsixCapOffset != 0 && dev->MsixTableBir < 6)
+            {
+                barStart = dev->BarBasePhys[dev->MsixTableBir];
+                barEnd = barStart + dev->BarByteSize[dev->MsixTableBir];
+            }
+            for (uint q = 1u; q <= (uint)MaxIrqEvents; q++)
+            {
+                IrqEventEntry* ev = GetIrqEventPtr(q);
+                if (ev != null && (ev->DeviceId == devId || (barStart != 0UL && ev->LastMsixEntryPhys >= barStart && ev->LastMsixEntryPhys < barEnd)))
+                {
+                    ev->LastMsixEntryPhys = 0UL;
+                    ev->MsixUnmasked = 0;
+                }
+            }
         }
 
         /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict HW-01 teardown ordering.</summary>
@@ -1611,6 +1827,11 @@ namespace Basalt.Kernel.Io
         private static bool ReleaseDeviceInternalLocked(TaskControlBlock* owner, DeviceDescriptor* dev, bool quarantine, bool releaseAuthority)
         {
             uint devId = dev->DomainId;
+            bool allSynced = true;
+            if (PendingFlushFrameCount > 0u && !DrainPendingDestroyedVmoFlushesLocked())
+            {
+                allSynced = false;
+            }
             SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
             if (quarantine || releaseAuthority)
             {
@@ -1618,7 +1839,6 @@ namespace Basalt.Kernel.Io
             }
 
             bool hadBindings = dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0;
-            bool allSynced = true;
 
             if (dev->ActiveIrqCount != 0)
             {
@@ -1646,6 +1866,7 @@ namespace Basalt.Kernel.Io
             bool domainSynced = true;
             if (IsHardwareActive && hadBindings)
             {
+                QuiesceDeviceWithFlrLocked(dev);
                 domainSynced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                 if (!domainSynced)
                 {
@@ -1670,16 +1891,19 @@ namespace Basalt.Kernel.Io
 
             if (dev->SlptRootPhys != 0)
             {
+                uint slptQg = dev->SlptQuotaGroupId;
                 if (domainSynced)
                 {
-                    DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 }
                 else
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 }
                 dev->SlptRootPhys = 0;
                 dev->SlptFrameCount = 0;
+                dev->SlptQuotaGroupId = 0;
+                TaskQuotaStore.ReleaseReferenceLocked(slptQg);
             }
 
             bool unmappedAnyBar = false;

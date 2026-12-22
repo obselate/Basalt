@@ -53,6 +53,10 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
 
+        /// <summary>Non-zero when a timer or reschedule interrupt arrived while this processor was in EL1 and must preempt before returning to EL0.</summary>
+        [FieldOffset(0x49)]
+        internal byte ReschedPending;
+
         /// <summary>Cumulative count of ARM Generic Timer interrupts handled on this core.</summary>
         [FieldOffset(0x50)]
         internal ulong TimerIrqCount;
@@ -197,8 +201,17 @@ namespace Basalt.Kernel.Arch
                 return false;
             }
             ulong ledgerPhys = PhysicalAllocator.AllocZeroContiguous4K(ledgerPages);
-            if (ledgerPhys == 0UL)
+            if (ledgerPhys == 0UL ||
+                !ContextTagCache.EnsureCapacityForCpus(totalCpuCount) ||
+                !PhysicalAllocator.EnsureMagazinesForCpus(totalCpuCount))
             {
+                if (ledgerPhys != 0UL)
+                {
+                    for (uint p = 0; p < ledgerPages; p++)
+                    {
+                        PhysicalAllocator.FreeFrame4K(ledgerPhys + ((ulong)p * PageTables.Page4K));
+                    }
+                }
                 for (uint p = 0; p < slotsPages; p++)
                 {
                     PhysicalAllocator.FreeFrame4K(slotsPhys + ((ulong)p * PageTables.Page4K));

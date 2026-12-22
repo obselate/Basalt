@@ -39,6 +39,9 @@ namespace Basalt.Kernel
 
         /// <summary>Non-zero when read-only hardware compatibility profile (profile=hwcheck) is active.</summary>
         internal byte HardwareCompat;
+
+        /// <summary>KPTI policy override: 0 for automatic CPUID RDCL_NO detection, 1 to force KPTI enabled on x86_64.</summary>
+        internal byte ForceKpti;
     }
 
     /// <summary>Parses ASCII and UTF-16 key-value boot configuration text without heap allocations.</summary>
@@ -62,7 +65,8 @@ namespace Basalt.Kernel
                 AutoHalt = 0,
                 AutoHaltExplicit = 0,
                 Source = BootConfigSource.Default,
-                HardwareCompat = 0
+                HardwareCompat = 0,
+                ForceKpti = 0
             };
         }
 
@@ -382,6 +386,16 @@ namespace Basalt.Kernel
                     config.Profile = 7u;
                     return true;
                 }
+                if (EqualsIgnoreCase(val, valLen, "quota-fairness"))
+                {
+                    config.Profile = 8u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "adversarial-r0"))
+                {
+                    config.Profile = 9u;
+                    return true;
+                }
                 if (EqualsIgnoreCase(val, valLen, "all-checks"))
                 {
                     config.Profile = 99u;
@@ -411,6 +425,21 @@ namespace Basalt.Kernel
                 {
                     config.AutoHalt = haltVal == 0UL ? (byte)0 : (haltVal == 2UL ? (byte)2 : (byte)1);
                     config.AutoHaltExplicit = 1;
+                    return true;
+                }
+                return false;
+            }
+
+            if (EqualsIgnoreCase(key, keyLen, "kpti"))
+            {
+                if (EqualsIgnoreCase(val, valLen, "on") || EqualsIgnoreCase(val, valLen, "1"))
+                {
+                    config.ForceKpti = 1;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "auto") || EqualsIgnoreCase(val, valLen, "0"))
+                {
+                    config.ForceKpti = 0;
                     return true;
                 }
                 return false;

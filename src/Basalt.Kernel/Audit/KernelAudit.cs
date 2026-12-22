@@ -71,11 +71,12 @@ namespace Basalt.Kernel.Audit
                 sizeof(FrozenTaskSnapshot) != 192 ||
                 sizeof(BasaltBootInfoHeader) != 128 ||
                 sizeof(BasaltBootDeviceEntry) != 128 ||
-                sizeof(BasaltBootImageEntry) != 32)
+                sizeof(BasaltBootImageEntry) != 32 ||
+                sizeof(BasaltBootPlatformExt) != 128)
             {
                 return false;
             }
-            if (sizeof(TaskHandleTable) == 0 || sizeof(HandleDirEntry) != 16 || sizeof(ChannelEndpoint) != 128)
+            if (sizeof(TaskHandleTable) == 0 || sizeof(HandleDirEntry) != 16 || sizeof(ChannelEndpoint) != 128 || sizeof(EventPortPacket) != 16 || sizeof(PortBinding) != 64)
             {
                 return false;
             }
@@ -84,6 +85,14 @@ namespace Basalt.Kernel.Audit
                 return false;
             }
             if (sizeof(CoreRunQueue) != 64 || sizeof(RunQueueNode) != 16)
+            {
+                return false;
+            }
+            if (sizeof(FrameMagazine) != 576 || sizeof(ShardedLockSlot) != 64)
+            {
+                return false;
+            }
+            if (sizeof(TaskQuotaGroup) != 64 || sizeof(TaskQuotaAuditSlot) != 32)
             {
                 return false;
             }
@@ -205,7 +214,6 @@ namespace Basalt.Kernel.Audit
             AuditReport report = default;
             report.TotalFrames = PhysicalAllocator.TotalFrameCount;
             report.FreeReported = PhysicalAllocator.FreeFrameCount;
-            report.FreeBitmapPopcount = PhysicalAllocator.CountBitmapFreeFramesLocked();
             report.KernelTableFrames = PageTables.KernelTableFrameCount;
             report.CpuFrames = KernelPlatform.GetCpuLocalFrameCount();
             report.ThreadFrames = TaskManager.CountActiveThreadFramesLocked();
@@ -230,6 +238,12 @@ namespace Basalt.Kernel.Audit
                     seenWords[i] = 0;
                 }
 
+                report.FreeBitmapPopcount = PhysicalAllocator.AuditAndCountFreeFramesLocked(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
+
                 if (PageTables.Pml4Physical != 0)
                 {
                     report.RwxViolations += PageTables.AuditWxRecursive(PageTables.Pml4Physical, 4, out _);
@@ -242,6 +256,19 @@ namespace Basalt.Kernel.Audit
                         freeWords,
                         usedWords,
                         ref report.HandleIntegrityViolations);
+                    if (PageTables.KptiPml4Physical != 0UL)
+                    {
+                        report.RwxViolations += PageTables.AuditWxRecursive(PageTables.KptiPml4Physical, 4, out _);
+                        report.SupervisorBoundaryViolations += PageTables.AuditKptiTemplate();
+                        walkedKernelTables += WalkTableUniqueFrames(
+                            PageTables.KptiPml4Physical,
+                            4,
+                            userHalfOnly: false,
+                            seenWords,
+                            freeWords,
+                            usedWords,
+                            ref report.HandleIntegrityViolations);
+                    }
                     if (walkedKernelTables != report.KernelTableFrames)
                     {
                         report.HandleIntegrityViolations++;
@@ -282,6 +309,17 @@ namespace Basalt.Kernel.Audit
                             usedWords,
                             ref report.HandleIntegrityViolations);
                         report.TaskFrames += userTables;
+                        if (PageTables.KptiEnabled)
+                        {
+                            report.TaskFrames++;
+                            MarkUniqueOwnedFrame(
+                                task->Pml4Physical + PageTables.Page4K,
+                                seenWords,
+                                freeWords,
+                                usedWords,
+                                ref report.HandleIntegrityViolations);
+                            report.SupervisorBoundaryViolations += PageTables.AuditKptiUserRoot(task->Pml4Physical);
+                        }
                         report.RwxViolations += PageTables.AuditTaskUserWx(task->Pml4Physical);
                         report.SupervisorBoundaryViolations += PageTables.AuditSupervisorBoundary(task->Pml4Physical);
                     }
@@ -405,6 +443,11 @@ namespace Basalt.Kernel.Audit
                     walkedIommu++;
                 }
                 walkedIommu += IommuDomainStore.WalkQuarantinedUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
+                walkedIommu += IommuDomainStore.WalkPendingFlushUniqueFrames(
                     seenWords,
                     freeWords,
                     usedWords,
@@ -544,6 +587,8 @@ namespace Basalt.Kernel.Audit
                     }
                     report.VmoFrames += walkedVmoMeta;
                 }
+
+                report.HandleIntegrityViolations += TaskQuotaStore.AuditLocked();
             }
 
             ulong accounted = report.FreeBitmapPopcount

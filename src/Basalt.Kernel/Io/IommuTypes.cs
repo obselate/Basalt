@@ -68,11 +68,14 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero when this endpoint's AMD-Vi DTE currently links <see cref="AmdIntTabPhys"/>.</summary>
         internal byte AmdIntTabLinked;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte PadAmd0;
+        /// <summary>Bitmask of PCI BARs 0..5 implemented as 64-bit Memory BAR decoders.</summary>
+        internal byte Bar64BitMask;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort PadAmd1;
+        /// <summary>PCI capability offset of the PCI Express capability structure, or 0 if absent.</summary>
+        internal byte PcieCapOffset;
+
+        /// <summary>Non-zero when PCI Express Device Capabilities advertises Function Level Reset support.</summary>
+        internal byte HasPcieFlr;
 
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;
@@ -122,6 +125,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of non-root SLPT intermediate and leaf table frames currently allocated for this device.</summary>
         internal uint SlptFrameCount;
 
+        /// <summary>One-based <see cref="Tasks.TaskQuotaGroup"/> identifier charged for this device's active SLPT frames, or 0 if unconstrained.</summary>
+        internal uint SlptQuotaGroupId;
+
         /// <summary>4 KB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
 
@@ -142,6 +148,30 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5.</summary>
         internal fixed ulong BarMappedBytes[6];
+
+        /// <summary>Bitmask of discovered VirtIO PCIe capabilities (bit 0 common, bit 1 notify, bit 2 device config).</summary>
+        internal byte VirtioCapFlags;
+
+        /// <summary>PCI BAR index hosting the VirtIO common configuration structure, or 0xFF if absent.</summary>
+        internal byte VirtioCommonBar;
+
+        /// <summary>PCI BAR index hosting the VirtIO queue notification structure, or 0xFF if absent.</summary>
+        internal byte VirtioNotifyBar;
+
+        /// <summary>PCI BAR index hosting the VirtIO device-specific configuration structure, or 0xFF if absent.</summary>
+        internal byte VirtioDeviceCfgBar;
+
+        /// <summary>Byte offset of the VirtIO common configuration structure within <see cref="VirtioCommonBar"/>.</summary>
+        internal uint VirtioCommonOffset;
+
+        /// <summary>Byte offset of the VirtIO notification region within <see cref="VirtioNotifyBar"/>.</summary>
+        internal uint VirtioNotifyOffset;
+
+        /// <summary>Stride multiplier in bytes applied to VirtIO queue notify_off indices.</summary>
+        internal uint VirtioNotifyMultiplier;
+
+        /// <summary>Byte offset of the VirtIO device configuration region within <see cref="VirtioDeviceCfgBar"/>.</summary>
+        internal uint VirtioDeviceCfgOffset;
     }
 
     /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain.</summary>

@@ -31,6 +31,198 @@ public shared class Curve25519AndEd25519 {
     /// True once curve constants have been initialized.
     private var _constReady bool = false
 
+    /// Reusable 31-limb accumulator for field multiplication.
+    private var _mulT[]int64 = [31]int64{}
+
+    /// Reusable 16-limb reduction workspace M for field packing.
+    private var _packM[]int64 = [16]int64{}
+
+    /// Reusable 16-limb reduction workspace T for field packing.
+    private var _packT[]int64 = [16]int64{}
+
+    /// Reusable 32-byte parity packing workspace.
+    private var _parD[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte first operand workspace for field inequality checks.
+    private var _neqC[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte second operand workspace for field inequality checks.
+    private var _neqD[]uint8 = [32]uint8{}
+
+    /// Reusable 16-limb accumulator for field inversion.
+    private var _invC[]int64 = [16]int64{}
+
+    /// Reusable 16-limb accumulator for 2^252 - 3 exponentiation.
+    private var _powC[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register A.
+    private var _paA[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register B.
+    private var _paB[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register C.
+    private var _paC[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register D.
+    private var _paD[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register E.
+    private var _paE[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register F.
+    private var _paF[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register G.
+    private var _paG[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register H.
+    private var _paH[]int64 = [16]int64{}
+
+    /// Reusable 16-limb point-addition scratch register T.
+    private var _paT[]int64 = [16]int64{}
+
+    /// Reusable 16-limb scalar-multiplication point X workspace.
+    private var _smAx[]int64 = [16]int64{}
+
+    /// Reusable 16-limb scalar-multiplication point Y workspace.
+    private var _smAy[]int64 = [16]int64{}
+
+    /// Reusable 16-limb scalar-multiplication point Z workspace.
+    private var _smAz[]int64 = [16]int64{}
+
+    /// Reusable 16-limb scalar-multiplication point T workspace.
+    private var _smAt[]int64 = [16]int64{}
+
+    /// Reusable 16-limb Z-inverse workspace for point encoding.
+    private var _ppZi[]int64 = [16]int64{}
+
+    /// Reusable 16-limb affine X workspace for point encoding.
+    private var _ppTx[]int64 = [16]int64{}
+
+    /// Reusable 16-limb affine Y workspace for point encoding.
+    private var _ppTy[]int64 = [16]int64{}
+
+    /// Reusable 16-limb numerator workspace for point unpacking.
+    private var _unpNum[]int64 = [16]int64{}
+
+    /// Reusable 16-limb denominator workspace for point unpacking.
+    private var _unpDen[]int64 = [16]int64{}
+
+    /// Reusable 16-limb squared denominator workspace for point unpacking.
+    private var _unpDen2[]int64 = [16]int64{}
+
+    /// Reusable 16-limb fourth-power denominator workspace for point unpacking.
+    private var _unpDen4[]int64 = [16]int64{}
+
+    /// Reusable 16-limb sixth-power denominator workspace for point unpacking.
+    private var _unpDen6[]int64 = [16]int64{}
+
+    /// Reusable 16-limb square-root check workspace for point unpacking.
+    private var _unpChk[]int64 = [16]int64{}
+
+    /// Reusable 16-limb candidate root workspace for point unpacking.
+    private var _unpT[]int64 = [16]int64{}
+
+    /// Immutable all-zero 16-limb field element used for point negation.
+    private var _unpZero[]int64 = [16]int64{}
+
+    /// Reusable 64-limb signed accumulator for Ed25519 modulo-L scalar reduction.
+    private var _redX[]int64 = [64]int64{}
+
+    /// Reusable 32-byte X25519 base point u-coordinate buffer.
+    private var _xBasePt[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte clamped X25519 scalar workspace.
+    private var _xZ[]uint8 = [32]uint8{}
+
+    /// Reusable 16-limb X25519 ladder u-coordinate workspace.
+    private var _xX[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register A.
+    private var _xA[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register B.
+    private var _xB[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register C.
+    private var _xC[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register D.
+    private var _xD[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register E.
+    private var _xE[]int64 = [16]int64{}
+
+    /// Reusable 16-limb X25519 ladder register F.
+    private var _xF[]int64 = [16]int64{}
+
+    /// Reusable 64-byte SHA-512 challenge digest workspace for Ed25519 verification.
+    private var _edH[]uint8 = [64]uint8{}
+
+    /// Reusable 64-byte R concatenated with A prefix workspace for Ed25519 verification.
+    private var _edPrefix[]uint8 = [64]uint8{}
+
+    /// Reusable 32-byte reduced challenge scalar workspace for Ed25519 verification.
+    private var _edHRed[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte signature scalar S workspace for Ed25519 verification.
+    private var _edSBytes[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte recomputed R encoding workspace for Ed25519 verification.
+    private var _edCheckR[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte expected R encoding workspace for Ed25519 verification.
+    private var _edExpR[]uint8 = [32]uint8{}
+
+    /// Reusable 16-limb unpacked public key X coordinate for Ed25519 verification.
+    private var _edPax[]int64 = [16]int64{}
+
+    /// Reusable 16-limb unpacked public key Y coordinate for Ed25519 verification.
+    private var _edPay[]int64 = [16]int64{}
+
+    /// Reusable 16-limb unpacked public key Z coordinate for Ed25519 verification.
+    private var _edPaz[]int64 = [16]int64{}
+
+    /// Reusable 16-limb unpacked public key T coordinate for Ed25519 verification.
+    private var _edPat[]int64 = [16]int64{}
+
+    /// Reusable 16-limb accumulated check point X coordinate for Ed25519 verification.
+    private var _edPrx[]int64 = [16]int64{}
+
+    /// Reusable 16-limb accumulated check point Y coordinate for Ed25519 verification.
+    private var _edPry[]int64 = [16]int64{}
+
+    /// Reusable 16-limb accumulated check point Z coordinate for Ed25519 verification.
+    private var _edPrz[]int64 = [16]int64{}
+
+    /// Reusable 16-limb accumulated check point T coordinate for Ed25519 verification.
+    private var _edPrt[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base multiple X coordinate for Ed25519 verification.
+    private var _edSbx[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base multiple Y coordinate for Ed25519 verification.
+    private var _edSby[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base multiple Z coordinate for Ed25519 verification.
+    private var _edSbz[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base multiple T coordinate for Ed25519 verification.
+    private var _edSbt[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base point X workspace for Ed25519 verification.
+    private var _edBx[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base point Y workspace for Ed25519 verification.
+    private var _edBy[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base point Z workspace for Ed25519 verification.
+    private var _edBz[]int64 = [16]int64{}
+
+    /// Reusable 16-limb base point T workspace for Ed25519 verification.
+    private var _edBt[]int64 = [16]int64{}
+
     /// Initializes Curve25519 and Ed25519 field and curve constants once.
     public func EnsureConstants() void {
         if _constReady {
@@ -163,66 +355,57 @@ public shared class Curve25519AndEd25519 {
     /// @returns True when the computed shared secret is non-zero.
     public func X25519(scalar[]uint8, uCoord[]uint8, outShared[]uint8) bool {
         EnsureConstants()
-        let z = [32]uint8{}
         var i int32 = 0
         while i < 32 {
-            z[i] = scalar[i]
+            _xZ[i] = scalar[i]
             i = i + 1
         }
-        z[0] = uint8(uint32(z[0]) & 248U)
-        z[31] = uint8((uint32(z[31]) & 127U) | 64U)
+        _xZ[0] = uint8(uint32(_xZ[0]) & 248U)
+        _xZ[31] = uint8((uint32(_xZ[31]) & 127U) | 64U)
 
-        let x = [16]int64{}
-        let a = [16]int64{}
-        let b = [16]int64{}
-        let c = [16]int64{}
-        let d = [16]int64{}
-        let e = [16]int64{}
-        let f = [16]int64{}
-
-        Unpack25519(x, uCoord)
+        Unpack25519(_xX, uCoord)
         i = 0
         while i < 16 {
-            b[i] = x[i]
-            a[i] = 0L
-            c[i] = 0L
-            d[i] = 0L
+            _xB[i] = _xX[i]
+            _xA[i] = 0L
+            _xC[i] = 0L
+            _xD[i] = 0L
             i = i + 1
         }
-        a[0] = 1L
-        d[0] = 1L
+        _xA[0] = 1L
+        _xD[0] = 1L
 
         var pos int32 = 254
         while pos >= 0 {
-            let bit = int64((uint32(z[pos >> 3]) >> (pos & 7)) & 1U)
-            Sel25519(a, b, bit)
-            Sel25519(c, d, bit)
-            FeAdd(e, a, c)
-            FeSub(a, a, c)
-            FeAdd(c, b, d)
-            FeSub(b, b, d)
-            FeSqr(d, e)
-            FeSqr(f, a)
-            FeMul(a, c, a)
-            FeMul(c, b, e)
-            FeAdd(e, a, c)
-            FeSub(a, a, c)
-            FeSqr(b, a)
-            FeSub(c, d, f)
-            FeMul(a, c, _fe121665)
-            FeAdd(a, a, d)
-            FeMul(c, c, a)
-            FeMul(a, d, f)
-            FeMul(d, b, x)
-            FeSqr(b, e)
-            Sel25519(a, b, bit)
-            Sel25519(c, d, bit)
+            let bit = int64((uint32(_xZ[pos >> 3]) >> (pos & 7)) & 1U)
+            Sel25519(_xA, _xB, bit)
+            Sel25519(_xC, _xD, bit)
+            FeAdd(_xE, _xA, _xC)
+            FeSub(_xA, _xA, _xC)
+            FeAdd(_xC, _xB, _xD)
+            FeSub(_xB, _xB, _xD)
+            FeSqr(_xD, _xE)
+            FeSqr(_xF, _xA)
+            FeMul(_xA, _xC, _xA)
+            FeMul(_xC, _xB, _xE)
+            FeAdd(_xE, _xA, _xC)
+            FeSub(_xA, _xA, _xC)
+            FeSqr(_xB, _xA)
+            FeSub(_xC, _xD, _xF)
+            FeMul(_xA, _xC, _fe121665)
+            FeAdd(_xA, _xA, _xD)
+            FeMul(_xC, _xC, _xA)
+            FeMul(_xA, _xD, _xF)
+            FeMul(_xD, _xB, _xX)
+            FeSqr(_xB, _xE)
+            Sel25519(_xA, _xB, bit)
+            Sel25519(_xC, _xD, bit)
             pos = pos - 1
         }
 
-        FeInv(c, c)
-        FeMul(a, a, c)
-        Pack25519(outShared, a)
+        FeInv(_xC, _xC)
+        FeMul(_xA, _xA, _xC)
+        Pack25519(outShared, _xA)
 
         var nz uint32 = 0U
         i = 0
@@ -238,9 +421,13 @@ public shared class Curve25519AndEd25519 {
     /// @param outPub 32-byte destination public key.
     /// @returns True when the computed public key is non-zero.
     public func X25519Base(scalar[]uint8, outPub[]uint8) bool {
-        let basePt = [32]uint8{}
-        basePt[0] = 9U
-        return X25519(scalar, basePt, outPub)
+        _xBasePt[0] = 9U
+        var i int32 = 1
+        while i < 32 {
+            _xBasePt[i] = 0U
+            i = i + 1
+        }
+        return X25519(scalar, _xBasePt, outPub)
     }
 
     /// Verifies an RFC 8032 Ed25519 signature over <paramref name="msgLen"/> bytes at mapped virtual address <paramref name="msgAddr"/>.
@@ -254,16 +441,14 @@ public shared class Curve25519AndEd25519 {
         if !IsCanonicalScalarS(sig) {
             return false
         }
-        let h = [64]uint8{}
-        let prefix = [64]uint8{}
         var i int32 = 0
         while i < 32 {
-            prefix[i] = sig[i]
-            prefix[32 + i] = pubKey[i]
+            _edPrefix[i] = sig[i]
+            _edPrefix[32 + i] = pubKey[i]
             i = i + 1
         }
-        Sha256And512.Sha512Prefix64AndAddr(prefix, msgAddr, msgLen, h)
-        return FinishEd25519Verify(pubKey, sig, h)
+        Sha256And512.Sha512Prefix64AndAddr(_edPrefix, msgAddr, msgLen, _edH)
+        return FinishEd25519Verify(pubKey, sig, _edH)
     }
 
     /// Verifies an RFC 8032 Ed25519 signature over the concatenation of two byte arrays (<paramref name="part1"/> || <paramref name="part2"/>).
@@ -286,16 +471,14 @@ public shared class Curve25519AndEd25519 {
         if !IsCanonicalScalarS(sig) {
             return false
         }
-        let h = [64]uint8{}
-        let prefix = [64]uint8{}
         var i int32 = 0
         while i < 32 {
-            prefix[i] = sig[i]
-            prefix[32 + i] = pubKey[i]
+            _edPrefix[i] = sig[i]
+            _edPrefix[32 + i] = pubKey[i]
             i = i + 1
         }
-        Sha256And512.Sha512ThreeParts(prefix, part1, len1, part2, len2, h)
-        return FinishEd25519Verify(pubKey, sig, h)
+        Sha256And512.Sha512ThreeParts(_edPrefix, part1, len1, part2, len2, _edH)
+        return FinishEd25519Verify(pubKey, sig, _edH)
     }
 
     /// Completes Ed25519 verification [S]B - [h]A == R given the precomputed 64-byte SHA-512 challenge <paramref name="h64"/>.
@@ -304,54 +487,33 @@ public shared class Curve25519AndEd25519 {
     /// @param h64 64-byte SHA-512(R || A || M) challenge digest.
     /// @returns True when the group equation holds and A/R are valid curve points.
     private func FinishEd25519Verify(pubKey[]uint8, sig[]uint8, h64[]uint8) bool {
-        let pAx = [16]int64{}
-        let pAy = [16]int64{}
-        let pAz = [16]int64{}
-        let pAt = [16]int64{}
-        if !UnpackNegPoint(pAx, pAy, pAz, pAt, pubKey) {
+        if !UnpackNegPoint(_edPax, _edPay, _edPaz, _edPat, pubKey) {
             return false
         }
 
-        let hRed = [32]uint8{}
-        ReduceModL(hRed, h64)
+        ReduceModL(_edHRed, h64)
+        ScalarMultPoint(_edPrx, _edPry, _edPrz, _edPrt, _edPax, _edPay, _edPaz, _edPat, _edHRed)
 
-        let pRx = [16]int64{}
-        let pRy = [16]int64{}
-        let pRz = [16]int64{}
-        let pRt = [16]int64{}
-        ScalarMultPoint(pRx, pRy, pRz, pRt, pAx, pAy, pAz, pAt, hRed)
-
-        let sBytes = [32]uint8{}
         var i int32 = 0
         while i < 32 {
-            sBytes[i] = sig[32 + i]
+            _edSBytes[i] = sig[32 + i]
             i = i + 1
         }
-        let sBx = [16]int64{}
-        let sBy = [16]int64{}
-        let sBz = [16]int64{}
-        let sBt = [16]int64{}
-        let bx = [16]int64{}
-        let by = [16]int64{}
-        let bz = [16]int64{}
-        let bt = [16]int64{}
-        FeCopy(bx, _feBx)
-        FeCopy(by, _feBy)
-        FeCopy(bz, _feOne)
-        FeMul(bt, bx, by)
-        ScalarMultPoint(sBx, sBy, sBz, sBt, bx, by, bz, bt, sBytes)
+        FeCopy(_edBx, _feBx)
+        FeCopy(_edBy, _feBy)
+        FeCopy(_edBz, _feOne)
+        FeMul(_edBt, _edBx, _edBy)
+        ScalarMultPoint(_edSbx, _edSby, _edSbz, _edSbt, _edBx, _edBy, _edBz, _edBt, _edSBytes)
 
-        PointAdd(pRx, pRy, pRz, pRt, sBx, sBy, sBz, sBt)
-        let checkR = [32]uint8{}
-        PackPoint(checkR, pRx, pRy, pRz)
+        PointAdd(_edPrx, _edPry, _edPrz, _edPrt, _edSbx, _edSby, _edSbz, _edSbt)
+        PackPoint(_edCheckR, _edPrx, _edPry, _edPrz)
 
-        let expectedR = [32]uint8{}
         i = 0
         while i < 32 {
-            expectedR[i] = sig[i]
+            _edExpR[i] = sig[i]
             i = i + 1
         }
-        return Sha256And512.ConstantTimeEquals(checkR, expectedR, 32)
+        return Sha256And512.ConstantTimeEquals(_edCheckR, _edExpR, 32)
     }
 
     /// Checks strictly that the 32-byte little-endian scalar S in <paramref name="sig"/>[32..63] satisfies S &lt; L.
@@ -377,10 +539,9 @@ public shared class Curve25519AndEd25519 {
     /// @param out32 32-byte reduced scalar output.
     /// @param in64 64-byte input integer.
     private func ReduceModL(out32[]uint8, in64[]uint8) void {
-        let x = [64]int64{}
         var i int32 = 0
         while i < 64 {
-            x[i] = int64(in64[i])
+            _redX[i] = int64(in64[i])
             i = i + 1
         }
         i = 63
@@ -389,34 +550,34 @@ public shared class Curve25519AndEd25519 {
             var j = i - 32
             let k = i - 12
             while j < k {
-                x[j] = x[j] + carry - (16L * x[i] * int64(_orderL[j - (i - 32)]))
-                carry = (x[j] + 128L) >> 8
-                x[j] = x[j] - (carry << 8)
+                _redX[j] = _redX[j] + carry - (16L * _redX[i] * int64(_orderL[j - (i - 32)]))
+                carry = (_redX[j] + 128L) >> 8
+                _redX[j] = _redX[j] - (carry << 8)
                 j = j + 1
             }
-            x[j] = x[j] + carry
-            x[i] = 0L
+            _redX[j] = _redX[j] + carry
+            _redX[i] = 0L
             i = i - 1
         }
         var carry2 int64 = 0L
         var j2 int32 = 0
         while j2 < 32 {
-            x[j2] = x[j2] + carry2 - ((x[31] >> 4) * int64(_orderL[j2]))
-            carry2 = x[j2] >> 8
-            x[j2] = x[j2] & 255L
+            _redX[j2] = _redX[j2] + carry2 - ((_redX[31] >> 4) * int64(_orderL[j2]))
+            carry2 = _redX[j2] >> 8
+            _redX[j2] = _redX[j2] & 255L
             j2 = j2 + 1
         }
         j2 = 0
         while j2 < 32 {
-            x[j2] = x[j2] - (carry2 * int64(_orderL[j2]))
+            _redX[j2] = _redX[j2] - (carry2 * int64(_orderL[j2]))
             j2 = j2 + 1
         }
         i = 0
         while i < 32 {
             if i < 31 {
-                x[i + 1] = x[i + 1] + (x[i] >> 8)
+                _redX[i + 1] = _redX[i + 1] + (_redX[i] >> 8)
             }
-            out32[i] = uint8(x[i] & 255L)
+            out32[i] = uint8(_redX[i] & 255L)
             i = i + 1
         }
     }
@@ -429,47 +590,38 @@ public shared class Curve25519AndEd25519 {
     /// @param enc 32-byte compressed point encoding.
     /// @returns True when the encoding is a valid point on the twisted Edwards curve.
     private func UnpackNegPoint(ox[]int64, oy[]int64, oz[]int64, ot[]int64, enc[]uint8) bool {
-        let num = [16]int64{}
-        let den = [16]int64{}
-        let den2 = [16]int64{}
-        let den4 = [16]int64{}
-        let den6 = [16]int64{}
-        let chk = [16]int64{}
-        let t = [16]int64{}
-
         FeCopy(oz, _feOne)
         Unpack25519(oy, enc)
-        FeSqr(num, oy)
-        FeMul(den, num, _feD)
-        FeSub(num, num, oz)
-        FeAdd(den, oz, den)
+        FeSqr(_unpNum, oy)
+        FeMul(_unpDen, _unpNum, _feD)
+        FeSub(_unpNum, _unpNum, oz)
+        FeAdd(_unpDen, oz, _unpDen)
 
-        FeSqr(den2, den)
-        FeSqr(den4, den2)
-        FeMul(den6, den4, den2)
-        FeMul(t, den6, num)
-        FeMul(t, t, den)
+        FeSqr(_unpDen2, _unpDen)
+        FeSqr(_unpDen4, _unpDen2)
+        FeMul(_unpDen6, _unpDen4, _unpDen2)
+        FeMul(_unpT, _unpDen6, _unpNum)
+        FeMul(_unpT, _unpT, _unpDen)
 
-        FePow2523(t, t)
-        FeMul(t, t, num)
-        FeMul(t, t, den)
-        FeMul(t, t, den)
-        FeMul(ox, t, den)
+        FePow2523(_unpT, _unpT)
+        FeMul(_unpT, _unpT, _unpNum)
+        FeMul(_unpT, _unpT, _unpDen)
+        FeMul(_unpT, _unpT, _unpDen)
+        FeMul(ox, _unpT, _unpDen)
 
-        FeSqr(chk, ox)
-        FeMul(chk, chk, den)
-        if Neq25519(chk, num) {
+        FeSqr(_unpChk, ox)
+        FeMul(_unpChk, _unpChk, _unpDen)
+        if Neq25519(_unpChk, _unpNum) {
             FeMul(ox, ox, _feI)
         }
-        FeSqr(chk, ox)
-        FeMul(chk, chk, den)
-        if Neq25519(chk, num) {
+        FeSqr(_unpChk, ox)
+        FeMul(_unpChk, _unpChk, _unpDen)
+        if Neq25519(_unpChk, _unpNum) {
             return false
         }
 
         if Par25519(ox) == int32(enc[31] >> 7) {
-            let zero = [16]int64{}
-            FeSub(ox, zero, ox)
+            FeSub(ox, _unpZero, ox)
         }
         FeMul(ot, ox, oy)
         return true
@@ -481,14 +633,11 @@ public shared class Curve25519AndEd25519 {
     /// @param py Y coordinate.
     /// @param pz Z coordinate.
     private func PackPoint(out32[]uint8, px[]int64, py[]int64, pz[]int64) void {
-        let zi = [16]int64{}
-        let tx = [16]int64{}
-        let ty = [16]int64{}
-        FeInv(zi, pz)
-        FeMul(tx, px, zi)
-        FeMul(ty, py, zi)
-        Pack25519(out32, ty)
-        out32[31] = uint8(uint32(out32[31]) ^ (uint32(Par25519(tx)) << 7))
+        FeInv(_ppZi, pz)
+        FeMul(_ppTx, px, _ppZi)
+        FeMul(_ppTy, py, _ppZi)
+        Pack25519(out32, _ppTy)
+        out32[31] = uint8(uint32(out32[31]) ^ (uint32(Par25519(_ppTx)) << 7))
     }
 
     /// Adds extended twisted Edwards point Q into P in place.
@@ -501,34 +650,24 @@ public shared class Curve25519AndEd25519 {
     /// @param qz Q.Z coordinate.
     /// @param qt Q.T coordinate.
     private func PointAdd(px[]int64, py[]int64, pz[]int64, pt[]int64, qx[]int64, qy[]int64, qz[]int64, qt[]int64) void {
-        let a = [16]int64{}
-        let b = [16]int64{}
-        let c = [16]int64{}
-        let d = [16]int64{}
-        let e = [16]int64{}
-        let f = [16]int64{}
-        let g = [16]int64{}
-        let h = [16]int64{}
-        let t = [16]int64{}
-
-        FeSub(a, py, px)
-        FeSub(t, qy, qx)
-        FeMul(a, a, t)
-        FeAdd(b, px, py)
-        FeAdd(t, qx, qy)
-        FeMul(b, b, t)
-        FeMul(c, pt, qt)
-        FeMul(c, c, _feD2)
-        FeMul(d, pz, qz)
-        FeAdd(d, d, d)
-        FeSub(e, b, a)
-        FeSub(f, d, c)
-        FeAdd(g, d, c)
-        FeAdd(h, b, a)
-        FeMul(px, e, f)
-        FeMul(py, h, g)
-        FeMul(pz, g, f)
-        FeMul(pt, e, h)
+        FeSub(_paA, py, px)
+        FeSub(_paT, qy, qx)
+        FeMul(_paA, _paA, _paT)
+        FeAdd(_paB, px, py)
+        FeAdd(_paT, qx, qy)
+        FeMul(_paB, _paB, _paT)
+        FeMul(_paC, pt, qt)
+        FeMul(_paC, _paC, _feD2)
+        FeMul(_paD, pz, qz)
+        FeAdd(_paD, _paD, _paD)
+        FeSub(_paE, _paB, _paA)
+        FeSub(_paF, _paD, _paC)
+        FeAdd(_paG, _paD, _paC)
+        FeAdd(_paH, _paB, _paA)
+        FeMul(px, _paE, _paF)
+        FeMul(py, _paH, _paG)
+        FeMul(pz, _paG, _paF)
+        FeMul(pt, _paE, _paH)
     }
 
     /// Computes scalar multiplication [s]Q in extended twisted Edwards coordinates into (ox, oy, oz, ot).
@@ -552,14 +691,10 @@ public shared class Curve25519AndEd25519 {
         qt[]int64,
         s[]uint8
     ) void {
-        let ax = [16]int64{}
-        let ay = [16]int64{}
-        let az = [16]int64{}
-        let at = [16]int64{}
-        FeCopy(ax, qx)
-        FeCopy(ay, qy)
-        FeCopy(az, qz)
-        FeCopy(at, qt)
+        FeCopy(_smAx, qx)
+        FeCopy(_smAy, qy)
+        FeCopy(_smAz, qz)
+        FeCopy(_smAt, qt)
 
         var i int32 = 0
         while i < 16 {
@@ -575,10 +710,10 @@ public shared class Curve25519AndEd25519 {
         var bit int32 = 255
         while bit >= 0 {
             let b = int64((uint32(s[bit >> 3]) >> (bit & 7)) & 1U)
-            CSwapPoint(ox, oy, oz, ot, ax, ay, az, at, b)
-            PointAdd(ax, ay, az, at, ox, oy, oz, ot)
+            CSwapPoint(ox, oy, oz, ot, _smAx, _smAy, _smAz, _smAt, b)
+            PointAdd(_smAx, _smAy, _smAz, _smAt, ox, oy, oz, ot)
             PointAdd(ox, oy, oz, ot, ox, oy, oz, ot)
-            CSwapPoint(ox, oy, oz, ot, ax, ay, az, at, b)
+            CSwapPoint(ox, oy, oz, ot, _smAx, _smAy, _smAz, _smAt, b)
             bit = bit - 1
         }
     }
@@ -626,31 +761,29 @@ public shared class Curve25519AndEd25519 {
     /// @param o Destination 32-byte array.
     /// @param n Source 16-limb field element.
     private func Pack25519(o[]uint8, n[]int64) void {
-        let m = [16]int64{}
-        let t = [16]int64{}
-        FeCopy(t, n)
-        Car25519(t)
-        Car25519(t)
-        Car25519(t)
+        FeCopy(_packT, n)
+        Car25519(_packT)
+        Car25519(_packT)
+        Car25519(_packT)
         var j int32 = 0
         while j < 2 {
-            m[0] = t[0] - 0xFFEDL
+            _packM[0] = _packT[0] - 0xFFEDL
             var i int32 = 1
             while i < 15 {
-                m[i] = t[i] - 0xFFFFL - ((m[i - 1] >> 16) & 1L)
-                m[i - 1] = m[i - 1] & 0xFFFFL
+                _packM[i] = _packT[i] - 0xFFFFL - ((_packM[i - 1] >> 16) & 1L)
+                _packM[i - 1] = _packM[i - 1] & 0xFFFFL
                 i = i + 1
             }
-            m[15] = t[15] - 0x7FFFL - ((m[14] >> 16) & 1L)
-            let b = (m[15] >> 16) & 1L
-            m[14] = m[14] & 0xFFFFL
-            Sel25519(t, m, 1L - b)
+            _packM[15] = _packT[15] - 0x7FFFL - ((_packM[14] >> 16) & 1L)
+            let b = (_packM[15] >> 16) & 1L
+            _packM[14] = _packM[14] & 0xFFFFL
+            Sel25519(_packT, _packM, 1L - b)
             j = j + 1
         }
         var k int32 = 0
         while k < 16 {
-            o[2 * k] = uint8(t[k] & 0xFFL)
-            o[2 * k + 1] = uint8((t[k] >> 8) & 0xFFL)
+            o[2 * k] = uint8(_packT[k] & 0xFFL)
+            o[2 * k + 1] = uint8((_packT[k] >> 8) & 0xFFL)
             k = k + 1
         }
     }
@@ -727,24 +860,28 @@ public shared class Curve25519AndEd25519 {
     /// @param a First operand.
     /// @param b Second operand.
     private func FeMul(o[]int64, a[]int64, b[]int64) void {
-        let t = [31]int64{}
         var i int32 = 0
+        while i < 31 {
+            _mulT[i] = 0L
+            i = i + 1
+        }
+        i = 0
         while i < 16 {
             var j int32 = 0
             while j < 16 {
-                t[i + j] = t[i + j] + (a[i] * b[j])
+                _mulT[i + j] = _mulT[i + j] + (a[i] * b[j])
                 j = j + 1
             }
             i = i + 1
         }
         i = 0
         while i < 15 {
-            t[i] = t[i] + (38L * t[i + 16])
+            _mulT[i] = _mulT[i] + (38L * _mulT[i + 16])
             i = i + 1
         }
         i = 0
         while i < 16 {
-            o[i] = t[i]
+            o[i] = _mulT[i]
             i = i + 1
         }
         Car25519(o)
@@ -762,34 +899,32 @@ public shared class Curve25519AndEd25519 {
     /// @param o Destination field element.
     /// @param a Input operand.
     private func FeInv(o[]int64, a[]int64) void {
-        let c = [16]int64{}
-        FeCopy(c, a)
+        FeCopy(_invC, a)
         var i int32 = 253
         while i >= 0 {
-            FeSqr(c, c)
+            FeSqr(_invC, _invC)
             if i != 2 && i != 4 {
-                FeMul(c, c, a)
+                FeMul(_invC, _invC, a)
             }
             i = i - 1
         }
-        FeCopy(o, c)
+        FeCopy(o, _invC)
     }
 
     /// Raises <paramref name="a"/> to the power (p-5)/8 = 2^252 - 3 in GF(2^255 - 19).
     /// @param o Destination field element.
     /// @param a Input operand.
     private func FePow2523(o[]int64, a[]int64) void {
-        let c = [16]int64{}
-        FeCopy(c, a)
+        FeCopy(_powC, a)
         var i int32 = 250
         while i >= 0 {
-            FeSqr(c, c)
+            FeSqr(_powC, _powC)
             if i != 1 {
-                FeMul(c, c, a)
+                FeMul(_powC, _powC, a)
             }
             i = i - 1
         }
-        FeCopy(o, c)
+        FeCopy(o, _powC)
     }
 
     /// Returns true when two field elements <paramref name="a"/> and <paramref name="b"/> are unequal in GF(2^255 - 19).
@@ -797,19 +932,16 @@ public shared class Curve25519AndEd25519 {
     /// @param b Second field element.
     /// @returns True when <paramref name="a"/> != <paramref name="b"/>.
     private func Neq25519(a[]int64, b[]int64) bool {
-        let c = [32]uint8{}
-        let d = [32]uint8{}
-        Pack25519(c, a)
-        Pack25519(d, b)
-        return !Sha256And512.ConstantTimeEquals(c, d, 32)
+        Pack25519(_neqC, a)
+        Pack25519(_neqD, b)
+        return !Sha256And512.ConstantTimeEquals(_neqC, _neqD, 32)
     }
 
     /// Returns the least-significant parity bit (0 or 1) of canonical field element <paramref name="a"/>.
     /// @param a Input field element.
     /// @returns 0 or 1.
     private func Par25519(a[]int64) int32 {
-        let d = [32]uint8{}
-        Pack25519(d, a)
-        return int32(d[0] & 1U)
+        Pack25519(_parD, a)
+        return int32(_parD[0] & 1U)
     }
 }

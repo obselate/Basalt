@@ -50,14 +50,25 @@ namespace Basalt.ImageBuilder
                 File.Delete(imagePath);
             }
 
-            byte[] entries = BuildPartitionEntryArray();
-            uint entriesCrc = ComputeCrc32(entries);
-            byte[] protectiveMbr = BuildProtectiveMbr();
-            byte[] primaryHeader = BuildGptHeader(1UL, TotalSectors - 1UL, 2UL, entriesCrc);
-            byte[] backupHeader = BuildGptHeader(TotalSectors - 1UL, 1UL, TotalSectors - 33UL, entriesCrc);
-
             using var fs = new FileStream(imagePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             fs.SetLength((long)(TotalSectors * 512UL));
+            WriteGptStructures(fs, TotalSectors, EspStartLba, EspSectorCount);
+            fs.Flush(flushToDisk: false);
+        }
+
+        /// <summary>Writes protective MBR plus primary and backup GPT structures for a single EFI System Partition into <paramref name="fs"/>.</summary>
+        /// <param name="fs">Open writable destination image stream.</param>
+        /// <param name="totalSectors">Total 512-byte sector count of the image.</param>
+        /// <param name="espStartLba">Starting 512-byte LBA of the EFI System Partition.</param>
+        /// <param name="espSectorCount">Length in 512-byte sectors of the EFI System Partition.</param>
+        internal static void WriteGptStructures(FileStream fs, ulong totalSectors, ulong espStartLba, ulong espSectorCount)
+        {
+            ulong espEndLba = espStartLba + espSectorCount - 1UL;
+            byte[] entries = BuildPartitionEntryArray(espStartLba, espEndLba);
+            uint entriesCrc = ComputeCrc32(entries);
+            byte[] protectiveMbr = BuildProtectiveMbr(totalSectors);
+            byte[] primaryHeader = BuildGptHeader(1UL, totalSectors - 1UL, 2UL, totalSectors, entriesCrc);
+            byte[] backupHeader = BuildGptHeader(totalSectors - 1UL, 1UL, totalSectors - 33UL, totalSectors, entriesCrc);
 
             fs.Seek(0, SeekOrigin.Begin);
             fs.Write(protectiveMbr);
@@ -68,17 +79,17 @@ namespace Basalt.ImageBuilder
             fs.Seek(1024, SeekOrigin.Begin);
             fs.Write(entries);
 
-            fs.Seek((long)((TotalSectors - 33UL) * 512UL), SeekOrigin.Begin);
+            fs.Seek((long)((totalSectors - 33UL) * 512UL), SeekOrigin.Begin);
             fs.Write(entries);
 
-            fs.Seek((long)((TotalSectors - 1UL) * 512UL), SeekOrigin.Begin);
+            fs.Seek((long)((totalSectors - 1UL) * 512UL), SeekOrigin.Begin);
             fs.Write(backupHeader);
-            fs.Flush(flushToDisk: false);
         }
 
         /// <summary>Constructs the 512-byte protective MBR sector containing a single 0xEE GPT guard partition.</summary>
+        /// <param name="totalSectors">Total 512-byte sector count of the image.</param>
         /// <returns>The initialized protective MBR sector.</returns>
-        private static byte[] BuildProtectiveMbr()
+        private static byte[] BuildProtectiveMbr(ulong totalSectors)
         {
             byte[] mbr = new byte[512];
             int off = 0x1BE;
@@ -91,21 +102,23 @@ namespace Basalt.ImageBuilder
             mbr[off + 6] = 0xFF;
             mbr[off + 7] = 0xFF;
             BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 8, 4), 1u);
-            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 12, 4), (uint)(TotalSectors - 1UL));
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 12, 4), (uint)(totalSectors - 1UL));
             mbr[510] = 0x55;
             mbr[511] = 0xAA;
             return mbr;
         }
 
         /// <summary>Builds the 16 KB (128 x 128-byte) GPT partition entry array with entry 0 describing the EFI System Partition.</summary>
+        /// <param name="espStartLba">Starting 512-byte LBA of the EFI System Partition.</param>
+        /// <param name="espEndLba">Inclusive ending 512-byte LBA of the EFI System Partition.</param>
         /// <returns>The 16,384-byte partition entry array.</returns>
-        private static byte[] BuildPartitionEntryArray()
+        private static byte[] BuildPartitionEntryArray(ulong espStartLba, ulong espEndLba)
         {
             byte[] entries = new byte[128 * 128];
             EspTypeGuid.CopyTo(entries, 0);
             PartitionGuid.CopyTo(entries, 16);
-            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), EspStartLba);
-            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), EspEndLba);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), espStartLba);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), espEndLba);
             BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(48, 8), 0UL);
             byte[] nameBytes = Encoding.Unicode.GetBytes("Basalt ESP");
             nameBytes.CopyTo(entries, 56);
@@ -116,9 +129,15 @@ namespace Basalt.ImageBuilder
         /// <param name="myLba">LBA of this header sector.</param>
         /// <param name="alternateLba">LBA of the mirror GPT header sector.</param>
         /// <param name="partitionEntriesLba">Starting LBA of the 128-entry partition array.</param>
+        /// <param name="totalSectors">Total 512-byte sector count of the image.</param>
         /// <param name="entriesCrc32">IEEE CRC-32 digest of the 16 KB partition entry array.</param>
         /// <returns>The checksummed 512-byte GPT header sector.</returns>
-        private static byte[] BuildGptHeader(ulong myLba, ulong alternateLba, ulong partitionEntriesLba, uint entriesCrc32)
+        private static byte[] BuildGptHeader(
+            ulong myLba,
+            ulong alternateLba,
+            ulong partitionEntriesLba,
+            ulong totalSectors,
+            uint entriesCrc32)
         {
             byte[] sector = new byte[512];
             Encoding.ASCII.GetBytes("EFI PART").CopyTo(sector, 0);
@@ -127,7 +146,7 @@ namespace Basalt.ImageBuilder
             BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(24, 8), myLba);
             BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(32, 8), alternateLba);
             BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(40, 8), 34UL);
-            BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(48, 8), TotalSectors - 34UL);
+            BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(48, 8), totalSectors - 34UL);
             DiskGuid.CopyTo(sector, 56);
             BinaryPrimitives.WriteUInt64LittleEndian(sector.AsSpan(72, 8), partitionEntriesLba);
             BinaryPrimitives.WriteUInt32LittleEndian(sector.AsSpan(80, 4), 128u);

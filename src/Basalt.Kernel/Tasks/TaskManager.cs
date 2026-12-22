@@ -76,6 +76,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Multi-word bitmask of logical CPUs currently holding this task's CR3 for targeted TLB shootdowns.</summary>
         internal CpuMask ActiveCpuMask;
 
+        /// <summary>Multi-word bitmask of logical CPUs that have ever loaded this task's page tables into a PCID or ASID slot.</summary>
+        internal CpuMask EverLoadedCpuMask;
+
         /// <summary>Physical address of the task private PML4 table.</summary>
         internal ulong Pml4Physical;
 
@@ -94,6 +97,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Inspector handle token assigned when frozen on fault.</summary>
         internal ulong FrozenInspectorToken;
 
+        /// <summary>Per-task 64-bit occupancy bitmap for lowest-slot kernel-allocated thread stack windows (slots 0..63).</summary>
+        internal ulong StackSlotMask;
+
         /// <summary>Lower-bound hint of the first unoccupied capability handle slot.</summary>
         internal uint FirstFreeSlot;
 
@@ -108,6 +114,9 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Count of active virtual mappings and derived VMO handles referencing this task.</summary>
         internal uint VmoRefCount;
+
+        /// <summary>One-based hierarchical <see cref="TaskQuotaGroup"/> identifier bounding this task subtree, or 0 if unconstrained.</summary>
+        internal uint QuotaGroupId;
 
         /// <summary>Non-zero when handle slots require a full reset before task slot reuse.</summary>
         internal byte SlotsDirty;
@@ -254,6 +263,7 @@ namespace Basalt.Kernel.Tasks
             IommuDomainStore.ResetRuntimeBindings();
             VmoStore.Reset();
             ChannelStore.Reset();
+            TaskQuotaStore.Reset();
             ThreadManager.Reset();
             TotalDroppedFaultRecords = 0;
 
@@ -314,6 +324,27 @@ namespace Basalt.Kernel.Tasks
             }
             ThreadControlBlock* th = ThreadManager.GetThreadSlot(slotIndex);
             return th->State != ThreadState.Free ? th->XsaveAreaPhys : 0;
+        }
+
+        /// <summary>Returns the charged quota group identifier for active thread slot <paramref name="slotIndex"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="slotIndex">Zero-based thread slot index.</param>
+        /// <returns>One-based quota group identifier, or 0 when inactive or unconstrained.</returns>
+        internal static uint GetActiveThreadQuotaGroupIdLocked(int slotIndex)
+        {
+            if (slotIndex < 0 || slotIndex >= ThreadManager.MaxThreads)
+            {
+                return 0u;
+            }
+            ThreadControlBlock* th = ThreadManager.GetThreadSlot(slotIndex);
+            return th->State != ThreadState.Free ? th->ChargedQuotaGroupId : 0u;
+        }
+
+        /// <summary>Reports whether active thread slot <paramref name="slotIndex"/> still owns an allocated 4 KB XSAVE physical frame while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="slotIndex">Zero-based thread slot index.</param>
+        /// <returns>True when the thread is active and owns a non-zero XSAVE frame.</returns>
+        internal static bool HasActiveThreadXsaveFrameLocked(int slotIndex)
+        {
+            return GetActiveThreadXsaveFramePhysLocked(slotIndex) != 0UL;
         }
 
         /// <summary>Returns a pointer to the task control block at zero-based slot <paramref name="index"/>.</summary>
@@ -459,17 +490,20 @@ namespace Basalt.Kernel.Tasks
             task->TeardownFlags = 0;
             task->FaultCorrelationId = task->TaskId;
             CpuMask.Clear(&task->ActiveCpuMask);
+            CpuMask.Clear(&task->EverLoadedCpuMask);
             task->Pml4Physical = pml4;
             task->Pml4MutationEpoch = nextEpoch;
             task->UserTableFrameCount = userTableFrames;
             task->ParentTaskId = 0u;
             task->TrampolinePhys = trampPhys;
             task->FrozenInspectorToken = 0;
+            task->StackSlotMask = 0UL;
             task->FirstFreeSlot = 0;
             task->LiveHandleCount = 0;
             task->ManageHandleRefCount = 0;
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
+            task->QuotaGroupId = 0;
             task->SlotsDirty = 0;
             task->TrampolineOnlyPt = 1;
             task->TaskMetaPad = 0;
@@ -611,6 +645,13 @@ namespace Basalt.Kernel.Tasks
             out ulong handle,
             out uint slotIndex)
         {
+            handle = 0;
+            slotIndex = 0;
+            uint qg = task->QuotaGroupId;
+            if (qg != 0u && !TaskQuotaStore.TryChargeHandlesLocked(qg, 1u))
+            {
+                return false;
+            }
             bool ok = CapabilityTableOps.TryInsertSlot(
                 &task->Handles,
                 ref task->FirstFreeSlot,
@@ -621,7 +662,16 @@ namespace Basalt.Kernel.Tasks
                 targetGeneration,
                 isDerivedGrant,
                 out handle,
-                out slotIndex);
+                out slotIndex,
+                quotaGroupId: qg);
+            if (!ok)
+            {
+                if (qg != 0u)
+                {
+                    TaskQuotaStore.RefundHandlesLocked(qg, 1u);
+                }
+                return false;
+            }
             if (ok)
             {
                 task->LiveHandleCount++;
@@ -677,7 +727,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Updates slot handle counts, target Manage reference counts, generation, and free-slot hint for a cleared capability slot while holding <see cref="TaskLock"/>.</summary>
         /// <param name="task">Task owning the capability table.</param>
         /// <param name="slotIndex">Zero-based slot index to clear.</param>
-        private static void ClearSlotBookkeepingLocked(TaskControlBlock* task, uint slotIndex)
+        /// <param name="skipHandleQuotaRefund">True when the caller already refunded the handle count during an atomic linear move.</param>
+        private static void ClearSlotBookkeepingLocked(TaskControlBlock* task, uint slotIndex, bool skipHandleQuotaRefund = false)
         {
             if (task == null || slotIndex >= (uint)MaxHandlesPerTask)
             {
@@ -692,11 +743,16 @@ namespace Basalt.Kernel.Tasks
             RightsMask prevRights = slot->Rights;
             uint prevObjId = slot->ObjectId;
             uint prevTargetGen = slot->TargetGeneration;
+            uint qg = task->QuotaGroupId;
             if (prevKind != ObjectKind.None)
             {
                 if (task->LiveHandleCount > 0u)
                 {
                     task->LiveHandleCount--;
+                }
+                if (!skipHandleQuotaRefund && qg != 0u)
+                {
+                    TaskQuotaStore.RefundHandlesLocked(qg, 1u);
                 }
                 if (prevKind == ObjectKind.Task && (prevRights & RightsMask.Manage) != 0 && prevObjId != 0)
                 {
@@ -707,7 +763,7 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
             }
-            CapabilityTableOps.ClearSlotAndBumpGeneration(&task->Handles, slotIndex);
+            CapabilityTableOps.ClearSlotAndBumpGeneration(&task->Handles, slotIndex, quotaGroupId: qg);
             if (slotIndex < task->FirstFreeSlot)
             {
                 task->FirstFreeSlot = slotIndex;
@@ -717,9 +773,10 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Clears a capability slot during a linear HandleTransfer move without closing the transferred kernel object.</summary>
         /// <param name="task">Sending task whose slot is revoked atomically.</param>
         /// <param name="slotIndex">Zero-based slot index to clear.</param>
-        internal static void ClearSlotForLinearMoveLocked(TaskControlBlock* task, uint slotIndex)
+        /// <param name="skipHandleQuotaRefund">True when the handle quota count was already refunded before destination insertion.</param>
+        internal static void ClearSlotForLinearMoveLocked(TaskControlBlock* task, uint slotIndex, bool skipHandleQuotaRefund = false)
         {
-            ClearSlotBookkeepingLocked(task, slotIndex);
+            ClearSlotBookkeepingLocked(task, slotIndex, skipHandleQuotaRefund);
         }
 
         /// <summary>Reports whether any live task holds a Manage capability handle targeting <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/>.</summary>
@@ -1149,6 +1206,7 @@ namespace Basalt.Kernel.Tasks
             }
             if (prevKind == ObjectKind.Thread && prevObjectId != 0)
             {
+                EventPortStore.OnThreadHandleClosedForTaskLocked(task->TaskId, prevObjectId, prevTargetGen);
                 ThreadManager.OnThreadHandleClosedLocked(prevObjectId, prevTargetGen);
             }
             else if (prevKind == ObjectKind.IrqEvent && prevObjectId != 0)
@@ -1179,12 +1237,14 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Marks <paramref name="threadId"/> Blocked atomically while holding TaskLock prior to unwinding into the scheduler.</summary>
         /// <param name="threadId">One-based thread identifier.</param>
-        internal static void MarkThreadBlockedLocked(uint threadId)
+        /// <param name="nowTsc">Optional monotonic cycle counter reading when entering Blocked state.</param>
+        internal static void MarkThreadBlockedLocked(uint threadId, ulong nowTsc = 0UL)
         {
             ThreadControlBlock* th = ThreadManager.GetThreadById(threadId);
             if (th != null)
             {
                 th->State = ThreadState.Blocked;
+                th->LastBlockTsc = nowTsc != 0UL ? nowTsc : ArchHal.ReadCycleCounter();
             }
         }
 
@@ -1193,12 +1253,21 @@ namespace Basalt.Kernel.Tasks
         /// <param name="targetCpuId">Preferred logical processor index.</param>
         /// <param name="status">WaitSetWait return status written into RAX.</param>
         /// <param name="signaledIndex">Signaled handle index written into RDX.</param>
-        internal static void DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex)
+        /// <param name="nowTsc">Optional monotonic cycle counter reading at wakeup delivery.</param>
+        /// <param name="isHardwareIrqWake">True when the wakeup was satisfied by a hardware IOMMU-mediated IrqEvent interrupt.</param>
+        /// <returns>The woken thread's <see cref="ThreadControlBlock.ObjectGeneration"/> when transitioned to Ready, or 0 if not woken.</returns>
+        internal static uint DeliverWaitWakeup(
+            uint threadId,
+            uint targetCpuId,
+            KernelStatus status,
+            ulong signaledIndex,
+            ulong nowTsc = 0UL,
+            bool isHardwareIrqWake = false)
         {
             ThreadControlBlock* th = ThreadManager.GetThreadById(threadId);
             if (th == null || th->State != ThreadState.Blocked)
             {
-                return;
+                return 0u;
             }
             TaskControlBlock* owner = GetTaskById(th->OwnerTaskId);
             if (owner == null ||
@@ -1207,11 +1276,31 @@ namespace Basalt.Kernel.Tasks
                 owner->State == TaskState.Stopping ||
                 owner->State == TaskState.Frozen)
             {
-                return;
+                return 0u;
             }
+            ulong wakeTsc = nowTsc != 0UL ? nowTsc : ArchHal.ReadCycleCounter();
+            ulong sleptCycles = (th->LastBlockTsc != 0UL && wakeTsc > th->LastBlockTsc)
+                ? (wakeTsc - th->LastBlockTsc)
+                : 0UL;
+            th->LastBlockTsc = 0UL;
+            bool externalWake = status == KernelStatus.Ok || status == KernelStatus.PeerClosed;
+            uint credit = th->SleepCredit;
+            ulong accumSleep = th->AccumulatedSleepCycles;
+            bool boost = TicklessPolicy.AccountWakeupSleep(
+                sleptCycles,
+                Scheduler.QuantumTscTicks,
+                externalWake,
+                ref credit,
+                ref accumSleep);
+            th->SleepCredit = (ushort)credit;
+            th->AccumulatedSleepCycles = accumSleep;
+            th->WakeBoostPending = (boost || isHardwareIrqWake) ? (byte)1 : (byte)0;
+
+            uint wokenGen = th->ObjectGeneration;
             ArchHal.SetThreadWakeupResult(&th->Context, status, signaledIndex);
             th->State = ThreadState.Ready;
             Scheduler.SubmitThread(th, targetCpuId);
+            return wokenGen;
         }
 
         /// <summary>Destroys <paramref name="task"/> via the two-phase deadlock-free stop and reclaim sequence or joins an overlapping teardown.</summary>
@@ -1978,12 +2067,25 @@ namespace Basalt.Kernel.Tasks
 
                 ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
                 task->Pml4MutationEpoch = nextEpoch == 0UL ? 1UL : nextEpoch;
+                ContextTagCache.InvalidateTaskAcrossMask(&task->EverLoadedCpuMask, id, KernelPlatform.GetOnlineCpuCount());
                 IrqSpinLock.Release(vlk, vTok);
             }
 
             if (ChannelStore.HasActiveWaiters)
             {
                 ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
+            }
+
+            if (task->QuotaGroupId != 0u)
+            {
+                uint qg = task->QuotaGroupId;
+                ulong finalTaskFrames = (task->Pml4Physical != 0UL ? PageTables.TaskRootFrameCount : 0UL) +
+                                        task->UserTableFrameCount +
+                                        (task->TrampolinePhys != 0UL ? 1UL : 0UL) +
+                                        task->Handles.OwnedPageCount;
+                TaskQuotaStore.RefundFramesLocked(qg, finalTaskFrames);
+                TaskQuotaStore.ReleaseReferenceLocked(qg);
+                task->QuotaGroupId = 0u;
             }
 
             if (task->Pml4Physical != 0)
@@ -2007,6 +2109,7 @@ namespace Basalt.Kernel.Tasks
 
             task->ThreadCount = 0;
             CpuMask.Clear(&task->ActiveCpuMask);
+            CpuMask.Clear(&task->EverLoadedCpuMask);
             task->FrozenInspectorToken = 0;
             task->SupervisorFaultEndpointId = 0;
             task->SupervisorFaultEndpointGen = 0;
@@ -2018,6 +2121,7 @@ namespace Basalt.Kernel.Tasks
             task->UserTableFrameCount = 0;
             task->ParentTaskId = 0;
             task->TrampolineOnlyPt = 0;
+            task->StackSlotMask = 0UL;
             return allSynced;
         }
     }

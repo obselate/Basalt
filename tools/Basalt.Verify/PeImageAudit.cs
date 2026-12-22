@@ -36,6 +36,61 @@ namespace Basalt.Verify
         /// <summary>Matches ARM64 direct branch or branch-with-link targets resolved within the same section by llvm-objdump.</summary>
         private static readonly Regex Arm64DirectCallTargetRx = new Regex(@"\b(?:bl|b)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
 
+        /// <summary>Verifies both x64 and ARM64 shippable Base OS ISOs and ESPs have valid ISO9660/El Torito headers, exact inventories, matching PE32+ architectures, and prints SHA-256 candidate digests.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        internal static void VerifyShippableReleaseMediaInventoryAndDigests(string repoRoot)
+        {
+            VerifyOneReleaseMediaPair(
+                Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso"),
+                Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img"),
+                isArm64: false);
+            VerifyOneReleaseMediaPair(
+                Path.Combine(repoRoot, "artifacts", "basalt-arm64-base.iso"),
+                Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img"),
+                isArm64: true);
+        }
+
+        /// <summary>Validates one architecture's shippable ISO9660 image and FAT32 ESP contents and logs candidate SHA-256 digests.</summary>
+        /// <param name="isoPath">Path to the generated Base OS ISO image.</param>
+        /// <param name="espPath">Path to the generated Base OS FAT32 ESP image.</param>
+        /// <param name="isArm64">True for ARM64 (`BOOTAA64.EFI`), false for x64 (`BOOTX64.EFI`).</param>
+        private static void VerifyOneReleaseMediaPair(string isoPath, string espPath, bool isArm64)
+        {
+            string arch = isArm64 ? "arm64" : "x64";
+            if (!File.Exists(isoPath) || !File.Exists(espPath))
+            {
+                throw new InvalidOperationException($"Missing shippable {arch} release media: iso={File.Exists(isoPath)} esp={File.Exists(espPath)}");
+            }
+            using (var isoFs = new FileStream(isoPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (isoFs.Length < 64 * 1024)
+                {
+                    throw new InvalidOperationException($"Shippable {arch} ISO unexpectedly small ({isoFs.Length} bytes)");
+                }
+                byte[] pvd = new byte[2048];
+                isoFs.Seek(16L * 2048L, SeekOrigin.Begin);
+                if (isoFs.Read(pvd, 0, pvd.Length) != pvd.Length ||
+                    pvd[0] != 1 ||
+                    pvd[1] != (byte)'C' ||
+                    pvd[2] != (byte)'D' ||
+                    pvd[3] != (byte)'0' ||
+                    pvd[4] != (byte)'0' ||
+                    pvd[5] != (byte)'1')
+                {
+                    throw new InvalidOperationException($"Shippable {arch} ISO missing valid ISO9660 PVD (CD001)");
+                }
+            }
+
+            string cfgVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(espPath, 2048UL, "EFI/BASALT/BOOT.CFG");
+            if (string.IsNullOrEmpty(cfgVer))
+            {
+                throw new InvalidOperationException($"Shippable {arch} ESP BOOT.CFG missing signed version metadata");
+            }
+            string isoSha = ProcessRunner.ComputeSha256(isoPath);
+            string espSha = ProcessRunner.ComputeSha256(espPath);
+            Console.WriteLine($"[VERIFY] Release media {arch} ok (version={cfgVer}, iso_sha256={isoSha}, esp_sha256={espSha})");
+        }
+
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
@@ -74,6 +129,8 @@ namespace Basalt.Verify
             string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string kvStoreX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE");
+            string surfSamX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "SURFSAM.EXE");
+            string iwlwifiX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "IWLWIFI.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
@@ -110,6 +167,8 @@ namespace Basalt.Verify
             string xhciHash1 = ProcessRunner.ComputeSha256(xhciExe);
             string netHash1 = ProcessRunner.ComputeSha256(netExe);
             string kvX64Hash1 = ProcessRunner.ComputeSha256(kvStoreX64Exe);
+            string surfSamX64Hash1 = ProcessRunner.ComputeSha256(surfSamX64Exe);
+            string iwlwifiX64Hash1 = ProcessRunner.ComputeSha256(iwlwifiX64Exe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
             string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
@@ -153,6 +212,8 @@ namespace Basalt.Verify
             string xhciRepro = Path.Combine(repoRoot, "artifacts", "obj", "XHCI.repro.EXE");
             string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
             string kvX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "KVSTORE.repro.EXE");
+            string surfSamX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "SURFSAM.repro.EXE");
+            string iwlwifiX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "IWLWIFI.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
@@ -189,6 +250,8 @@ namespace Basalt.Verify
             string xhciHash2 = ProcessRunner.ComputeSha256(xhciRepro);
             string netHash2 = ProcessRunner.ComputeSha256(netRepro);
             string kvX64Hash2 = ProcessRunner.ComputeSha256(kvX64Repro);
+            string surfSamX64Hash2 = ProcessRunner.ComputeSha256(surfSamX64Repro);
+            string iwlwifiX64Hash2 = ProcessRunner.ComputeSha256(iwlwifiX64Repro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
             string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
@@ -278,6 +341,14 @@ namespace Basalt.Verify
             if (!string.Equals(kvX64Hash1, kvX64Hash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro x64 KVSTORE.EXE mismatch: {kvX64Hash1} != {kvX64Hash2}");
+            }
+            if (!string.Equals(surfSamX64Hash1, surfSamX64Hash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro x64 SURFSAM.EXE mismatch: {surfSamX64Hash1} != {surfSamX64Hash2}");
+            }
+            if (!string.Equals(iwlwifiX64Hash1, iwlwifiX64Hash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro x64 IWLWIFI.EXE mismatch: {iwlwifiX64Hash1} != {iwlwifiX64Hash2}");
             }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
@@ -378,6 +449,8 @@ namespace Basalt.Verify
             }
 
             string arm64KvHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"));
+            string arm64SurfSamHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"));
+            string arm64IwlwifiHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"));
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
                 "--no-incremental",
@@ -386,9 +459,19 @@ namespace Basalt.Verify
 
             string arm64BootHash2 = ProcessRunner.ComputeSha256(arm64ReproEfi);
             string arm64KvHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE"));
+            string arm64SurfSamHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "SURFSAM.repro.EXE"));
+            string arm64IwlwifiHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "IWLWIFI.repro.EXE"));
             if (!string.Equals(arm64KvHash1, arm64KvHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ARM64 KVSTORE.EXE mismatch: {arm64KvHash1} != {arm64KvHash2}");
+            }
+            if (!string.Equals(arm64SurfSamHash1, arm64SurfSamHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ARM64 SURFSAM.EXE mismatch: {arm64SurfSamHash1} != {arm64SurfSamHash2}");
+            }
+            if (!string.Equals(arm64IwlwifiHash1, arm64IwlwifiHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ARM64 IWLWIFI.EXE mismatch: {arm64IwlwifiHash1} != {arm64IwlwifiHash2}");
             }
             if (!string.Equals(arm64BootHash1, arm64BootHash2, StringComparison.Ordinal))
             {

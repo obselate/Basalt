@@ -296,4 +296,47 @@ public class InodeTree {
     public func Release() void {
         SipHeap.Release(_freeStack)
     }
+
+    /// Encodes a 24-bit inode identifier, 40-bit created UTC timestamp, and 40-bit modified UTC timestamp into <paramref name="rec16"/>.
+    /// @param rec16 Mutable 16-qword inode record array.
+    /// @param inodeId One-based inode identifier (1..8,388,607).
+    /// @param createdUtc Unix UTC creation timestamp (low 40 bits stored).
+    /// @param modifiedUtc Unix UTC modification timestamp (low 40 bits stored).
+    public func SetTimestamps(rec16[]uint64, inodeId uint32, createdUtc uint64, modifiedUtc uint64) void {
+        let c40 = createdUtc & 0xFFFFFFFFFFUL
+        rec16[0] = uint64(inodeId & 0xFFFFFFU) | (c40 << 24)
+        SetModifiedUtc(rec16, modifiedUtc)
+    }
+
+    /// Updates only the 40-bit modified UTC timestamp inside <paramref name="rec16"/> without disturbing kind, flags, or extent count.
+    /// @param rec16 Mutable 16-qword inode record array.
+    /// @param modifiedUtc Unix UTC modification timestamp (low 40 bits stored).
+    public func SetModifiedUtc(rec16[]uint64, modifiedUtc uint64) void {
+        let m40 = modifiedUtc & 0xFFFFFFFFFFUL
+        rec16[6] = (rec16[6] & 0xFFFFFFFFUL) | ((m40 & 0xFFFFFFFFUL) << 32)
+        rec16[1] = (rec16[1] & 0xFF00FFFFFFFFFFFFUL) | (((m40 >> 32) & 0xFFUL) << 48)
+    }
+
+    /// Extracts the 40-bit created UTC timestamp from a 16-qword inode record.
+    /// @param rec16 Source 16-qword inode record array.
+    /// @returns 40-bit Unix UTC creation seconds.
+    public func GetCreatedUtc(rec16[]uint64) uint64 -> (rec16[0] >> 24) & 0xFFFFFFFFFFUL
+
+    /// Extracts the 40-bit modified UTC timestamp from a 16-qword inode record.
+    /// @param rec16 Source 16-qword inode record array.
+    /// @returns 40-bit Unix UTC modification seconds.
+    public func GetModifiedUtc(rec16[]uint64) uint64 {
+        let lo = (rec16[6] >> 32) & 0xFFFFFFFFUL
+        let hi = (rec16[1] >> 48) & 0xFFUL
+        return lo | (hi << 32)
+    }
+
+    /// Extracts the 40-bit modified UTC timestamp directly from a mapped on-disk 128-byte inode record.
+    /// @param recVaddr Mapped readable virtual address of the 128-byte inode record.
+    /// @returns 40-bit Unix UTC modification seconds.
+    public func ReadModifiedUtc(recVaddr uint64) uint64 {
+        let w1 = SipAbi.ReadU64(recVaddr + 0x08UL)
+        let w6 = SipAbi.ReadU64(recVaddr + 0x30UL)
+        return ((w6 >> 32) & 0xFFFFFFFFUL) | (((w1 >> 48) & 0xFFUL) << 32)
+    }
 }

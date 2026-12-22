@@ -73,6 +73,9 @@ public shared class IoServiceHost {
     /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to XHCI.EXE for bounded timeouts.
     private var _tscHz uint64 = 2000000000UL
 
+    /// Mapped readable virtual address of BasaltBootPlatformExt forwarded to NET.EXE at startup, or 0 if absent.
+    private var _platformExtVaddr uint64 = 0UL
+
     /// Non-zero when profile=hwcheck read-only lockout is active for XHCI.EXE.
     private var _readOnlyCompat uint32 = 0U
 
@@ -117,6 +120,24 @@ public shared class IoServiceHost {
 
     /// Non-zero when NET.EXE is bridged to a USB Ethernet adapter hosted by XHCI.EXE.
     private var _netUseUsbBridge uint32 = 0U
+
+    /// Non-zero when NET.EXE is bridged to an external L2 Ethernet packet ring owned by a dynamic packaged network driver.
+    private var _netUseExtBridge uint32 = 0U
+
+    /// Dynamic service slot index currently owning the external L2 Ethernet bridge, or -1 when inactive.
+    private var _extBridgeOwnerSlot int32 = -1
+
+    /// 48-bit MAC address reported by the active external L2 Ethernet bridge package.
+    private var _extBridgeMac48 uint64 = 0UL
+
+    /// Packed vendor and device identifier reported by the active external L2 Ethernet bridge package.
+    private var _extBridgeVidDid uint64 = 0UL
+
+    /// Pending NET.EXE-side channel endpoint handle staged for StartNetService when launching an external bridge.
+    private var _extPendingEp uint64 = 0UL
+
+    /// Pending NET.EXE-side 128 KB packet ring VMO grant staged for StartNetService when launching an external bridge.
+    private var _extPendingRingGrant uint64 = 0UL
 
     /// Supervisor-owned 128 KB shared packet ring VMO connecting XHCI.EXE and NET.EXE when using USB Ethernet.
     private var _usbNetRingVmo uint64 = 0UL
@@ -208,6 +229,12 @@ public shared class IoServiceHost {
         _netBar4Size = 0UL
         _netMsixVectors = 0UL
         _netUseUsbBridge = 0U
+        _netUseExtBridge = 0U
+        _extBridgeOwnerSlot = -1
+        _extBridgeMac48 = 0UL
+        _extBridgeVidDid = 0UL
+        _extPendingEp = 0UL
+        _extPendingRingGrant = 0UL
         _netImgVmo = 0UL
         _netImgBytes = 0UL
         LastStartError = 0UL
@@ -218,6 +245,7 @@ public shared class IoServiceHost {
         } else {
             2000000000UL
         }
+        _platformExtVaddr = HardwareCsprng.FindPlatformExt(bootInfoVaddr)
 
         if FindSupportedPciNic(bootInfoVaddr) {
             NetPresent = 1U
@@ -264,17 +292,21 @@ public shared class IoServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when XHCI.EXE accepted the client session.
-    public func AcceptUsbClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+    public func AcceptUsbClient(serverEp uint64, serverRingGrant uint64, reqId uint64, callerCapMask uint64) int32 {
         if UsbHealthy == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _usbCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -287,7 +319,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -309,17 +341,27 @@ public shared class IoServiceHost {
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
     /// @param isAdmin True to authorize read-only admin disk layout inspection on the accepted session.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when XHCI.EXE accepted the USB mass-storage client session.
-    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool) int32 {
+    public func AcceptUsbBlockClient(
+        serverEp uint64,
+        serverRingGrant uint64,
+        reqId uint64,
+        isAdmin bool,
+        callerCapMask uint64
+    ) int32 {
         if UsbHealthy == 0U || UsbMassStorageReady == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _usbCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -337,7 +379,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptBlockClient,
             ctrlFlags,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -358,17 +400,21 @@ public shared class IoServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when NET.EXE accepted the client session.
-    public func AcceptNetClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+    public func AcceptNetClient(serverEp uint64, serverRingGrant uint64, reqId uint64, callerCapMask uint64) int32 {
         if NetHealthy == 0U || _netCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _netCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -381,7 +427,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -411,11 +457,124 @@ public shared class IoServiceHost {
         return ok
     }
 
+    /// Returns the root DeviceCap handle of the Base OS wired PCIe NIC claimed by IoServiceHost, or 0 if absent.
+    /// @returns Claimed wired PCIe NIC root DeviceCap handle, or 0.
+    public func ClaimedPciNicRootDevCap() uint64 -> _netRootDevCap
+
+    /// Attaches an external 128 KB L2 Ethernet packet ring from a packaged network driver and starts NET.EXE on demand when no wired or USB NIC is active.
+    /// @param ownerSlot Dynamic service slot index owning the bridge.
+    /// @param netSideEp Channel endpoint handle to transfer to NET.EXE for packet notifications.
+    /// @param netRingGrant Derived RW VMO grant to the caller's 128 KB UsbNetRingMagic packet ring.
+    /// @param mac48 48-bit Ethernet MAC address packed little-endian.
+    /// @param vendorDeviceId Packed vendor and device identifier for status reporting.
+    /// @returns RpcOk on clean attachment, RpcErrExists when another link is already active, or an explicit error code.
+    public func AttachExternalNetBridge(
+        ownerSlot int32,
+        netSideEp uint64,
+        netRingGrant uint64,
+        mac48 uint64,
+        vendorDeviceId uint64
+    ) int32 {
+        if netSideEp == 0UL || netRingGrant == 0UL || mac48 == 0UL || _netImgVmo == 0UL || _netImgBytes == 0UL {
+            if netSideEp != 0UL {
+                let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            }
+            if netRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if _netRootDevCap != 0UL || _netUseUsbBridge != 0U {
+            let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrExists
+        }
+        if _netUseExtBridge != 0U {
+            if _extBridgeOwnerSlot != ownerSlot {
+                let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+                let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrExists
+            }
+            DetachExternalNetBridge(ownerSlot)
+        }
+
+        _netUseExtBridge = 1U
+        _extBridgeOwnerSlot = ownerSlot
+        _extBridgeMac48 = mac48
+        _extBridgeVidDid = vendorDeviceId
+        _extPendingEp = netSideEp
+        _extPendingRingGrant = netRingGrant
+        NetPresent = 1U
+        if !StartNetService() {
+            NetPresent = 0U
+            _netUseExtBridge = 0U
+            _extBridgeOwnerSlot = -1
+            _extBridgeMac48 = 0UL
+            _extBridgeVidDid = 0UL
+            return SipServiceProtocol.RpcErrIo
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Gracefully stops NET.EXE and clears external bridge state when the owning dynamic network package stops, crashes, or is removed.
+    /// @param ownerSlot Owning dynamic service slot index, or -1 to force detach unconditionally.
+    public func DetachExternalNetBridge(ownerSlot int32) void {
+        if _netUseExtBridge == 0U {
+            return
+        }
+        if ownerSlot >= 0 && _extBridgeOwnerSlot != ownerSlot {
+            return
+        }
+        if _netTask != 0UL {
+            if NetHealthy != 0U && _netCtrlEp != 0UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _netCtrlEp,
+                    NetCtrlRingBase,
+                    SipServiceProtocol.CtrlOpShutdown,
+                    0U,
+                    ServiceBus.AllocCtrlReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if _netThread != 0UL {
+                    var wIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _netThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                }
+            }
+            TeardownNetResources()
+        }
+        _netUseExtBridge = 0U
+        _extBridgeOwnerSlot = -1
+        _extBridgeMac48 = 0UL
+        _extBridgeVidDid = 0UL
+        NetPresent = 0U
+    }
+
     /// Respawns NET.EXE after a supervised fault notification.
     /// @returns True when the replacement NET.EXE initialized cleanly.
     public func RespawnNetDriver() bool {
         NetHealthy = 0U
         TeardownNetResources()
+        if _netUseExtBridge != 0U {
+            _netUseExtBridge = 0U
+            _extBridgeOwnerSlot = -1
+            _extBridgeMac48 = 0UL
+            _extBridgeVidDid = 0UL
+            NetPresent = 0U
+            return false
+        }
         NetRestartCount = NetRestartCount + 1U
         return StartNetService()
     }
@@ -485,8 +644,18 @@ public shared class IoServiceHost {
     /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
     /// @returns RpcOk on success, or an explicit negative RPC error code.
     public func ControlNetService(action uint64) int32 {
-        if NetPresent == 0U || (_netRootDevCap == 0UL && _netUseUsbBridge == 0U) {
+        if NetPresent == 0U || (_netRootDevCap == 0UL && _netUseUsbBridge == 0U && _netUseExtBridge == 0U) {
             return SipServiceProtocol.RpcErrNotFound
+        }
+        if _netUseExtBridge != 0U {
+            if action == 2UL {
+                DetachExternalNetBridge(-1)
+                return SipServiceProtocol.RpcOk
+            }
+            if action == 1UL && NetHealthy != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return SipServiceProtocol.RpcErrDenied
         }
         if action == 1UL {
             if NetHealthy != 0U {
@@ -574,6 +743,10 @@ public shared class IoServiceHost {
             }
             TeardownNetResources()
         }
+        _netUseExtBridge = 0U
+        _extBridgeOwnerSlot = -1
+        _extBridgeMac48 = 0UL
+        _extBridgeVidDid = 0UL
 
         if _usbTask != 0UL {
             if UsbHealthy != 0U && _usbCtrlEp != 0UL {
@@ -815,10 +988,27 @@ public shared class IoServiceHost {
             return false
         }
 
-        if _netUseUsbBridge == 0U {
+        if _netUseUsbBridge == 0U && _netUseExtBridge == 0U {
             if SipAbi.CapGrant(_netRootDevCap, devRights, out devLease) != 0L {
                 let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
                 LastStartError = 0xDEAD6220UL
+                TeardownNetResources()
+                return false
+            }
+        } else if _netUseExtBridge != 0U {
+            usbNetNetEp = _extPendingEp
+            usbNetNetGrant = _extPendingRingGrant
+            _extPendingEp = 0UL
+            _extPendingRingGrant = 0UL
+            if usbNetNetEp == 0UL || usbNetNetGrant == 0UL {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                if usbNetNetEp != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetNetEp, 0UL)
+                }
+                if usbNetNetGrant != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetNetGrant, 1UL)
+                }
+                LastStartError = 0xDEAD6227UL
                 TeardownNetResources()
                 return false
             }
@@ -888,12 +1078,16 @@ public shared class IoServiceHost {
             }
         }
 
-        let activeKind = if _netUseUsbBridge != 0U {
+        let activeKind = if _netUseExtBridge != 0U {
+            uint64(InputNetworkProtocol.NicKindExternalBridge)
+        } else if _netUseUsbBridge != 0U {
             uint64(UsbNetKind)
         } else {
             uint64(_netPciKind)
         }
-        let activeVidDid = if _netUseUsbBridge != 0U {
+        let activeVidDid = if _netUseExtBridge != 0U {
+            _extBridgeVidDid
+        } else if _netUseUsbBridge != 0U {
             UsbNetVendorDeviceId
         } else {
             (uint64(_netDeviceId) << 16) | uint64(_netVendorId)
@@ -903,7 +1097,12 @@ public shared class IoServiceHost {
         SipAbi.WriteU64(NetCtrlRingBase + 0x28UL, _tscHz)
         SipAbi.WriteU64(NetCtrlRingBase + 0x30UL, activeKind)
         SipAbi.WriteU64(NetCtrlRingBase + 0x38UL, activeVidDid)
-        if _netUseUsbBridge != 0U {
+        if _netUseExtBridge != 0U {
+            SipAbi.WriteU64(NetCtrlRingBase + 0x40UL, _extBridgeMac48)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x48UL, 0UL)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, 0UL)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x58UL, 0UL)
+        } else if _netUseUsbBridge != 0U {
             SipAbi.WriteU64(NetCtrlRingBase + 0x40UL, UsbNetMac48)
             SipAbi.WriteU64(NetCtrlRingBase + 0x48UL, 0UL)
             SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, 0UL)
@@ -914,6 +1113,10 @@ public shared class IoServiceHost {
             SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, _netBar4Size)
             SipAbi.WriteU64(NetCtrlRingBase + 0x58UL, _netMsixVectors)
         }
+        HardwareCsprng.CopyPlatformExt(
+            _platformExtVaddr,
+            NetCtrlRingBase + SipServiceProtocol.PlatformExtCtrlRingOffset
+        )
         SipAbi.MemoryFence()
 
         NetLaunchTag = 0x3E020001UL + uint64(NetRestartCount)
@@ -948,7 +1151,7 @@ public shared class IoServiceHost {
 
         var sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, ctrlGrant)
         if sentOk {
-            if _netUseUsbBridge == 0U {
+            if _netUseUsbBridge == 0U && _netUseExtBridge == 0U {
                 sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, devLease)
             } else {
                 sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, usbNetNetEp) &&
@@ -1151,7 +1354,15 @@ public shared class IoServiceHost {
     /// Revokes the active NIC DeviceCap lease or NET.USB bridge resources and reclaims all NET.EXE handles and tracked section VMOs.
     private func TeardownNetResources() void {
         NetHealthy = 0U
-        if _netRootDevCap != 0UL && _netUseUsbBridge == 0U {
+        if _extPendingEp != 0UL {
+            let _ = SipAbi.CapRevoke(_extPendingEp, 0UL)
+            _extPendingEp = 0UL
+        }
+        if _extPendingRingGrant != 0UL {
+            let _ = SipAbi.CapRevoke(_extPendingRingGrant, 1UL)
+            _extPendingRingGrant = 0UL
+        }
+        if _netRootDevCap != 0UL && _netUseUsbBridge == 0U && _netUseExtBridge == 0U {
             let _ = SipAbi.CapRevoke(_netRootDevCap, 0UL)
         }
         if _usbNetChanVmo != 0UL {

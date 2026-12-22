@@ -313,6 +313,7 @@ namespace Basalt.Kernel.Arch.X86_64
             DescriptorTables.LoadSharedIdt();
             CpuLocal.ActivateAp(cpuId);
             LocalApic.EnableCurrentCore();
+            ArchHal.ConfigureCurrentCoreAutonomousIdle();
 
             CpuLocalData* self = CpuLocal.Current();
             ulong rip = CpuNative.GetCurrentRip();

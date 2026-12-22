@@ -75,6 +75,7 @@ public shared class AhciDriverProgram {
         var visibleBlocks uint64 = 0UL
         var serialWord uint64 = 0UL
         var hasWriteCache = false
+        var isReadOnlyFat32 = false
         let provGuard = DiskProvisionGuard()
 
         let initSt = AhciController.Initialize(
@@ -91,7 +92,8 @@ public shared class AhciDriverProgram {
             out partBaseLba,
             out visibleBlocks,
             out serialWord,
-            out hasWriteCache
+            out hasWriteCache,
+            out isReadOnlyFat32
         )
         if initSt != 1 {
             let code = if initSt == 2 {
@@ -144,6 +146,14 @@ public shared class AhciDriverProgram {
         SipAbi.WriteU64(CtrlRingBase + 0x28UL, visibleBlocks)
         SipAbi.WriteU64(CtrlRingBase + 0x30UL, 512UL)
         SipAbi.WriteU64(CtrlRingBase + 0x38UL, serialWord)
+        SipAbi.WriteU64(
+            CtrlRingBase + 0x40UL,
+            if isReadOnlyFat32 {
+                1UL
+            } else {
+                0UL
+            }
+        )
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
@@ -265,7 +275,7 @@ public shared class AhciDriverProgram {
                                 hasWriteCache,
                                 s,
                                 clientIsAdmin[s] != 0U,
-                                readOnlyCompat,
+                                readOnlyCompat || isReadOnlyFat32,
                                 clientEp[s],
                                 opCode,
                                 arg0,
@@ -500,6 +510,7 @@ public shared class AhciDriverProgram {
             }
             var newBase uint64 = 0UL
             var newVis uint64 = 0UL
+            var newRoFat = false
             if AhciController.InspectPartitionSafety(
                 abarVirt,
                 portBase,
@@ -510,7 +521,8 @@ public shared class AhciDriverProgram {
                 serialWord,
                 provGuard,
                 out newBase,
-                out newVis
+                out newVis,
+                out newRoFat
             ) {
                 partBaseLba = newBase
                 visibleBlocks = newVis
@@ -531,7 +543,7 @@ public shared class AhciDriverProgram {
 
         if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
             var vmoHandle uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out vmoHandle) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmoHandle) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let pageCount = (arg0 + 4095UL) >> 12

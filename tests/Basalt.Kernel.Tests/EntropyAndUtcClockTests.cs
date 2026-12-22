@@ -1,0 +1,591 @@
+using System;
+using System.Runtime.InteropServices;
+using Basalt.ImageBuilder;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Uefi;
+
+namespace Basalt.Kernel.Tests
+{
+    /// <summary>Deterministic host unit tests covering UEFI GetTime Gregorian-to-Unix UTC conversion, EFI_RNG_PROTOCOL capture, trivial-RNG rejection, hardware seed mixing, and BasaltBootPlatformExt layout.</summary>
+    internal static unsafe class EntropyAndUtcClockTests
+    {
+        /// <summary>Mock UEFI GetTime value returned by <see cref="MockGetTime"/>.</summary>
+        private static EfiTime _mockTime;
+
+        /// <summary>Mock UEFI GetTime status code returned by <see cref="MockGetTime"/>.</summary>
+        private static ulong _mockTimeStatus;
+
+        /// <summary>Mock EFI_RNG_PROTOCOL behavior selector (0=distinct bytes, 1=all-zero, 2=all-FF, 3=error status).</summary>
+        private static int _mockRngMode;
+
+        /// <summary>Mock EFI_RNG_PROTOCOL instance returned by <see cref="MockLocateProtocol"/>.</summary>
+        private static EfiRngProtocol _mockRngProto;
+
+        /// <summary>Runs all deterministic UEFI entropy, UTC clock, and BasaltBootPlatformExt unit tests.</summary>
+        internal static void Run()
+        {
+            TestPlatformExtStructLayout();
+            TestEfiTimeConversionVectors();
+            TestPreExitBootServicesCaptureAndFiltering();
+        }
+
+        /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
+        /// <param name="cond">Boolean condition.</param>
+        /// <param name="message">Failure diagnostic message.</param>
+        private static void Assert(bool cond, string message)
+        {
+            if (!cond)
+            {
+                throw new InvalidOperationException($"[EntropyUtcTests] {message}");
+            }
+        }
+
+        /// <summary>Verifies BasaltBootPlatformExt matches its exact 128-byte ABI contract.</summary>
+        private static void TestPlatformExtStructLayout()
+        {
+            Assert(sizeof(BasaltBootPlatformExt) == 128, $"BasaltBootPlatformExt expected 128 bytes, got {sizeof(BasaltBootPlatformExt)}");
+            Assert(sizeof(EfiTime) == 16, $"EfiTime expected 16 bytes, got {sizeof(EfiTime)}");
+        }
+
+        /// <summary>Verifies proleptic Gregorian UEFI EFI_TIME conversion across leap days, timezones, leap seconds, and invalid inputs.</summary>
+        private static void TestEfiTimeConversionVectors()
+        {
+            EfiTime epoch = new EfiTime
+            {
+                Year = 1970,
+                Month = 1,
+                Day = 1,
+                Hour = 0,
+                Minute = 0,
+                Second = 0,
+                TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in epoch, out ulong sEpoch) && sEpoch == 0UL, "Unix epoch conversion failed");
+
+            EfiTime leap2024 = new EfiTime
+            {
+                Year = 2024,
+                Month = 2,
+                Day = 29,
+                Hour = 23,
+                Minute = 59,
+                Second = 59,
+                TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in leap2024, out ulong sLeap) && sLeap == 1709251199UL, $"2024-02-29 expected 1709251199, got {sLeap}");
+
+            EfiTime target2026 = new EfiTime
+            {
+                Year = 2026,
+                Month = 12,
+                Day = 17,
+                Hour = 12,
+                Minute = 0,
+                Second = 0,
+                TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in target2026, out ulong s2026) && s2026 == 1797508800UL, $"2026-12-17 expected 1797508800, got {s2026}");
+
+            EfiTime tzPlus5 = new EfiTime
+            {
+                Year = 2026,
+                Month = 12,
+                Day = 17,
+                Hour = 7,
+                Minute = 0,
+                Second = 0,
+                TimeZone = 300
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in tzPlus5, out ulong sTzPos) && sTzPos == 1797508800UL, "Positive UEFI TimeZone offset failed");
+
+            EfiTime tzMinus9 = new EfiTime
+            {
+                Year = 2026,
+                Month = 12,
+                Day = 17,
+                Hour = 21,
+                Minute = 0,
+                Second = 60,
+                TimeZone = -540
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in tzMinus9, out ulong sTzNeg) && sTzNeg == 1797508859UL, "Negative TimeZone and leap-second clamp failed");
+
+            EfiTime farFuture = new EfiTime
+            {
+                Year = 2099,
+                Month = 12,
+                Day = 31,
+                Hour = 23,
+                Minute = 59,
+                Second = 59,
+                TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone
+            };
+            Assert(UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in farFuture, out ulong s2099) && s2099 == 4102444799UL, $"2099-12-31 expected 4102444799, got {s2099}");
+
+            EfiTime badLeap = new EfiTime { Year = 2025, Month = 2, Day = 29, Hour = 0, Minute = 0, Second = 0, TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone };
+            Assert(!UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in badLeap, out _), "Non-leap 2025-02-29 must be rejected");
+
+            EfiTime preEpoch = new EfiTime { Year = 1969, Month = 12, Day = 31, Hour = 23, Minute = 59, Second = 59, TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone };
+            Assert(!UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in preEpoch, out _), "Pre-1970 date must be rejected");
+
+            EfiTime badMonth = new EfiTime { Year = 2026, Month = 13, Day = 1, Hour = 0, Minute = 0, Second = 0, TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone };
+            Assert(!UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in badMonth, out _), "Month 13 must be rejected");
+
+            EfiTime badTz = new EfiTime { Year = 2026, Month = 1, Day = 1, Hour = 0, Minute = 0, Second = 0, TimeZone = 2000 };
+            Assert(!UefiEntropyAndTime.TryEfiTimeToUnixUtcSeconds(in badTz, out _), "Out-of-range TimeZone must be rejected");
+        }
+
+        /// <summary>Verifies pre-ExitBootServices EFI_RNG_PROTOCOL and GetTime capture, all-zero/all-FF RNG rejection, and CPU hardware seed mixing.</summary>
+        private static void TestPreExitBootServicesCaptureAndFiltering()
+        {
+            EfiRuntimeServices rt = default;
+            rt.GetTime = &MockGetTime;
+            EfiBootServices bs = default;
+            bs.LocateProtocol = &MockLocateProtocol;
+            _mockRngProto = default;
+            _mockRngProto.GetRng = &MockGetRng;
+
+            EfiSystemTable st = default;
+            st.RuntimeServices = &rt;
+            st.BootServices = &bs;
+
+            _mockTimeStatus = 0UL;
+            _mockTime = new EfiTime
+            {
+                Year = 2026,
+                Month = 12,
+                Day = 17,
+                Hour = 12,
+                Minute = 0,
+                Second = 0,
+                TimeZone = UefiEntropyAndTime.EfiUnspecifiedTimeZone
+            };
+            _mockRngMode = 0;
+
+            UefiEntropyAndTime.CapturePreExitBootServices(&st, 0x1234_5678UL);
+            Assert(UefiEntropyAndTime.BootUtcSeconds == 1797508800UL, "Captured BootUtcSeconds mismatch");
+            Assert(UefiEntropyAndTime.BootCycleAnchor == 0x1234_5678UL, "Captured BootCycleAnchor mismatch");
+            Assert((UefiEntropyAndTime.UtcSourceFlags & UefiEntropyAndTime.UtcSourceUefiRtc) != 0u, "UtcSourceUefiRtc must be set");
+            Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceUefiRng) != 0u, "EntropySourceUefiRng must be set");
+            ulong preMix0 = UefiEntropyAndTime.SeedWord0;
+            Assert(preMix0 != 0UL, "SeedWord0 should be populated from EFI_RNG_PROTOCOL");
+
+            ulong* hwWords = stackalloc ulong[4];
+            hwWords[0] = 0xA1B2C3D4E5F60718UL;
+            hwWords[1] = 0x1122334455667788UL;
+            hwWords[2] = 0xCAFEBABE12345678UL;
+            hwWords[3] = 0x0F1E2D3C4B5A6978UL;
+            UefiEntropyAndTime.MixHardwareEntropy(UefiEntropyAndTime.EntropySourceCpuRng | UefiEntropyAndTime.EntropySourceCpuRdSeed, hwWords, 4, 0x99887766UL);
+            Assert(UefiEntropyAndTime.SeedWord0 != preMix0, "MixHardwareEntropy must avalanche seed pool");
+            Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceCpuRng) != 0u, "CPU RNG bit missing after mix");
+            Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceCpuRdSeed) != 0u, "CPU RDSEED bit missing after mix");
+
+            _mockRngMode = 1;
+            UefiEntropyAndTime.CapturePreExitBootServices(&st, 0x2000UL);
+            Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceUefiRng) == 0u, "All-zero EFI_RNG output must be rejected");
+
+            _mockRngMode = 2;
+            UefiEntropyAndTime.CapturePreExitBootServices(&st, 0x3000UL);
+            Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceUefiRng) == 0u, "All-0xFF EFI_RNG output must be rejected");
+
+            UefiEntropyAndTime.MixHardwareEntropy(0u, null, 0, 0x4444UL);
+            Assert(UefiEntropyAndTime.EntropySourceFlags == 0u, "No hardware entropy must keep EntropySourceFlags == 0");
+            Assert(UefiEntropyAndTime.SeedWord0 == 0UL && UefiEntropyAndTime.SeedWord7 == 0UL, "No hardware entropy must not synthesize seed words from cycle counter");
+
+            UefiEntropyAndTime.Reset();
+            TestBootSetAuthenticatorContracts();
+        }
+
+        /// <summary>Verifies <see cref="BootSetAuthenticator"/> accepts valid x64 and ARM64 signed boot sets and rejects every tamper, omission, arch mismatch, policy violation, and extra-SIP case.</summary>
+        private static void TestBootSetAuthenticatorContracts()
+        {
+            ulong[] tags =
+            [
+                0x0000_0000_4943_4841UL,
+                0x0045_4C4F_534E_4F43UL,
+                0x0000_0000_0000_5346UL,
+                0x0000_0000_0054_454EUL,
+                0x0000_0000_454D_564EUL,
+                0x5349_5652_4550_5553UL,
+                0x0000_0000_4943_4858UL
+            ];
+
+            VerifyBootSetForArch(isArm64: false, expectedMachine: 0x8664u, tags);
+            VerifyBootSetForArch(isArm64: true, expectedMachine: 0xAA64u, tags);
+            VerifyBasaltSlotStateMachine();
+            VerifyReleaseSigningSeparation();
+        }
+
+        /// <summary>Runs valid and adversarial <see cref="BootSetAuthenticator"/> cases for one target architecture.</summary>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="expectedMachine">PE32+ machine code (`0x8664` or `0xAA64`).</param>
+        /// <param name="tags">Canonical 7 Base OS SIP tags.</param>
+        private static void VerifyBootSetForArch(bool isArm64, uint expectedMachine, ulong[] tags)
+        {
+            byte[] kernel = MakeMinimalPe32Plus(expectedMachine, 0x10);
+            byte[][] sips = new byte[7][];
+            for (int i = 0; i < 7; i++)
+            {
+                sips[i] = MakeMinimalPe32Plus(expectedMachine, (byte)(0x20 + i));
+            }
+            string signedCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.0",
+                kernel,
+                sips);
+            byte[] cfgBytes = System.Text.Encoding.ASCII.GetBytes(signedCfg);
+
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Valid signed boot set must authenticate");
+
+            byte[] badCfg = (byte[])cfgBytes.Clone();
+            badCfg[20] ^= 0x01;
+            Assert(InvokeBootSetAuth(badCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Modified BOOT.CFG must fail signature");
+
+            byte[] unsignedCfg = System.Text.Encoding.ASCII.GetBytes("root=SUPERVISOR profile=default auto_halt=0\n");
+            Assert(InvokeBootSetAuth(unsignedCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Unsigned BOOT.CFG must fail");
+
+            Assert(InvokeBootSetAuth(cfgBytes, true, expectedMachine, kernel, tags, sips) == BootSetAuthResult.LoadOptionsViolation, "Disallowed LoadOptions must fail");
+
+            uint wrongMachine = isArm64 ? 0x8664u : 0xAA64u;
+            Assert(InvokeBootSetAuth(cfgBytes, false, wrongMachine, kernel, tags, sips) == BootSetAuthResult.ArchMismatch, "Wrong architecture must fail");
+
+            byte[] badKernel = (byte[])kernel.Clone();
+            badKernel[200] ^= 0x01;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, badKernel, tags, sips) == BootSetAuthResult.KernelMismatch, "Modified kernel must fail");
+
+            for (int i = 0; i < 7; i++)
+            {
+                byte[] orig = sips[i];
+                byte[] tampered = (byte[])orig.Clone();
+                tampered[200] ^= 0x01;
+                sips[i] = tampered;
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.SipDigestMismatch, "Tampered SIP must fail");
+                sips[i] = orig;
+
+                byte[][] missingSips = new byte[6][];
+                ulong[] missingTags = new ulong[6];
+                int dst = 0;
+                for (int j = 0; j < 7; j++)
+                {
+                    if (j == i)
+                    {
+                        continue;
+                    }
+                    missingSips[dst] = sips[j];
+                    missingTags[dst] = tags[j];
+                    dst++;
+                }
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, missingTags, missingSips) == BootSetAuthResult.IncompleteOrExtraSips, "Missing SIP must fail");
+            }
+
+            byte[][] extraSips = new byte[8][];
+            ulong[] extraTags = new ulong[8];
+            for (int i = 0; i < 7; i++)
+            {
+                extraSips[i] = sips[i];
+                extraTags[i] = tags[i];
+            }
+            extraSips[7] = MakeMinimalPe32Plus(expectedMachine, 0x99);
+            extraTags[7] = 0x4B48434E52454BUL;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, extraTags, extraSips) == BootSetAuthResult.IncompleteOrExtraSips, "Extra unauthorized image must fail");
+
+            byte[] hwcheckCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=hwcheck auto_halt=0", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(hwcheckCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Signed hwcheck policy must authenticate");
+
+            byte[] badPolicyCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=memory-caps auto_halt=1", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(badPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "Disallowed Base OS policy must fail");
+        }
+
+        /// <summary>Verifies <see cref="BasaltSlotState"/> CRC-32 serialization, corruption rejection, and all A/B trial/rollback/promotion transitions.</summary>
+        private static void VerifyBasaltSlotStateMachine()
+        {
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            BasaltSlotRecord rec = new BasaltSlotRecord
+            {
+                Magic = BasaltSlotState.ExpectedMagic,
+                Version = BasaltSlotState.ExpectedVersion,
+                State = BootSlotLifecycleState.TrialPending,
+                Sequence = 10UL,
+                AttemptsRemaining = 1u,
+                PendingOtaStampSec = 1800000500UL,
+                ConfirmedOtaStampSec = 1800000100UL
+            };
+            BasaltSlotState.Serialize(in rec, buf);
+            Assert(BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out BasaltSlotRecord parsed), "Valid slot state must parse");
+            Assert(parsed.State == BootSlotLifecycleState.TrialPending, "Parsed state mismatch");
+            Assert(parsed.Sequence == 10UL && parsed.AttemptsRemaining == 1u, "Parsed sequence/attempts mismatch");
+            Assert(parsed.PendingOtaStampSec == 1800000500UL && parsed.ConfirmedOtaStampSec == 1800000100UL, "Parsed stamps mismatch");
+
+            buf[20] ^= 0x01;
+            Assert(!BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out _), "Corrupt slot state CRC must be rejected");
+            buf[20] ^= 0x01;
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: false, in parsed, hasMatchingVolatileHandoff: false, out BootSlotAction act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Missing slot file must boot primary");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in parsed, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord next);
+            Assert(act == BootSlotAction.ChainloadNextAsTrial, "TrialPending with attempts must chainload NEXT");
+            Assert(next.State == BootSlotLifecycleState.TrialBooting && next.AttemptsRemaining == 0u && next.Sequence == 11UL, "TrialPending transition mismatch");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "TrialBooting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rolled);
+            Assert(act == BootSlotAction.RollbackFailedTrial, "Unconfirmed TrialBooting without handoff must roll back");
+            Assert(rolled.State == BootSlotLifecycleState.RolledBack && rolled.ConfirmedOtaStampSec == 1800000100UL && rolled.PendingOtaStampSec == 0UL, "Rollback must preserve confirmed floor and clear pending");
+
+            BasaltSlotRecord zeroAttempts = parsed;
+            zeroAttempts.AttemptsRemaining = 0u;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in zeroAttempts, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rbZero);
+            Assert(act == BootSlotAction.RollbackFailedTrial && rbZero.State == BootSlotLifecycleState.RolledBack, "TrialPending with zero attempts must roll back");
+
+            BasaltSlotRecord promoting = parsed;
+            promoting.State = BootSlotLifecycleState.Promoting;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord promNext);
+            Assert(act == BootSlotAction.ChainloadNextForPromotion && promNext.State == BootSlotLifecycleState.Promoting && promNext.Sequence == 11UL, "Promoting without handoff must chainload NEXT to finish promotion");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "Promoting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotRecord confirmed = parsed;
+            confirmed.State = BootSlotLifecycleState.Confirmed;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in confirmed, hasMatchingVolatileHandoff: false, out act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Confirmed state must boot primary");
+        }
+
+        /// <summary>Verifies fail-closed external release signing rejects missing, in-repo, and dev keys and isolates release-signed boot manifests from dev trust anchors.</summary>
+        private static void VerifyReleaseSigningSeparation()
+        {
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing"], out _, out _), "Release signing without key dir must fail");
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing", "--unsigned-only", "--release-keys-dir", "ext"], out _, out _), "Conflicting signing flags must fail");
+
+            string repoRoot = System.IO.Directory.GetCurrentDirectory();
+            string inRepoDir = System.IO.Path.Combine(repoRoot, "artifacts", "in-repo-keys-test");
+            bool threwInRepo = false;
+            try
+            {
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(inRepoDir, repoRoot);
+            }
+            catch (InvalidOperationException)
+            {
+                threwInRepo = true;
+            }
+            Assert(threwInRepo, "In-repo release key directory must be rejected");
+
+            string tempKeysDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relkeys-test-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                System.IO.Directory.CreateDirectory(tempKeysDir);
+                using (System.Security.Cryptography.RSA rsa = System.Security.Cryptography.RSA.Create(2048))
+                {
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(tempKeysDir, "db.key.pem"), rsa.ExportPkcs8PrivateKeyPem());
+                    var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                        "CN=Basalt External Test DB",
+                        rsa,
+                        System.Security.Cryptography.HashAlgorithmName.SHA256,
+                        System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                    using System.Security.Cryptography.X509Certificates.X509Certificate2 cert = req.CreateSelfSigned(
+                        System.DateTimeOffset.UtcNow.AddDays(-1),
+                        System.DateTimeOffset.UtcNow.AddYears(1));
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "db.cert.der"), cert.RawData);
+                }
+                byte[] extRootEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRootMl = new byte[32];
+                byte[] extRelEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRelMl = new byte[32];
+                extRootEd[0] = 0xA1;
+                extRootMl[0] = 0xB2;
+                extRelEd[0] = 0xC3;
+                extRelMl[0] = 0xD4;
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), extRootEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.mldsa87.seed"), extRootMl);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.ed448.seed"), extRelEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.mldsa87.seed"), extRelMl);
+
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                Assert(ReleaseSigningProvider.IsReleaseModeActive, "Release mode must report active");
+
+                byte[] kernel = MakeMinimalPe32Plus(0x8664u, 0x10);
+                byte[][] sips = new byte[7][];
+                ulong[] tags =
+                [
+                    0x0000_0000_4943_4841UL,
+                    0x0045_4C4F_534E_4F43UL,
+                    0x0000_0000_0000_5346UL,
+                    0x0000_0000_0054_454EUL,
+                    0x0000_0000_454D_564EUL,
+                    0x5349_5652_4550_5553UL,
+                    0x0000_0000_4943_4858UL
+                ];
+                for (int i = 0; i < 7; i++)
+                {
+                    sips[i] = MakeMinimalPe32Plus(0x8664u, (byte)(0x20 + i));
+                }
+                byte[] relCfg = System.Text.Encoding.ASCII.GetBytes(
+                    BootSetManifestBuilder.BuildSignedBootCfg(false, "root=SUPERVISOR profile=default auto_halt=0", "1.0.0", kernel, sips));
+                Assert(InvokeBootSetAuth(relCfg, false, 0x8664u, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Dev verifier must reject external release-signed BOOT.CFG");
+
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
+                bool threwDevSeed = false;
+                try
+                {
+                    ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwDevSeed = true;
+                }
+                Assert(threwDevSeed, "Release signing must reject development Tier-1 root seeds");
+            }
+            finally
+            {
+                ReleaseSigningProvider.ResetToDevSigning();
+                if (System.IO.Directory.Exists(tempKeysDir))
+                {
+                    System.IO.Directory.Delete(tempKeysDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>
+        /// <param name="cfgBytes">ASCII `BOOT.CFG` bytes.</param>
+        /// <param name="loadOptsForbidden">Simulated LoadOptions policy violation flag.</param>
+        /// <param name="expectedMachine">Expected PE32+ machine code.</param>
+        /// <param name="kernelBytes">Kernel image bytes.</param>
+        /// <param name="tags">Staged SIP tags.</param>
+        /// <param name="sips">Staged SIP byte arrays.</param>
+        /// <returns>Authentication outcome.</returns>
+        private static BootSetAuthResult InvokeBootSetAuth(
+            byte[] cfgBytes,
+            bool loadOptsForbidden,
+            uint expectedMachine,
+            byte[] kernelBytes,
+            ulong[] tags,
+            byte[][] sips)
+        {
+            BootConfig parsed = BootOptions.CreateDefault();
+            fixed (byte* cfgPtr = cfgBytes)
+            fixed (byte* kernPtr = kernelBytes)
+            fixed (ulong* tagPtr = tags)
+            {
+                BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref parsed);
+                byte** dataPtrs = stackalloc byte*[sips.Length];
+                nuint* lens = stackalloc nuint[sips.Length];
+                System.Runtime.InteropServices.GCHandle[] pins = new System.Runtime.InteropServices.GCHandle[sips.Length];
+                try
+                {
+                    for (int i = 0; i < sips.Length; i++)
+                    {
+                        pins[i] = System.Runtime.InteropServices.GCHandle.Alloc(sips[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                        dataPtrs[i] = (byte*)pins[i].AddrOfPinnedObject();
+                        lens[i] = (nuint)sips[i].Length;
+                    }
+                    return BootSetAuthenticator.VerifyBootSet(
+                        cfgPtr,
+                        cfgBytes.Length,
+                        in parsed,
+                        loadOptsForbidden,
+                        expectedMachine,
+                        kernPtr,
+                        (nuint)kernelBytes.Length,
+                        (uint)sips.Length,
+                        tagPtr,
+                        dataPtrs,
+                        lens);
+                }
+                finally
+                {
+                    for (int i = 0; i < pins.Length; i++)
+                    {
+                        if (pins[i].IsAllocated)
+                        {
+                            pins[i].Free();
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>Builds a minimal 256-byte synthetic PE32+ header buffer for unit testing <see cref="BootSetAuthenticator"/>.</summary>
+        /// <param name="machine">COFF machine identifier (`0x8664` or `0xAA64`).</param>
+        /// <param name="salt">Payload byte making each test image digest distinct.</param>
+        /// <returns>256-byte synthetic PE32+ array.</returns>
+        private static byte[] MakeMinimalPe32Plus(uint machine, byte salt)
+        {
+            byte[] pe = new byte[256];
+            pe[0] = (byte)'M';
+            pe[1] = (byte)'Z';
+            pe[0x3C] = 0x80;
+            pe[0x80] = (byte)'P';
+            pe[0x81] = (byte)'E';
+            pe[0x84] = (byte)(machine & 0xFFu);
+            pe[0x85] = (byte)((machine >> 8) & 0xFFu);
+            pe[0x98] = 0x0B;
+            pe[0x99] = 0x02;
+            pe[200] = salt;
+            return pe;
+        }
+
+        /// <summary>Unmanaged UEFI RuntimeServices.GetTime mock callback.</summary>
+        /// <param name="time">Destination EFI_TIME pointer.</param>
+        /// <param name="capabilities">Optional capabilities pointer.</param>
+        /// <returns>Mock UEFI status code.</returns>
+        [UnmanagedCallersOnly]
+        private static ulong MockGetTime(EfiTime* time, void* capabilities)
+        {
+            if (time != null)
+            {
+                *time = _mockTime;
+            }
+            return _mockTimeStatus;
+        }
+
+        /// <summary>Unmanaged UEFI BootServices.LocateProtocol mock callback resolving <see cref="EfiGuids.RngProtocol"/>.</summary>
+        /// <param name="protocol">Requested protocol GUID pointer.</param>
+        /// <param name="registration">Optional registration pointer.</param>
+        /// <param name="iface">Receives protocol interface pointer.</param>
+        /// <returns>Zero on match, or non-zero UEFI not-found error.</returns>
+        [UnmanagedCallersOnly]
+        private static ulong MockLocateProtocol(EfiGuid* protocol, void* registration, void** iface)
+        {
+            EfiGuid expected = EfiGuids.RngProtocol;
+            if (protocol != null && protocol->EqualsGuid(in expected) && iface != null)
+            {
+                fixed (EfiRngProtocol* ptr = &_mockRngProto)
+                {
+                    *iface = ptr;
+                }
+                return 0UL;
+            }
+            return 0x800000000000000EUL;
+        }
+
+        /// <summary>Unmanaged UEFI EFI_RNG_PROTOCOL.GetRNG mock callback exercising valid, all-zero, and all-0xFF outputs.</summary>
+        /// <param name="self">Protocol instance pointer.</param>
+        /// <param name="algorithm">Optional algorithm GUID pointer.</param>
+        /// <param name="length">Requested output byte length.</param>
+        /// <param name="buffer">Destination byte buffer.</param>
+        /// <returns>Zero on success, or non-zero error status.</returns>
+        [UnmanagedCallersOnly]
+        private static ulong MockGetRng(EfiRngProtocol* self, EfiGuid* algorithm, nuint length, byte* buffer)
+        {
+            if (_mockRngMode == 3 || buffer == null)
+            {
+                return 0x8000000000000007UL;
+            }
+            for (nuint i = 0; i < length; i++)
+            {
+                buffer[i] = _mockRngMode switch
+                {
+                    1 => 0x00,
+                    2 => 0xFF,
+                    _ => (byte)((i * 37u + 0x5Au) & 0xFFu)
+                };
+            }
+            return 0UL;
+        }
+    }
+}

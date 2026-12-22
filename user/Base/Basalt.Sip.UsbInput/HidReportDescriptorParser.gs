@@ -49,6 +49,12 @@ public class HidPipeFormat {
     /// Bit width of the signed relative mouse Y delta field (8, 12, 16, or 32).
     public var YBitSize uint32 = 0U
 
+    /// Bit offset of the signed relative mouse vertical scroll wheel field (Usage 0x38).
+    public var WheelBitOffset uint32 = 0U
+
+    /// Bit width of the signed relative mouse vertical scroll wheel field (0 when absent).
+    public var WheelBitSize uint32 = 0U
+
     /// Initializes a cleared <see cref="HidPipeFormat"/> descriptor.
     public init() {
         Reset()
@@ -71,6 +77,8 @@ public class HidPipeFormat {
         XBitSize = 0U
         YBitOffset = 0U
         YBitSize = 0U
+        WheelBitOffset = 0U
+        WheelBitSize = 0U
     }
 
     /// Configures this format for the standard 8-byte USB HID Boot Protocol Keyboard report.
@@ -93,6 +101,8 @@ public class HidPipeFormat {
         XBitSize = 8U
         YBitOffset = 16U
         YBitSize = 8U
+        WheelBitOffset = 24U
+        WheelBitSize = 8U
     }
 }
 
@@ -134,10 +144,13 @@ public shared class HidReportDescriptorParser {
             let hdr = uint32(SipAbi.ReadU8(descAddr + uint64(pos)))
             pos = pos + 1U
             if hdr == 0xFEU {
-                if pos + 2U > descLen {
+                if (descLen - pos) < 2U {
                     break
                 }
                 let longLen = uint32(SipAbi.ReadU8(descAddr + uint64(pos)))
+                if (2U + longLen) > (descLen - pos) {
+                    break
+                }
                 pos = pos + 2U + longLen
                 continue
             }
@@ -227,6 +240,10 @@ public shared class HidReportDescriptorParser {
                 usageMin = 0U
                 hasRange = false
             } else if tagType == 0x80U {
+                if reportSize > 64U || reportCount > 256U {
+                    outFmt.Reset()
+                    return false
+                }
                 let totalBits = reportSize * reportCount
                 let idSlot int32 = if curReportId < 16U {
                     int32(curReportId)
@@ -242,6 +259,10 @@ public shared class HidReportDescriptorParser {
                     }
                 }
                 let startBit = bitPos[idSlot]
+                if startBit > 8192U || totalBits > (8192U - startBit) {
+                    outFmt.Reset()
+                    return false
+                }
                 let isConst = (uVal & 1U) != 0U
                 let isVar = (uVal & 2U) != 0U
                 let isRel = (uVal & 4U) != 0U
@@ -326,6 +347,11 @@ public shared class HidReportDescriptorParser {
                                     outFmt.ReportId = curReportId
                                     outFmt.YBitOffset = startBit + (k * reportSize)
                                     outFmt.YBitSize = reportSize
+                                } else if u == 0x38U && outFmt.WheelBitSize == 0U {
+                                    outFmt.Kind = 2U
+                                    outFmt.ReportId = curReportId
+                                    outFmt.WheelBitOffset = startBit + (k * reportSize)
+                                    outFmt.WheelBitSize = reportSize
                                 }
                                 k = k + 1U
                             }
@@ -360,7 +386,7 @@ public shared class HidReportDescriptorParser {
     /// @param bitCount Number of bits to read (1..32).
     /// @returns Extracted unsigned integer value, or 0 when out of bounds.
     public func ReadUnsignedBits(bufAddr uint64, byteLen uint32, bitOffset uint32, bitCount uint32) uint32 {
-        if bitCount == 0U || bitCount > 32U || (bitOffset + bitCount) > (byteLen * 8U) {
+        if bitCount == 0U || bitCount > 32U || (uint64(bitOffset) + uint64(bitCount)) > (uint64(byteLen) * 8UL) {
             return 0U
         }
         var res uint32 = 0U

@@ -29,6 +29,8 @@ namespace Basalt.ImageBuilder
         /// <param name="xhciOutExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="kvStoreOutExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
+        /// <param name="surfSamOutExe">Destination PE32+ path for packaged x64 SURFSAM.EXE.</param>
+        /// <param name="iwlwifiOutExe">Destination PE32+ path for packaged x64 IWLWIFI.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
@@ -71,6 +73,8 @@ namespace Basalt.ImageBuilder
             string xhciOutExe,
             string netOutExe,
             string kvStoreOutExe,
+            string surfSamOutExe,
+            string iwlwifiOutExe,
             string guestElfOut,
             string guestPeOut,
             string appElfOut,
@@ -95,7 +99,9 @@ namespace Basalt.ImageBuilder
             string sysInteropProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
             string sipHeapProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj");
             string sipRuntimeProj = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj");
-            string sdkProj = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.gsproj");
+            string sdkAbiProj = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "Basalt.Sdk.Abi.csproj");
+            string sdkProj = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.csproj");
+            string baseInternalProj = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "Basalt.BaseInternal.gsproj");
             string consoleCoreProj = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj");
             string supProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
             string nvmeProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
@@ -104,11 +110,14 @@ namespace Basalt.ImageBuilder
             string xhciProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj");
             string netProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj");
             string consoleProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "Basalt.Sip.Console.gsproj");
+            string desktopSdkProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Desktop.Sdk", "Basalt.Desktop.Sdk.csproj");
             string gpuDrvProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.GpuDriver", "Basalt.Sip.GpuDriver.gsproj");
             string compProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj");
             string picoProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
             string shellProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
-            string kvStoreProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj");
+            string kvStoreProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Verify.PkgFixture", "Basalt.Verify.PkgFixture.gsproj");
+            string surfSamProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj");
+            string iwlwifiProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "Basalt.Pkg.Iwlwifi.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
@@ -121,7 +130,9 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sipHeapProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sipRuntimeProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(sdkAbiProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sdkProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(baseInternalProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(consoleCoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
@@ -130,11 +141,14 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(xhciProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(netProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(consoleProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(desktopSdkProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(gpuDrvProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(compProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(kvStoreProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(surfSamProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(iwlwifiProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
@@ -148,8 +162,23 @@ namespace Basalt.ImageBuilder
             string sysInteropDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
             string sipHeapDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
             string sipRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string basaltSdkAbiDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "bin", "Release", "net11.0", "Basalt.Sdk.Abi.dll");
             string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
+            string desktopSdkDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Desktop.Sdk", "bin", "Release", "net11.0", "Basalt.Desktop.Sdk.dll");
+            string baseInternalDll = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "bin", "Release", "net11.0", "Basalt.BaseInternal.dll");
             string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
+
+            string basaltAbiHeader = Path.Combine(repoRoot, "user", "Sdk", "Include", "basalt_abi.h");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-x", "c-header",
+                "-fsyntax-only",
+                basaltAbiHeader
+            ], repoRoot);
 
             string sipAbiAsm = Path.Combine(repoRoot, "user", "Sdk", "Arch", "x64", "sip_abi.S");
             string sipAbiObj = Path.Combine(objDir, "sip_abi.obj");
@@ -231,8 +260,10 @@ namespace Basalt.ImageBuilder
                 "-o", kernChkPayloadsObj
             ], repoRoot);
 
-            string[] sdkInputs = [basaltSdkDll];
-            string[] consoleInputs = [basaltSdkDll, consoleCoreDll];
+            string[] sdkInputs = [basaltSdkAbiDll, basaltSdkDll];
+            string[] desktopInputs = [basaltSdkAbiDll, basaltSdkDll, desktopSdkDll];
+            string[] baseInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll];
+            string[] consoleInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll];
 
             string supDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
@@ -240,7 +271,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 supDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -276,7 +307,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 picoDll,
-                sdkInputs,
+                desktopInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -294,7 +325,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 nvmeDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -312,7 +343,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 ahciDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -330,7 +361,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 fsDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -366,7 +397,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 shellDll,
-                consoleInputs,
+                desktopInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -402,7 +433,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 gpuDrvDll,
-                sdkInputs,
+                desktopInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -420,7 +451,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 compDll,
-                sdkInputs,
+                desktopInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -528,7 +559,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 xhciDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -546,7 +577,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 netDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -560,13 +591,13 @@ namespace Basalt.ImageBuilder
 
             string kvStoreDir = Path.GetDirectoryName(kvStoreOutExe) ?? objDir;
             Directory.CreateDirectory(kvStoreDir);
-            string kvStoreDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll");
-            string kvStoreObj = Path.Combine(objDir, "Basalt.Pkg.KeyValueService.obj");
+            string kvStoreDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Verify.PkgFixture", "bin", "Release", "net11.0", "Basalt.Verify.PkgFixture.dll");
+            string kvStoreObj = Path.Combine(objDir, "Basalt.Verify.PkgFixture.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 kvStoreDll,
-                sdkInputs,
+                baseInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -576,6 +607,75 @@ namespace Basalt.ImageBuilder
                 [kvStoreObj, sipAbiObj],
                 "0x140000000",
                 kvStoreOutExe,
+                runProcess);
+
+            string surfSamDir = Path.GetDirectoryName(surfSamOutExe) ?? objDir;
+            Directory.CreateDirectory(surfSamDir);
+            string surfSamDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "bin", "Release", "net11.0", "Basalt.Pkg.SurfaceSam.dll");
+            string surfSamObj = Path.Combine(objDir, "Basalt.Pkg.SurfaceSam.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                surfSamDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                surfSamObj,
+                [surfSamObj, sipAbiObj],
+                "0x140000000",
+                surfSamOutExe,
+                runProcess);
+
+            string iwlwifiDir = Path.GetDirectoryName(iwlwifiOutExe) ?? objDir;
+            Directory.CreateDirectory(iwlwifiDir);
+            string iwlwifiDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "bin", "Release", "net11.0", "Basalt.Pkg.Iwlwifi.dll");
+            string iwlwifiObj = Path.Combine(objDir, "Basalt.Pkg.Iwlwifi.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                iwlwifiDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                iwlwifiObj,
+                [iwlwifiObj, sipAbiObj],
+                "0x140000000",
+                iwlwifiOutExe,
+                runProcess);
+
+            BuildSdkSamples(
+                repoRoot,
+                ilcPath,
+                objDir,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                sipAbiObj,
+                noIncremental,
+                runProcess);
+
+            BuildDesktopDefaultApps(
+                repoRoot,
+                ilcPath,
+                objDir,
+                iwlwifiDir,
+                desktopInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                sipAbiObj,
+                noIncremental,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
@@ -593,6 +693,127 @@ namespace Basalt.ImageBuilder
                 addonCpDllOut,
                 appDx12ExeOut,
                 runProcess);
+        }
+
+        /// <summary>Builds and NativeAOT-links the four split default desktop `KindApp` packages (`basalt.terminal`, `basalt.files`, `basalt.sysmon`, `basalt.settings`) for x86_64.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="objDir">Intermediate object output directory.</param>
+        /// <param name="outDir">Destination directory for compiled x86_64 PE32+ app executables.</param>
+        /// <param name="desktopInputs">Extra SDK DLL inputs including Basalt.Desktop.Sdk.dll.</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll.</param>
+        /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
+        /// <param name="sysRuntimeDll">Path to System.Runtime.dll type-forward facade.</param>
+        /// <param name="sysInteropDll">Path to System.Runtime.InteropServices.dll type-forward facade.</param>
+        /// <param name="sipAbiObj">Compiled x64 sip_abi.obj trampoline.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildDesktopDefaultApps(
+            string repoRoot,
+            string ilcPath,
+            string objDir,
+            string outDir,
+            string[] desktopInputs,
+            string sipHeapDll,
+            string sipRuntimeDll,
+            string zeroCoreDll,
+            string sysRuntimeDll,
+            string sysInteropDll,
+            string sipAbiObj,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            Directory.CreateDirectory(outDir);
+            (string projName, string exeName)[] apps =
+            [
+                ("Basalt.App.Terminal", "TERMINAL.EXE"),
+                ("Basalt.App.Files", "FILES.EXE"),
+                ("Basalt.App.SystemMonitor", "SYSMON.EXE"),
+                ("Basalt.App.Settings", "SETTINGS.EXE")
+            ];
+            foreach ((string projName, string exeName) in apps)
+            {
+                string projPath = Path.Combine(repoRoot, "user", "Packages", projName, projName + ".gsproj");
+                BuildDotnetProject(projPath, repoRoot, noIncremental, runProcess);
+                string dllPath = Path.Combine(repoRoot, "user", "Packages", projName, "bin", "Release", "net11.0", projName + ".dll");
+                string appObj = Path.Combine(objDir, projName + ".obj");
+                string outExe = Path.Combine(outDir, exeName);
+                CompileAndLinkSip(
+                    repoRoot,
+                    ilcPath,
+                    dllPath,
+                    desktopInputs,
+                    sipHeapDll,
+                    sipRuntimeDll,
+                    zeroCoreDll,
+                    sysRuntimeDll,
+                    sysInteropDll,
+                    appObj,
+                    [appObj, sipAbiObj],
+                    "0x140000000",
+                    outExe,
+                    runProcess);
+            }
+        }
+
+        /// <summary>Builds and NativeAOT-links the C# and G# SDK sample projects under samples/ against Basalt.Sdk.Abi and Basalt.Sdk.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="objDir">Intermediate object and sample executable output directory.</param>
+        /// <param name="sdkInputs">Extra public SDK DLL inputs (Basalt.Sdk.Abi.dll and Basalt.Sdk.dll).</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll.</param>
+        /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
+        /// <param name="sysRuntimeDll">Path to System.Runtime.dll type-forward facade.</param>
+        /// <param name="sysInteropDll">Path to System.Runtime.InteropServices.dll type-forward facade.</param>
+        /// <param name="sipAbiObj">Compiled x64 sip_abi.obj trampoline.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildSdkSamples(
+            string repoRoot,
+            string ilcPath,
+            string objDir,
+            string[] sdkInputs,
+            string sipHeapDll,
+            string sipRuntimeDll,
+            string zeroCoreDll,
+            string sysRuntimeDll,
+            string sysInteropDll,
+            string sipAbiObj,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            string samplesOutDir = Path.Combine(objDir, "samples");
+            Directory.CreateDirectory(samplesOutDir);
+
+            string helloProj = Path.Combine(repoRoot, "samples", "HelloApp", "HelloApp.csproj");
+            string echoProj = Path.Combine(repoRoot, "samples", "EchoService", "EchoService.gsproj");
+            string drvProj = Path.Combine(repoRoot, "samples", "MinimalDriver", "MinimalDriver.csproj");
+
+            BuildDotnetProject(helloProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(echoProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(drvProj, repoRoot, noIncremental, runProcess);
+
+            string helloDll = Path.Combine(repoRoot, "samples", "HelloApp", "bin", "Release", "net11.0", "Basalt.Sample.HelloApp.dll");
+            string echoDll = Path.Combine(repoRoot, "samples", "EchoService", "bin", "Release", "net11.0", "Basalt.Sample.EchoService.dll");
+            string drvDll = Path.Combine(repoRoot, "samples", "MinimalDriver", "bin", "Release", "net11.0", "Basalt.Sample.MinimalDriver.dll");
+
+            string helloObj = Path.Combine(samplesOutDir, "Basalt.Sample.HelloApp.obj");
+            string echoObj = Path.Combine(samplesOutDir, "Basalt.Sample.EchoService.obj");
+            string drvObj = Path.Combine(samplesOutDir, "Basalt.Sample.MinimalDriver.obj");
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, helloDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                helloObj, [helloObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "HELLOAPP.EXE"), runProcess);
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, echoDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                echoObj, [echoObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "ECHOSVC.EXE"), runProcess);
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, drvDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                drvObj, [drvObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "MINDRV.EXE"), runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -1375,7 +1596,7 @@ namespace Basalt.ImageBuilder
             string outExe,
             Action<string, string[], string> runProcess)
         {
-            string[] ilcArgs = new string[extraInputDlls.Length + 23];
+            string[] ilcArgs = new string[extraInputDlls.Length + 24];
             int idx = 0;
             ilcArgs[idx++] = sipDll;
             for (int i = 0; i < extraInputDlls.Length; i++)
@@ -1401,6 +1622,7 @@ namespace Basalt.ImageBuilder
             ilcArgs[idx++] = "--noinlinetls";
             ilcArgs[idx++] = "--noscan";
             ilcArgs[idx++] = "--nativelib";
+            ilcArgs[idx++] = "--warnaserror";
             ilcArgs[idx++] = "-O";
             ilcArgs[idx++] = "-o";
             ilcArgs[idx++] = outObj;

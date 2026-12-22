@@ -52,6 +52,15 @@ namespace Basalt.Kernel.Platform
         /// <summary>When true, the next <see cref="IommuProgramIrteAndMsix"/> call simulates a hardware IEC flush timeout.</summary>
         internal static bool FailNextIommuIecFlush;
 
+        /// <summary>Optional simulated PCIe ECAM physical base address enabling hardware BAR-sizing mask semantics in <see cref="WriteMmioU32"/>.</summary>
+        internal static ulong SimulatedEcamBasePhys;
+
+        /// <summary>Optional simulated PCIe ECAM byte length (0 disables BAR-sizing emulation).</summary>
+        internal static ulong SimulatedEcamByteLen;
+
+        /// <summary>Low 32-bit BAR size mask returned when 0xFFFF_FFFF is written to an implemented BAR inside the simulated ECAM range.</summary>
+        internal static uint SimulatedBarSizeMaskLow;
+
         /// <summary>Gets the count of single-page TLB invalidations observed during the current test.</summary>
         internal static ulong InvlpgCount => Volatile.Read(ref _invlpgCount);
 
@@ -95,6 +104,9 @@ namespace Basalt.Kernel.Platform
             FailNextIommuDomainSync = false;
             FailNextIommuIotlbFlush = false;
             FailNextIommuIecFlush = false;
+            SimulatedEcamBasePhys = 0UL;
+            SimulatedEcamByteLen = 0UL;
+            SimulatedBarSizeMaskLow = 0u;
             _heldLockRankMask = 0;
         }
 
@@ -142,26 +154,37 @@ namespace Basalt.Kernel.Platform
             return pml4Phys != 0UL;
         }
 
+        /// <summary>Maximum number of contiguous 4 KB pages invalidated individually before escalating to a full non-global TLB flush.</summary>
+        internal const uint MaxRangeShootdownPages = 32u;
+
         /// <summary>Records a global TLB flush event atomically.</summary>
         internal static void FlushTlbGlobal()
         {
             Interlocked.Increment(ref _tlbFlushCount);
         }
 
-        /// <summary>Records a targeted or full TLB shootdown event atomically.</summary>
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached context tag coherent.</summary>
+        /// <returns>True in host tests.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown()
+        {
+            return true;
+        }
+
+        /// <summary>Records a targeted, ranged, or full TLB shootdown event atomically.</summary>
         /// <param name="activeCpuMask">Multi-word bitmask of CPUs holding the target CR3.</param>
-        /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
+        /// <param name="vaddr">Starting virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True for a full non-global TLB flush.</param>
-        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
+        /// <param name="pageCount">Number of contiguous 4 KB pages invalidated when <paramref name="fullFlush"/> is false.</param>
+        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush, uint pageCount = 1u)
         {
             Interlocked.Increment(ref _tlbShootdownCount);
-            if (fullFlush)
+            if (fullFlush || pageCount == 0u || pageCount > MaxRangeShootdownPages)
             {
                 Interlocked.Increment(ref _tlbFlushCount);
             }
             else
             {
-                Interlocked.Increment(ref _invlpgCount);
+                Interlocked.Add(ref _invlpgCount, pageCount);
             }
         }
 
@@ -376,6 +399,29 @@ namespace Basalt.Kernel.Platform
         /// <param name="value">32-bit value to store.</param>
         internal static void WriteMmioU32(ulong physAddr, uint value)
         {
+            if (SimulatedEcamByteLen != 0UL &&
+                physAddr >= SimulatedEcamBasePhys &&
+                physAddr < SimulatedEcamBasePhys + SimulatedEcamByteLen)
+            {
+                uint regOff = (uint)(physAddr & 0xFFFu);
+                if (regOff >= 0x10u && regOff <= 0x24u && value == 0xFFFF_FFFFu)
+                {
+                    uint prev = Volatile.Read(ref *(uint*)PhysToVirt(physAddr));
+                    if ((regOff & 7u) == 4u && regOff >= 0x14u)
+                    {
+                        uint prevLow = Volatile.Read(ref *(uint*)PhysToVirt(physAddr - 4UL));
+                        value = (((prevLow >> 1) & 3u) == 2u) ? 0xFFFF_FFFFu : 0u;
+                    }
+                    else if (prev == 0u)
+                    {
+                        value = 0u;
+                    }
+                    else
+                    {
+                        value = (SimulatedBarSizeMaskLow & ~0xFu) | (prev & 0xFu);
+                    }
+                }
+            }
             Volatile.Write(ref *(uint*)PhysToVirt(physAddr), value);
         }
 
@@ -477,7 +523,18 @@ namespace Basalt.Kernel.Platform
                 }
                 return false;
             }
-            if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
+            bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
+            if (isLegacyMsi)
+            {
+                ulong ecamPhys = msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL;
+                byte msiCapOff = (byte)((msixEntryPhys >> 48) & 0xFFUL);
+                if (ecamPhys != 0 && msiCapOff >= 0x40 && ecamPhys + 4096UL <= ArenaSize)
+                {
+                    uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
+                    Basalt.Kernel.Io.PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, addrLow, 0u, 0, enable);
+                }
+            }
+            else if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
             {
                 uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
                 WriteMmioU32(msixEntryPhys + 0UL, addrLow);
@@ -486,6 +543,13 @@ namespace Basalt.Kernel.Platform
                 WriteMmioU32(msixEntryPhys + 12UL, enable ? 0u : 1u);
             }
             return true;
+        }
+
+        /// <summary>No-op millisecond delay stub keeping host unit tests deterministic and fast.</summary>
+        /// <param name="milliseconds">Requested delay in milliseconds (unused in host tests).</param>
+        internal static void DelayMilliseconds(uint milliseconds)
+        {
+            _ = milliseconds;
         }
 
         /// <summary>Throws an exception immediately when a kernel subsystem invokes a fatal panic in host tests.</summary>

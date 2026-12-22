@@ -3,7 +3,7 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 29-assembly XML doc audits, invariant checks, and dual-architecture QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 31-assembly XML doc audits, invariant checks, and dual-architecture QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
@@ -68,8 +68,22 @@ namespace Basalt.Verify
                     return 0;
                 }
 
+                if (options.Mode == "soak" && options.SoakHostOnly)
+                {
+                    ProcessRunner.RunChecked("dotnet", [
+                        "build", testsProj, "-c", "Release", "-warnaserror", "-nologo"
+                    ], repoRoot);
+                    AdversarialSoakRunner.RunHostOnly(repoRoot, testsProj, options);
+                    return 0;
+                }
+
                 ProcessRunner.RunChecked("dotnet", [
                     "build", imageBuilderProj, "-c", "Release", "-warnaserror", "-nologo"
+                ], repoRoot);
+
+                string sdkCliProj = Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "Basalt.Sdk.Cli.csproj");
+                ProcessRunner.RunChecked("dotnet", [
+                    "build", sdkCliProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);
 
                 ProcessRunner.RunChecked("dotnet", [
@@ -111,6 +125,8 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(xhciExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(netExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "SURFSAM.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "IWLWIFI.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
                 PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);
@@ -144,7 +160,45 @@ namespace Basalt.Verify
                     PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(arm64BasaltDir, sipFile), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 }
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "GPUDRV.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "COMP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SHELL.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                string[] desktopAppBins = ["TERMINAL.EXE", "FILES.EXE", "SYSMON.EXE", "SETTINGS.EXE"];
+                foreach (string appBin in desktopAppBins)
+                {
+                    PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "x64", appBin), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
+                    PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", appBin), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                }
                 PeImageAudit.VerifyArm64Ring0FastPathVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "arm64", "Basalt.Kernel.obj"));
+
+                if (options.Mode == "soak")
+                {
+                    AdversarialSoakRunner.RunFull(
+                        repoRoot,
+                        imageBuilderDll,
+                        testsProj,
+                        bootEfi,
+                        arm64BootEfi,
+                        expectedSha256,
+                        options);
+                    Console.WriteLine("[VERIFY] soak passed all gates");
+                    return 0;
+                }
+
+                if (options.Mode == "perf-suite")
+                {
+                    PerfSuiteRunner.RunAll(
+                        repoRoot,
+                        imageBuilderDll,
+                        bootEfi,
+                        arm64BootEfi,
+                        expectedSha256,
+                        options);
+                    Console.WriteLine("[VERIFY] perf-suite passed all gates");
+                    return 0;
+                }
 
                 if (options.Mode == "arm64-checks")
                 {
@@ -154,7 +208,7 @@ namespace Basalt.Verify
                 }
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "boot"]
+                    ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "quota-fairness", "adversarial-r0", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)
@@ -164,7 +218,12 @@ namespace Basalt.Verify
 
                 if (options.Mode == "all")
                 {
-                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: false);
+                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: !options.AllowSkipArm64);
+                }
+
+                if (options.Mode is "all" or "boot" or "arm64-checks")
+                {
+                    PeImageAudit.VerifyShippableReleaseMediaInventoryAndDigests(repoRoot);
                 }
 
                 if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))
