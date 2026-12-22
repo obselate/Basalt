@@ -232,6 +232,9 @@ public shared class ServiceBus {
     /// Non-zero when FS.EXE is online and healthy.
     private var _fsHealthy uint32 = 0U
 
+    /// True when Supervisor's CSPRNG was seeded from validated hardware entropy in BasaltBootPlatformExt.
+    private var _entropyReady bool = false
+
     /// Resident SHELL.EXE task capability handle in interactive desktop mode.
     private var _shellTask uint64 = 0UL
 
@@ -2689,7 +2692,13 @@ public shared class ServiceBus {
 
         var srcVmo uint64 = 0UL
         var imgBytes uint64 = 0UL
-        if imageTag == 0UL {
+        let isBootCfg = imageTag == 0x00474643544F4F42UL
+        if isBootCfg {
+            if _platformExtVaddr != 0UL {
+                srcVmo = SipAbi.ReadU64(_platformExtVaddr + 0x70UL)
+                imgBytes = SipAbi.ReadU64(_platformExtVaddr + 0x78UL)
+            }
+        } else if imageTag == 0UL {
             srcVmo = SipAbi.ReadU64(_bootInfoVaddr + 0x78UL)
             imgBytes = uint64(SipAbi.ReadU32(_bootInfoVaddr + 0x3CUL))
         } else {
@@ -2700,7 +2709,15 @@ public shared class ServiceBus {
         }
 
         var hdrMapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, srcVmo, DirListScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out hdrMapped) == 0L {
+        if !isBootCfg && SipAbi.VmoMap(
+            0UL,
+            srcVmo,
+            DirListScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtRead,
+            out hdrMapped
+        ) == 0L {
             let peOff = uint64(SipAbi.ReadU32(DirListScratchBase + 0x3CUL))
             if peOff >= 0x40UL && peOff + 6UL <= 4096UL {
                 let machine = SipAbi.ReadU16(DirListScratchBase + peOff + 4UL)
@@ -3249,9 +3266,14 @@ public shared class ServiceBus {
             2000000000UL
         }
         _platformExtVaddr = HardwareCsprng.FindPlatformExt(bootInfoVaddr)
-        let _ = HardwareCsprng.SeedFromPlatformExt(_platformExtVaddr)
+        _entropyReady = HardwareCsprng.SeedFromPlatformExt(_platformExtVaddr)
         UtcWallClock.InitializeFromPlatformExt(_platformExtVaddr, _tscHz)
     }
+
+    /// Returns whether Supervisor's CSPRNG was initialized from validated hardware entropy.
+    /// @returns True when hardware entropy is available.
+    public func IsEntropyReady() bool ->
+    _entropyReady && HardwareCsprng.IsSeeded && HardwareCsprng.EntropyFlags != 0U
 
     /// Returns a bitmask of live hardware subsystem probes (bit 0=NVMe, 1=AHCI, 2=xHCI, 3=NET, 4=GOP, 5=SecBoot, 6=ReadOnlyCompat).
     /// @returns Packed hardware compatibility status bitmask.

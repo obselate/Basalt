@@ -22,11 +22,41 @@ public shared class InstallCommandHandler {
     /// Magic word identifying an 80-byte pre-ExitBootServices NVRAM.REQ payload ("BASALTNV").
     private const NvramReqMagic uint64 = 0x564E544C41534142UL
 
+    /// Magic word identifying a 512-byte `\EFI\BOOT\BASALT.SLOT` A/B state record ("BSLTSLT1").
+    private const SlotStateMagic uint64 = 0x31544C53544C5342UL
+
+    /// Supported `\EFI\BOOT\BASALT.SLOT` on-disk record version.
+    private const SlotStateVersion uint32 = 1U
+
+    /// Exact byte length of `\EFI\BOOT\BASALT.SLOT`.
+    private const SlotStateBytes uint64 = 512UL
+
+    /// Slot lifecycle state: primary `\EFI\BASALT` is confirmed healthy.
+    private const SlotStateConfirmed uint32 = 0U
+
+    /// Slot lifecycle state: `\EFI\BASALT.NEXT` is staged and awaiting trial boot.
+    private const SlotStateTrialPending uint32 = 1U
+
+    /// Slot lifecycle state: `\EFI\BASALT.NEXT` trial boot is running prior to health confirmation.
+    private const SlotStateTrialBooting uint32 = 2U
+
+    /// Slot lifecycle state: trial failed and reverted to `\EFI\BASALT`.
+    private const SlotStateRolledBack uint32 = 3U
+
+    /// Slot lifecycle state: `\EFI\BASALT.NEXT` is being promoted into `\EFI\BASALT`.
+    private const SlotStatePromoting uint32 = 4U
+
     /// Reusable parsed manifest container for `install update https://...` OTA bundle validation.
     private var _otaParsed BpkgParsedManifest = BpkgParsedManifest()
 
     /// Reusable empty 2,649-byte key buffer for Tier-1 OTA signature verification.
     private var _otaEmptyPub[]uint8 = [2649]uint8{}
+
+    /// Reusable 32-byte expected SHA-256 digest buffer for ESP readback verification.
+    private var _shaExpected[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte readback SHA-256 digest buffer for ESP readback verification.
+    private var _shaActual[]uint8 = [32]uint8{}
 
     /// Executes the `install` console noun (`status`, `inspect`, `run`, `update`, `rollback`).
     /// @param exec Owning CommandExecutor providing SUP.DIR and key-value option helpers.
@@ -66,8 +96,12 @@ public shared class InstallCommandHandler {
             ExecuteInstallRollback(exec, line, st, result)
             return
         }
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "confirm") {
+            ExecuteInstallConfirm(exec, line, st, result)
+            return
+        }
 
-        result.SetError("Unknown install verb. Try: status, inspect, run, update, rollback")
+        result.SetError("Unknown install verb. Try: status, inspect, run, update, rollback, confirm")
     }
 
     /// Executes `install status` displaying UEFI Secure Boot, A/B slot, NVRAM registration, and live kernel Authenticode verification status.
@@ -115,12 +149,26 @@ public shared class InstallCommandHandler {
         AppendKvRow(
             result,
             "active_slot",
-            if (bootFlags & 8UL) != 0UL {
+            if (bootFlags & 64UL) != 0UL {
+                "NEXT (BASALT.NEXT)"
+            } else if (bootFlags & 8UL) != 0UL {
                 "B (BASALT.PREV)"
             } else {
                 "A (BASALT)"
             }
         )
+        AppendKvRow(
+            result,
+            "slot_state",
+            if (bootFlags & 128UL) != 0UL {
+                "promoting"
+            } else if (bootFlags & 64UL) != 0UL {
+                "trial_booting"
+            } else {
+                "confirmed"
+            }
+        )
+        AppendKvU64Row(result, "ota_stamp", ReadOtaStampSec(exec))
         AppendKvRow(
             result,
             "nvram_boot",
@@ -275,10 +323,25 @@ public shared class InstallCommandHandler {
             return
         }
 
+        var copyVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        var ok = SipAbi.VmoCreate(MaxBootImageBytes, out copyVmo) == 0L && SipAbi.VmoMap(
+            0UL,
+            copyVmo,
+            CopyStagingBase,
+            0UL,
+            MaxBootImageBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+
         let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
-        var ok = prov.EnsureGptAndMountEsp()
+        if ok {
+            ok = prov.EnsureGptAndMountEsp()
+        }
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
+        var prevCl uint32 = 0U
         var bootCl uint32 = 0U
         if ok {
             ok = prov.EnsureSubdirectory(prov.GetRootCluster(), "EFI", out efiCl)
@@ -287,22 +350,38 @@ public shared class InstallCommandHandler {
             ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl)
         }
         if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl)
+        }
+        if ok {
             ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
         }
         if ok {
             ok = WriteVerifiedBaseImagesToEsp(exec, prov, basaltCl, bootCl, archKind)
         }
         if ok {
-            ok = WriteDefaultBootConfig(prov, basaltCl)
+            ok = WriteDefaultBootConfig(exec, prov, basaltCl)
         }
         if ok {
             ok = WriteNvramRequestFile(prov, basaltCl, archKind)
+        }
+        if ok {
+            ok = WriteVerifiedBaseImagesToEspSlotOnly(exec, prov, prevCl, archKind)
+        }
+        if ok {
+            ok = WriteDefaultBootConfig(exec, prov, prevCl)
+        }
+        if ok {
+            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, 1UL, 0U, 0UL, 0UL)
         }
         if ok {
             ok = prov.InitializeFreshBasaltPartition()
         }
         if ok {
             ok = prov.FlushDisk()
+        }
+        if copyVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, copyVmo, CopyStagingBase, 0UL, MaxBootImageBytes)
+            let _ = SipAbi.CapRevoke(copyVmo, 1UL)
         }
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
 
@@ -392,9 +471,13 @@ public shared class InstallCommandHandler {
 
         let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
         var efiCl uint32 = 0U
-        var basaltCl uint32 = 0U
-        var prevCl uint32 = 0U
+        var nextCl uint32 = 0U
         var bootCl uint32 = 0U
+        var curState uint32 = SlotStateConfirmed
+        var curSeq uint64 = 0UL
+        var curAttempts uint32 = 0U
+        var curPending uint64 = 0UL
+        var curConfirmed uint64 = 0UL
         if ok {
             ok = prov.MountExistingEspOnly()
         }
@@ -402,22 +485,31 @@ public shared class InstallCommandHandler {
             ok = prov.EnsureSubdirectory(prov.GetRootCluster(), "EFI", out efiCl)
         }
         if ok {
-            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl)
-        }
-        if ok {
-            ok = prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl)
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT.NEXT", out nextCl)
         }
         if ok {
             ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
         }
         if ok {
-            ok = CopySlotFiles(prov, basaltCl, prevCl, archKind, false)
+            let _ = ReadEspSlotState(
+                prov,
+                bootCl,
+                out curState,
+                out curSeq,
+                out curAttempts,
+                out curPending,
+                out curConfirmed
+            )
+            ok = WriteVerifiedBaseImagesToEspSlotOnly(exec, prov, nextCl, archKind)
         }
         if ok {
-            ok = WriteVerifiedBaseImagesToEsp(exec, prov, basaltCl, bootCl, archKind)
+            ok = WriteDefaultBootConfigVerified(exec, prov, nextCl)
         }
         if ok {
-            ok = WriteDefaultBootConfig(prov, basaltCl)
+            ok = prov.FlushDisk()
+        }
+        if ok {
+            ok = WriteEspSlotState(prov, bootCl, SlotStateTrialPending, curSeq + 1UL, 1U, 0UL, curConfirmed)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -430,16 +522,16 @@ public shared class InstallCommandHandler {
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
 
         if !ok {
-            result.SetError("A/B slot update failed on target ESP")
+            result.SetError("Inactive slot staging or activation failed on target ESP")
             return
         }
 
         result.Reset(ConsoleTable.KindTable)
         let _ = result.AddColumn("property", false)
         let _ = result.AddColumn("value", false)
-        AppendKvRow(result, "status", "updated")
+        AppendKvRow(result, "status", "staged_trial")
         AppendKvRow(result, "target", targetLabel)
-        AppendKvRow(result, "backup_slot", "BASALT.PREV")
+        AppendKvRow(result, "staged_slot", "BASALT.NEXT")
         AppendKvU64Row(result, "images_verified", 8UL)
     }
 
@@ -552,6 +644,31 @@ public shared class InstallCommandHandler {
             i = i + 1
         }
 
+        let cfgPathBuf = [16]uint8{}
+        var cfgPathLen int32 = 0
+        TextBuf.AppendLiteral(cfgPathBuf, ref cfgPathLen, 16, "esp/BOOT.CFG")
+        let cfgIdx = BpkgArchiveAndManifest.FindEntryByPath(
+            OtaBundleMapBase,
+            _otaParsed.FileCount,
+            cfgPathBuf,
+            cfgPathLen
+        )
+        if cfgIdx < 0 {
+            let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("OTA bundle missing required signed esp/BOOT.CFG manifest")
+            return
+        }
+        let cfgRec = OtaBundleMapBase + BpkgProtocol.HeaderBytes + (uint64(cfgIdx) * BpkgProtocol.DirEntryBytes)
+        let cfgOff = SipAbi.ReadU64(cfgRec + 0x00UL)
+        let cfgLen = SipAbi.ReadU64(cfgRec + 0x08UL)
+        if cfgLen == 0UL || cfgLen > 4096UL || !HasBootSetMarker(OtaBundleMapBase + cfgOff, cfgLen) {
+            let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("OTA bundle esp/BOOT.CFG is invalid or unsigned")
+            return
+        }
+
         var blkEp uint64 = 0UL
         var blkRingVmo uint64 = 0UL
         var dmaVmo uint64 = 0UL
@@ -589,9 +706,14 @@ public shared class InstallCommandHandler {
 
         let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
         var efiCl uint32 = 0U
-        var basaltCl uint32 = 0U
-        var prevCl uint32 = 0U
+        var nextCl uint32 = 0U
         var bootCl uint32 = 0U
+        var curState uint32 = SlotStateConfirmed
+        var curSeq uint64 = 0UL
+        var curAttempts uint32 = 0U
+        var curPending uint64 = 0UL
+        var curConfirmed uint64 = 0UL
+        var rollbackRejected = false
         if ok {
             ok = prov.MountExistingEspOnly()
         }
@@ -599,27 +721,56 @@ public shared class InstallCommandHandler {
             ok = prov.EnsureSubdirectory(prov.GetRootCluster(), "EFI", out efiCl)
         }
         if ok {
-            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl)
-        }
-        if ok {
-            ok = prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl)
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT.NEXT", out nextCl)
         }
         if ok {
             ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
         }
         if ok {
-            ok = CopySlotFiles(prov, basaltCl, prevCl, archKind, false)
+            let _ = ReadEspSlotState(
+                prov,
+                bootCl,
+                out curState,
+                out curSeq,
+                out curAttempts,
+                out curPending,
+                out curConfirmed
+            )
+            let fsStamp = ReadOtaStampSec(exec)
+            let floorStamp = if curConfirmed > fsStamp {
+                curConfirmed
+            } else {
+                fsStamp
+            }
+            if _otaParsed.TimestampUnixSec < floorStamp {
+                rollbackRejected = true
+                ok = false
+            }
         }
         i = 0
         while ok && i < 8 {
             let fname = BaseImageFileName(i, archKind)
             let imgAddr = OtaBundleMapBase + entOff[i]
             let imgLen32 = uint32(entLen[i])
-            ok = prov.WriteOrReplaceFile(basaltCl, fname, imgAddr, imgLen32)
-            if ok && i == 0 {
-                ok = prov.WriteOrReplaceFile(bootCl, fname, imgAddr, imgLen32)
-            }
+            ok = WriteAndVerifyEspFile(prov, nextCl, fname, imgAddr, imgLen32)
             i = i + 1
+        }
+        if ok {
+            ok = WriteAndVerifyEspFile(prov, nextCl, "BOOT.CFG", OtaBundleMapBase + cfgOff, uint32(cfgLen))
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+        if ok {
+            ok = WriteEspSlotState(
+                prov,
+                bootCl,
+                SlotStateTrialPending,
+                curSeq + 1UL,
+                1U,
+                _otaParsed.TimestampUnixSec,
+                curConfirmed
+            )
         }
         if ok {
             ok = prov.FlushDisk()
@@ -633,18 +784,21 @@ public shared class InstallCommandHandler {
         let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
         let _ = SipAbi.CapRevoke(otaVmo, 1UL)
 
-        if !ok {
-            result.SetError("OTA A/B slot update failed while staging target ESP")
+        if rollbackRejected {
+            result.SetError("OTA bundle rejected: timestamp below confirmed ESP rollback floor")
             return
         }
-        let _ = WriteOtaStampSec(exec, _otaParsed.TimestampUnixSec)
+        if !ok {
+            result.SetError("OTA inactive slot staging or activation failed on target ESP")
+            return
+        }
 
         result.Reset(ConsoleTable.KindTable)
         let _ = result.AddColumn("property", false)
         let _ = result.AddColumn("value", false)
-        AppendKvRow(result, "status", "ota_updated")
+        AppendKvRow(result, "status", "ota_staged_trial")
         AppendKvRow(result, "target", targetLabel)
-        AppendKvRow(result, "backup_slot", "BASALT.PREV")
+        AppendKvRow(result, "staged_slot", "BASALT.NEXT")
         AppendKvU64Row(result, "images_verified", 8UL)
         AppendKvU64Row(result, "timestamp", _otaParsed.TimestampUnixSec)
     }
@@ -724,11 +878,293 @@ public shared class InstallCommandHandler {
         SipAbi.WriteU64(BootImageMapBase, stampSec)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, 4096UL)
+        let tmpName = [16]uint8{}
+        var tLen int32 = 0
+        TextBuf.AppendLiteral(tmpName, ref tLen, 16, "ota.stamp.tmp")
         let fName = [16]uint8{}
         var fLen int32 = 0
         TextBuf.AppendLiteral(fName, ref fLen, 16, "ota.stamp")
-        let ok = exec.WriteExistingVmoUtf8(keysIno, fName, 0, fLen, vmo, 8UL)
+        let ok = exec.WriteExistingVmoUtf8(keysIno, tmpName, 0, tLen, vmo, 8UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if !ok {
+            return false
+        }
+        if !SyncFsVolumeOnExec(exec) {
+            return false
+        }
+        var tIno uint32 = 0U
+        var tKind uint32 = 0U
+        var tBytes uint64 = 0UL
+        let tPath = [32]uint8{}
+        var tpLen int32 = 0
+        TextBuf.AppendLiteral(tPath, ref tpLen, 32, "/system/keys/ota.stamp.tmp")
+        var tpIno uint32 = 0U
+        var leafOff int32 = 0
+        var leafLen int32 = 0
+        if !exec.ResolvePathUtf8(
+            tPath,
+            0,
+            tpLen,
+            out tpIno,
+            out tIno,
+            out tKind,
+            out tBytes,
+            out leafOff,
+            out leafLen
+        ) ||
+            tIno == 0U {
+            return false
+        }
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, fName, 0, fLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rnSt = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagReplaceExisting,
+            exec.Ctx.AllocReqId(),
+            uint64(tIno),
+            uint64(keysIno),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(fLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rnSt != SipServiceProtocol.RpcOk {
+            return false
+        }
+        return SyncFsVolumeOnExec(exec)
+    }
+
+    /// Commits a durable BasaltFS v2 volume sync through the active FS.ROOT session.
+    /// @param exec Owning CommandExecutor.
+    /// @returns True when FsOpSyncVolume succeeded.
+    private func SyncFsVolumeOnExec(exec CommandExecutor) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            exec.Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return st == SipServiceProtocol.RpcOk
+    }
+
+    /// Automatically promotes a healthy `TrialBooting` or `Promoting` `\EFI\BASALT.NEXT` boot slot into `\EFI\BASALT`.
+    /// @param exec Owning CommandExecutor.
+    /// @param outStatus Receives a short operator status message.
+    /// @returns True when a pending trial or promotion was confirmed cleanly.
+    public func TryConfirmPendingTrialBoot(exec CommandExecutor, out outStatus string) bool {
+        outStatus = "No pending trial slot"
+        if ConfirmTrialOnTarget(exec, SipServiceProtocol.ServiceTagBlockNvme, out outStatus) {
+            return true
+        }
+        return ConfirmTrialOnTarget(exec, SipServiceProtocol.ServiceTagBlockAhci, out outStatus)
+    }
+
+    /// Executes `install confirm [target:nvme|ahci]` promoting a healthy `\EFI\BASALT.NEXT` trial boot into `\EFI\BASALT`.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Input ASCII command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output structured confirmation result table.
+    private func ExecuteInstallConfirm(
+        exec CommandExecutor,
+        line[]uint8,
+        st ParsedCommandStage,
+        result ConsoleTable
+    ) void {
+        var targetTag uint64 = 0UL
+        var targetLabel = "nvme"
+        if !ResolveInstallTarget(line, st, out targetTag, out targetLabel) {
+            result.SetError("Invalid target. Specify target:nvme or target:ahci")
+            return
+        }
+        var msg = ""
+        if !ConfirmTrialOnTarget(exec, targetTag, out msg) {
+            result.SetError(msg)
+            return
+        }
+        result.Reset(ConsoleTable.KindTable)
+        let _ = result.AddColumn("property", false)
+        let _ = result.AddColumn("value", false)
+        AppendKvRow(result, "status", "confirmed")
+        AppendKvRow(result, "target", targetLabel)
+        AppendKvRow(result, "detail", msg)
+    }
+
+    /// Runs the crash-safe promotion sequence (`BASALT -> BASALT.PREV`, `Promoting`, `BASALT.NEXT -> BASALT+BOOT`, `ota.stamp`, `Confirmed`) on <paramref name="targetTag"/>.
+    /// @param exec Owning CommandExecutor.
+    /// @param targetTag Target block service tag (`BLK.NVME` or `BLK.AHCI`).
+    /// @param outStatus Receives a short diagnostic message.
+    /// @returns True when promotion and durable confirmation completed cleanly.
+    private func ConfirmTrialOnTarget(exec CommandExecutor, targetTag uint64, out outStatus string) bool {
+        outStatus = "Trial confirmation unavailable on target"
+        var imgVmo uint64 = 0UL
+        var imgBytes uint64 = 0UL
+        var bootFlags uint64 = 0UL
+        var archKind uint64 = 1UL
+        if FetchBootImageVmo(exec, 0UL, out imgVmo, out imgBytes, out bootFlags, out archKind) {
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+        }
+
+        var blkEp uint64 = 0UL
+        var blkRingVmo uint64 = 0UL
+        var dmaVmo uint64 = 0UL
+        var bufSlot uint64 = 0UL
+        var totalSec uint64 = 0UL
+        var foreignDriver uint32 = 0U
+        var basaltVis uint64 = 0UL
+        if !OpenAdminBlockSession(
+            exec,
+            targetTag,
+            out blkEp,
+            out blkRingVmo,
+            out dmaVmo,
+            out bufSlot,
+            out totalSec,
+            out foreignDriver,
+            out basaltVis
+        ) {
+            return false
+        }
+
+        var copyVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        var ok = SipAbi.VmoCreate(MaxBootImageBytes, out copyVmo) == 0L && SipAbi.VmoMap(
+            0UL,
+            copyVmo,
+            CopyStagingBase,
+            0UL,
+            MaxBootImageBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        var efiCl uint32 = 0U
+        var basaltCl uint32 = 0U
+        var prevCl uint32 = 0U
+        var nextCl uint32 = 0U
+        var bootCl uint32 = 0U
+        var curState uint32 = SlotStateConfirmed
+        var curSeq uint64 = 0UL
+        var curAttempts uint32 = 0U
+        var curPending uint64 = 0UL
+        var curConfirmed uint64 = 0UL
+        if ok {
+            ok = prov.MountExistingEspOnly()
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(prov.GetRootCluster(), "EFI", out efiCl)
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
+        }
+        if ok {
+            if !ReadEspSlotState(
+                prov,
+                bootCl,
+                out curState,
+                out curSeq,
+                out curAttempts,
+                out curPending,
+                out curConfirmed
+            ) ||
+                (curState != SlotStateTrialBooting && curState != SlotStatePromoting) {
+                outStatus = "No TrialBooting or Promoting slot on target ESP"
+                ok = false
+            }
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl) && prov.EnsureSubdirectory(
+                efiCl,
+                "BASALT.PREV",
+                out prevCl
+            ) &&
+                prov.EnsureSubdirectory(efiCl, "BASALT.NEXT", out nextCl)
+        }
+        if ok && curState == SlotStateTrialBooting {
+            ok = CopySlotFiles(prov, basaltCl, prevCl, archKind, false)
+            if ok {
+                ok = prov.FlushDisk()
+            }
+            if ok {
+                curSeq = curSeq + 1UL
+                ok = WriteEspSlotState(prov, bootCl, SlotStatePromoting, curSeq, 0U, curPending, curConfirmed)
+            }
+            if ok {
+                ok = prov.FlushDisk()
+            }
+        }
+        if ok {
+            ok = CopySlotFiles(prov, nextCl, basaltCl, archKind, true)
+        }
+        if ok {
+            let kernName = KernelFileNameForArch(archKind)
+            var kernSize uint32 = 0U
+            if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
+                kernSize > 0U &&
+                PeAuthenticodeVerifier
+                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
+            } else {
+                ok = false
+            }
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+        if ok && curPending > 0UL && curPending > ReadOtaStampSec(exec) {
+            if !WriteOtaStampSec(exec, curPending) {
+                outStatus = "Failed to persist /system/keys/ota.stamp during trial confirmation"
+                ok = false
+            }
+        }
+        if ok {
+            let newConfirmed = if curPending > curConfirmed {
+                curPending
+            } else {
+                curConfirmed
+            }
+            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, curSeq + 1UL, 0U, 0UL, newConfirmed)
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+
+        if copyVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, copyVmo, CopyStagingBase, 0UL, MaxBootImageBytes)
+            let _ = SipAbi.CapRevoke(copyVmo, 1UL)
+        }
+        CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+        if ok {
+            outStatus = "Promoted BASALT.NEXT into BASALT and confirmed healthy"
+        } else if outStatus.Length == 0 {
+            outStatus = "Trial slot promotion failed"
+        }
         return ok
     }
 
@@ -796,7 +1232,13 @@ public shared class InstallCommandHandler {
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
         var prevCl uint32 = 0U
+        var nextCl uint32 = 0U
         var bootCl uint32 = 0U
+        var curState uint32 = SlotStateConfirmed
+        var curSeq uint64 = 0UL
+        var curAttempts uint32 = 0U
+        var curPending uint64 = 0UL
+        var curConfirmed uint64 = 0UL
         if ok {
             ok = prov.MountExistingEspOnly()
         }
@@ -810,18 +1252,53 @@ public shared class InstallCommandHandler {
             ok = prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl)
         }
         if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT.NEXT", out nextCl)
+        }
+        if ok {
             ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
         }
         if ok {
-            ok = CopySlotFiles(prov, prevCl, basaltCl, archKind, true)
+            let _ = ReadEspSlotState(
+                prov,
+                bootCl,
+                out curState,
+                out curSeq,
+                out curAttempts,
+                out curPending,
+                out curConfirmed
+            )
+            ok = CopySlotFiles(prov, prevCl, nextCl, archKind, true)
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+        if ok {
+            curSeq = curSeq + 1UL
+            ok = WriteEspSlotState(prov, bootCl, SlotStatePromoting, curSeq, 0U, 0UL, curConfirmed)
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+        if ok {
+            ok = CopySlotFiles(prov, nextCl, basaltCl, archKind, true)
         }
         if ok {
             let kernName = KernelFileNameForArch(archKind)
             var kernSize uint32 = 0U
-            if prov.ReadFileFromDirectory(basaltCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
-                kernSize > 0U {
-                ok = prov.WriteOrReplaceFile(bootCl, kernName, CopyStagingBase, kernSize)
+            if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
+                kernSize > 0U &&
+                PeAuthenticodeVerifier
+                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
+            } else {
+                ok = false
             }
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+        if ok {
+            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, curSeq + 1UL, 0U, 0UL, curConfirmed)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -912,9 +1389,9 @@ public shared class InstallCommandHandler {
             var ok = PeAuthenticodeVerifier.VerifyMappedPe(BootImageMapBase, bytes)
             if ok {
                 let fname = BaseImageFileName(i, archKind)
-                ok = prov.WriteOrReplaceFile(basaltCl, fname, BootImageMapBase, uint32(bytes))
+                ok = prov.WriteFileAtomicReplace(basaltCl, fname, BootImageMapBase, uint32(bytes))
                 if ok && i == 0 {
-                    ok = prov.WriteOrReplaceFile(bootCl, fname, BootImageMapBase, uint32(bytes))
+                    ok = prov.WriteFileAtomicReplace(bootCl, fname, BootImageMapBase, uint32(bytes))
                 }
             }
             let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, mapBytes)
@@ -927,13 +1404,97 @@ public shared class InstallCommandHandler {
         return true
     }
 
-    /// Copies all Base OS images and BOOT.CFG between `\EFI\BASALT` and `\EFI\BASALT.PREV` using <see cref="CopyStagingBase"/>.
+    /// Fetches, Authenticode-verifies, writes, and SHA-256-readback-verifies the kernel EFI binary and all 7 Base OS SIPs into a single slot directory.
+    /// @param exec Owning CommandExecutor.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param slotCl Starting cluster of the target slot directory.
+    /// @param archKind Target architecture identifier (1=x64, 2=arm64).
+    /// @returns True when all 8 verified binaries were written and read back cleanly.
+    private func WriteVerifiedBaseImagesToEspSlotOnly(
+        exec CommandExecutor,
+        prov Fat32EspProvisioner,
+        slotCl uint32,
+        archKind uint64
+    ) bool {
+        let tags = GetBaseImageTags()
+        var i int32 = 0
+        while i < 8 {
+            var vmo uint64 = 0UL
+            var bytes uint64 = 0UL
+            var bFlags uint64 = 0UL
+            var aKind uint64 = 1UL
+            if !FetchBootImageVmo(exec, tags[i], out vmo, out bytes, out bFlags, out aKind) {
+                return false
+            }
+            if bytes == 0UL || bytes > MaxBootImageBytes {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                return false
+            }
+            let mapBytes = (bytes + 4095UL) & ~4095UL
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, vmo, BootImageMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                return false
+            }
+            var ok = PeAuthenticodeVerifier.VerifyMappedPe(BootImageMapBase, bytes)
+            if ok {
+                let fname = BaseImageFileName(i, archKind)
+                ok = WriteAndVerifyEspFile(prov, slotCl, fname, BootImageMapBase, uint32(bytes))
+            }
+            let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            if !ok {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Writes a file using crash-safe cluster replacement and verifies persisted bytes by reading them back into <see cref="CopyStagingBase"/> and comparing SHA-256 digests.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param dirCl Target directory cluster.
+    /// @param fname Target filename.
+    /// @param srcVaddr Source payload virtual address.
+    /// @param fileSize Exact payload byte length.
+    /// @returns True when write and readback SHA-256 verification both succeeded.
+    private func WriteAndVerifyEspFile(
+        prov Fat32EspProvisioner,
+        dirCl uint32,
+        fname string,
+        srcVaddr uint64,
+        fileSize uint32
+    ) bool {
+        if fileSize == 0U || uint64(fileSize) > MaxBootImageBytes {
+            return false
+        }
+        BpkgShaAndEd25519.Sha256Mem(srcVaddr, uint64(fileSize), _shaExpected, 0)
+        if !prov.WriteFileAtomicReplace(dirCl, fname, srcVaddr, fileSize) {
+            return false
+        }
+        var readLen uint32 = 0U
+        if !prov.ReadFileFromDirectory(dirCl, fname, CopyStagingBase, MaxBootImageBytes, out readLen) ||
+            readLen != fileSize {
+            return false
+        }
+        BpkgShaAndEd25519.Sha256Mem(CopyStagingBase, uint64(readLen), _shaActual, 0)
+        var i int32 = 0
+        while i < 32 {
+            if _shaExpected[i] != _shaActual[i] {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Copies all Base OS images and BOOT.CFG between slot directories using <see cref="CopyStagingBase"/> with atomic replacement and SHA-256 readback verification.
     /// @param prov Mounted FAT32 ESP provisioner.
     /// @param srcCl Source slot directory cluster.
     /// @param dstCl Destination slot directory cluster.
     /// @param archKind Target architecture identifier (1=x64, 2=arm64).
-    /// @param requireVerify True on rollback to enforce Authenticode verification on every restored PE image.
-    /// @returns True when all slot files were copied cleanly.
+    /// @param requireVerify True on rollback and promotion to enforce Authenticode verification on every PE image.
+    /// @returns True when all slot files were copied and verified cleanly.
     private func CopySlotFiles(
         prov Fat32EspProvisioner,
         srcCl uint32,
@@ -951,26 +1512,85 @@ public shared class InstallCommandHandler {
             if requireVerify && !PeAuthenticodeVerifier.VerifyMappedPe(CopyStagingBase, uint64(fSize)) {
                 return false
             }
-            if !prov.WriteOrReplaceFile(dstCl, fname, CopyStagingBase, fSize) {
+            if !WriteAndVerifyEspFile(prov, dstCl, fname, CopyStagingBase, fSize) {
                 return false
             }
             i = i + 1
         }
         var cfgSize uint32 = 0U
-        if prov.ReadFileFromDirectory(srcCl, "BOOT.CFG", CopyStagingBase, 4096UL, out cfgSize) && cfgSize > 0U {
-            if !prov.WriteOrReplaceFile(dstCl, "BOOT.CFG", CopyStagingBase, cfgSize) {
-                return false
-            }
+        if !prov.ReadFileFromDirectory(srcCl, "BOOT.CFG", CopyStagingBase, 4096UL, out cfgSize) || cfgSize == 0U {
+            return false
         }
-        return true
+        if requireVerify && !HasBootSetMarker(CopyStagingBase, uint64(cfgSize)) {
+            return false
+        }
+        return WriteAndVerifyEspFile(prov, dstCl, "BOOT.CFG", CopyStagingBase, cfgSize)
     }
 
-    /// Writes the default Shippable Base OS `\EFI\BASALT\BOOT.CFG` file to the target ESP.
+    /// Checks whether a mapped ASCII `BOOT.CFG` buffer contains `# BASALT-BOOTSET-V1`.
+    /// @param addr Readable virtual address of `BOOT.CFG`.
+    /// @param byteLen Exact byte length of `BOOT.CFG`.
+    /// @returns True when the signed boot-set manifest header line is present.
+    private func HasBootSetMarker(addr uint64, byteLen uint64) bool {
+        let marker = "# BASALT-BOOTSET-V1"
+        let mLen = uint64(marker.Length)
+        if byteLen < mLen {
+            return false
+        }
+        var pos uint64 = 0UL
+        while pos < byteLen {
+            let start = pos
+            while pos < byteLen && SipAbi.ReadU8(addr + pos) != 10U {
+                pos = pos + 1UL
+            }
+            var lineLen = pos - start
+            if lineLen > 0UL && SipAbi.ReadU8(addr + start + lineLen - 1UL) == 13U {
+                lineLen = lineLen - 1UL
+            }
+            if lineLen == mLen {
+                var matched = true
+                var k uint64 = 0UL
+                while k < mLen {
+                    if SipAbi.ReadU8(addr + start + k) != uint8(marker[int32(k)]) {
+                        matched = false
+                        break
+                    }
+                    k = k + 1UL
+                }
+                if matched {
+                    return true
+                }
+            }
+            if pos < byteLen {
+                pos = pos + 1UL
+            }
+        }
+        return false
+    }
+
+    /// Reads and validates `\EFI\BOOT\BASALT.SLOT` using a temporary 4 KB mapping at <see cref="BootImageMapBase"/>.
     /// @param prov Mounted FAT32 ESP provisioner.
-    /// @param basaltCl Starting cluster of `\EFI\BASALT`.
-    /// @returns True when BOOT.CFG was written cleanly.
-    private func WriteDefaultBootConfig(prov Fat32EspProvisioner, basaltCl uint32) bool {
-        let cfg = "root=SUPERVISOR profile=boot seed=0x123456789ABCDEF0\n"
+    /// @param bootCl Starting cluster of `\EFI\BOOT`.
+    /// @param outState Receives slot lifecycle state code.
+    /// @param outSeq Receives monotonic state sequence number.
+    /// @param outAttempts Receives remaining trial boot attempts.
+    /// @param outPendingStamp Receives pending OTA timestamp.
+    /// @param outConfirmedStamp Receives confirmed OTA anti-rollback timestamp.
+    /// @returns True when a valid CRC-32-protected slot record was read.
+    private func ReadEspSlotState(
+        prov Fat32EspProvisioner,
+        bootCl uint32,
+        out outState uint32,
+        out outSeq uint64,
+        out outAttempts uint32,
+        out outPendingStamp uint64,
+        out outConfirmedStamp uint64
+    ) bool {
+        outState = SlotStateConfirmed
+        outSeq = 0UL
+        outAttempts = 0U
+        outPendingStamp = 0UL
+        outConfirmedStamp = 0UL
         var vmo uint64 = 0UL
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out vmo) != 0L || SipAbi.VmoMap(
@@ -987,14 +1607,138 @@ public shared class InstallCommandHandler {
             }
             return false
         }
-        var i int32 = 0
-        while i < cfg.Length {
-            SipAbi.WriteU8(BootImageMapBase + uint64(i), uint8(cfg[i]))
-            i = i + 1
+        var readLen uint32 = 0U
+        var valid = prov.ReadFileFromDirectory(bootCl, "BASALT.SLOT", BootImageMapBase, SlotStateBytes, out readLen) &&
+            uint64(readLen) == SlotStateBytes
+        if valid {
+            let storedCrc = SipAbi.ReadU32(BootImageMapBase + 508UL)
+            let actualCrc = prov.ComputeCrc32Bytes(BootImageMapBase, 508UL)
+            let magic = SipAbi.ReadU64(BootImageMapBase + 0x00UL)
+            let ver = SipAbi.ReadU32(BootImageMapBase + 0x08UL)
+            let st = SipAbi.ReadU32(BootImageMapBase + 0x0CUL)
+            if storedCrc != actualCrc || magic != SlotStateMagic || ver != SlotStateVersion || st > SlotStatePromoting {
+                valid = false
+            } else {
+                outState = st
+                outSeq = SipAbi.ReadU64(BootImageMapBase + 0x10UL)
+                outAttempts = SipAbi.ReadU32(BootImageMapBase + 0x18UL)
+                outPendingStamp = SipAbi.ReadU64(BootImageMapBase + 0x20UL)
+                outConfirmedStamp = SipAbi.ReadU64(BootImageMapBase + 0x28UL)
+            }
         }
-        let ok = prov.WriteOrReplaceFile(basaltCl, "BOOT.CFG", BootImageMapBase, uint32(cfg.Length))
         let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return valid
+    }
+
+    /// Writes a 512-byte CRC-32-protected `\EFI\BOOT\BASALT.SLOT` record using crash-safe cluster replacement.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param bootCl Starting cluster of `\EFI\BOOT`.
+    /// @param state Lifecycle state code to record.
+    /// @param seq Monotonic sequence number.
+    /// @param attempts Remaining trial boot attempts.
+    /// @param pendingStamp Pending OTA timestamp or 0.
+    /// @param confirmedStamp Confirmed OTA anti-rollback floor timestamp.
+    /// @returns True when the slot state file was written and replaced cleanly.
+    private func WriteEspSlotState(
+        prov Fat32EspProvisioner,
+        bootCl uint32,
+        state uint32,
+        seq uint64,
+        attempts uint32,
+        pendingStamp uint64,
+        confirmedStamp uint64
+    ) bool {
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            BootImageMapBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return false
+        }
+        SipAbi.MemZero(BootImageMapBase, SlotStateBytes)
+        SipAbi.WriteU64(BootImageMapBase + 0x00UL, SlotStateMagic)
+        SipAbi.WriteU32(BootImageMapBase + 0x08UL, SlotStateVersion)
+        SipAbi.WriteU32(BootImageMapBase + 0x0CUL, state)
+        SipAbi.WriteU64(BootImageMapBase + 0x10UL, seq)
+        SipAbi.WriteU32(BootImageMapBase + 0x18UL, attempts)
+        SipAbi.WriteU32(BootImageMapBase + 0x1CUL, 0U)
+        SipAbi.WriteU64(BootImageMapBase + 0x20UL, pendingStamp)
+        SipAbi.WriteU64(BootImageMapBase + 0x28UL, confirmedStamp)
+        let crc = prov.ComputeCrc32Bytes(BootImageMapBase, 508UL)
+        SipAbi.WriteU32(BootImageMapBase + 508UL, crc)
+        let ok = prov.WriteFileAtomicReplace(bootCl, "BASALT.SLOT", BootImageMapBase, uint32(SlotStateBytes))
+        let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return ok
+    }
+
+    /// Writes the active slot's authenticated signed `BOOT.CFG` to <paramref name="slotCl"/> with atomic replace and SHA-256 readback verification.
+    /// @param exec Owning CommandExecutor.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param slotCl Target slot directory cluster.
+    /// @returns True when the signed BOOT.CFG was written and verified cleanly.
+    private func WriteDefaultBootConfigVerified(exec CommandExecutor, prov Fat32EspProvisioner, slotCl uint32) bool {
+        var cfgVmo uint64 = 0UL
+        var cfgBytes uint64 = 0UL
+        var cfgFlags uint64 = 0UL
+        var cfgArch uint64 = 0UL
+        if !FetchBootImageVmo(exec, 0x00474643544F4F42UL, out cfgVmo, out cfgBytes, out cfgFlags, out cfgArch) ||
+            cfgVmo == 0UL ||
+            cfgBytes == 0UL ||
+            cfgBytes > 4096UL {
+            if cfgVmo != 0UL {
+                let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+            }
+            return false
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+            return false
+        }
+        let ok = WriteAndVerifyEspFile(prov, slotCl, "BOOT.CFG", BootImageMapBase, uint32(cfgBytes))
+        let _ = SipAbi.VmoUnmap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+        return ok
+    }
+
+    /// Writes the active slot's authenticated signed `\EFI\BASALT\BOOT.CFG` file to the target ESP.
+    /// @param exec Owning CommandExecutor used to request the authenticated `BOOT.CFG` VMO from Supervisor.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param basaltCl Starting cluster of `\EFI\BASALT`.
+    /// @returns True when the signed BOOT.CFG was written cleanly.
+    private func WriteDefaultBootConfig(exec CommandExecutor, prov Fat32EspProvisioner, basaltCl uint32) bool {
+        var cfgVmo uint64 = 0UL
+        var cfgBytes uint64 = 0UL
+        var cfgFlags uint64 = 0UL
+        var cfgArch uint64 = 0UL
+        if !FetchBootImageVmo(exec, 0x00474643544F4F42UL, out cfgVmo, out cfgBytes, out cfgFlags, out cfgArch) ||
+            cfgVmo == 0UL ||
+            cfgBytes == 0UL ||
+            cfgBytes > 4096UL {
+            if cfgVmo != 0UL {
+                let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+            }
+            return false
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+            return false
+        }
+        let ok = prov.WriteOrReplaceFile(basaltCl, "BOOT.CFG", BootImageMapBase, uint32(cfgBytes))
+        let _ = SipAbi.VmoUnmap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
         return ok
     }
 

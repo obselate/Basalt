@@ -278,9 +278,9 @@
       "title": "Hardware CSPRNG and Entropy Pool",
       "area": "Security & Time",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "BOOT*.EFI + NET.EXE + SUPERVISOR.EXE",
-      "currentState": "The kernel collects available firmware and CPU entropy for Ring 3. The SDK can also mark its generator seeded when the platform entropy handoff is absent.",
+      "currentState": "Ring 0 collects UEFI RNG and CPU hardware entropy with no synthetic fallback. HardwareCsprng fails closed on missing, invalid, or zero-entropy handoffs, TLS and local key creation require entropy, and each installation persists a unique key.",
       "requirement": "Require successful entropy initialization before key generation or TLS. Propagate unavailable entropy to callers and test missing and invalid handoffs on both architectures.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
@@ -298,7 +298,7 @@
         },
         {
           "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
-          "text": "HardwareCsprng.FillBytes32(domainTag, out32)"
+          "text": "HardwareCsprng.TryFillBytes32(domainTag, out32)"
         }
       ]
     },
@@ -591,15 +591,20 @@
       "title": "Signed Base OS OTA Bundle Update",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "CONSOLE.EXE",
-      "currentState": "The updater checks the Tier-1 signature, timestamp and eight image signatures, backs up BASALT to BASALT.PREV and replaces active files in sequence. Interrupted updates, durable rollback state and ARM64 HTTPS delivery remain unqualified.",
+      "currentState": "Updates stage all eight verified images and a signed BOOT.CFG into BASALT.NEXT with SHA-256 readback verification and flush before committing TrialPending in BASALT.SLOT. Confirmed first boot promotes BASALT.NEXT into BASALT and persists ota.stamp while failed or unconfirmed trials roll back automatically.",
       "requirement": "Write and verify a complete inactive slot, commit activation once and recover the last known good slot on failure. Make rollback state durable and test interrupted updates on both architectures.",
       "files": [
+        "src/Basalt.Kernel/Uefi/BasaltSlotState.cs",
         "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs"
       ],
       "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Uefi/BasaltSlotState.cs",
+          "text": "internal static void EvaluateBootAction("
+        },
         {
           "file": "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
           "text": "private func ExecuteOtaBundleUpdate("
@@ -615,17 +620,26 @@
       "title": "Recoverable package upgrades",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "SUPERVISOR.EXE",
-      "currentState": "Package extraction replaces the contents of the active directory. Recovery after an interrupted upgrade or a failed write remains unqualified.",
+      "currentState": "Package upgrades extract into .stage.<id>, stage grant, publisher pin, and Tier-1 stamp temp files, sync a CRC-32 .pkgtx.bin journal, and swap atomically via FsOpRename. Catalog updates use a matching .cattx.bin commit journal with boot-time replay and stray artifact cleanup.",
       "requirement": "Stage upgrades separately and commit package contents and trust records together. Preserve a complete old or new package through failed writes and cold restart.",
       "files": [
-        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+        "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs"
       ],
       "codeAnchors": [
         {
           "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
-          "text": "ClearDirectoryRecursive(existingPkgDir, 4)"
+          "text": "private func ExtractArchiveToStageDir("
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "private func RecoverPendingPackageTransactionOnFs("
+        },
+        {
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "private func RecoverPendingCatalogTransaction("
         }
       ]
     },
@@ -634,23 +648,28 @@
       "title": "Production signing and release trust roots",
       "area": "Release engineering",
       "tier": "base",
-      "status": "missing",
+      "status": "bounded",
       "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
-      "currentState": "The builder signs EFI images, Tier-1 packages, catalogs and OTA bundles with deterministic development keys. The verification chain exercises these keys. First-boot developer credentials also depend on the configured boot seed.",
+      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir) and deterministic unsigned output mode (--unsigned-only) are implemented and reject in-repo or development keys. Provisioning real offline production HSM keys remains an external release gate.",
       "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
       "files": [
+        "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
         "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
       "codeAnchors": [
         {
+          "file": "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
+          "text": "internal static void ActivateExternalReleaseKeys("
+        },
+        {
           "file": "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
-          "text": "private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048"
+          "text": "private static readonly RSAParameters DevDbKey = DeriveDeterministicRsa2048"
         },
         {
           "file": "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
-          "text": "internal static readonly byte[] Tier1RootEdSeed = DeriveSeed"
+          "text": "internal static readonly byte[] DevTier1RootEdSeed = DeriveSeed"
         },
         {
           "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
@@ -665,7 +684,7 @@
       "tier": "base",
       "status": "missing",
       "owner": "NET.EXE + CONSOLE.EXE",
-      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path includes the verification CA. A public service and release trust store have not been qualified.",
+      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path excludes the verification CA and requires an explicit CA bundle or caller-supplied pin. A public service and release trust store have not been qualified.",
       "requirement": "Provision public HTTPS endpoints and a release CA policy that excludes test roots. Exercise catalog sync, package install, OTA update and recovery from clean images on both architectures.",
       "files": [
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
@@ -680,11 +699,11 @@
         },
         {
           "file": "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
-          "text": "InputNetworkProtocol.DefaultRootCaPub0"
+          "text": "_rootCaPub[j] = 0U"
         },
         {
           "file": "user/Base/Basalt.Sip.Network/X509WebPkiVerifier.gs",
-          "text": "if !anchored && _cSigAlg[top] == SigAlgEd25519"
+          "text": "if forcePinnedOnly {"
         },
         {
           "file": "tools/Basalt.Verify/Tls13TestServer.cs",
@@ -697,9 +716,9 @@
       "title": "Accurate console IOMMU status",
       "area": "Console",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "CONSOLE.EXE",
-      "currentState": "On the x64 ISO without an IOMMU, system status prints active while the kernel reports active=0 and kind=none. The console startup notice uses the correct active flag.",
+      "currentState": "Console startup notice, system status, and flight recorder check the active flag before naming Intel VT-d, AMD-Vi, ARM SMMUv3, disabled, or unknown, and ISO boot tests assert exact alignment with kernel telemetry.",
       "requirement": "Report the active flag and backend consistently. Compare system status with kernel telemetry for disabled, VT-d, AMD-Vi and SMMUv3 configurations.",
       "files": [
         "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",
@@ -1028,9 +1047,9 @@
       "title": "Release verification enforcement",
       "area": "Verification",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "Basalt.Verify + Basalt.Sdk.Cli",
-      "currentState": "The default suite can skip live ARM64 checks. Full-BCL sample compilation emits NativeAOT warnings and verification continues. The Base OS ESP excludes those samples.",
+      "currentState": "All ilc builds enforce --warnaserror with zero suppressions, default verification requires live x64 and ARM64 QEMU runs without silent skips, ISO/ESP inventories and candidate SHA-256 digests are audited, and both architectures verify 1.0.0 to 1.0.1 HTTPS OTA upgrades.",
       "requirement": "Resolve all native compiler warnings without suppressions. Fail release verification on any warning, missing architecture, incomplete payload or unverified image digest.",
       "files": [
         "tools/Basalt.Sdk.Cli/NativeSipBuilder.cs",
@@ -1043,8 +1062,12 @@
           "text": "string rspPath = outObj + \".ilc.rsp\""
         },
         {
-          "file": "tools/Basalt.Verify/QemuArm64CheckRunner.cs",
-          "text": "Skipping live ARM64 QEMU checks"
+          "file": "tools/Basalt.Verify/PeImageAudit.cs",
+          "text": "internal static void VerifyShippableReleaseMediaInventoryAndDigests("
+        },
+        {
+          "file": "tools/Basalt.Verify/VerifyProgram.cs",
+          "text": "explicitArm64Mode: !options.AllowSkipArm64"
         }
       ]
     },

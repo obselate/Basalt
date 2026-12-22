@@ -1399,10 +1399,11 @@ namespace Basalt.Verify
             string csBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-cs-1.0.0.bpkg");
             string fsBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-fs-1.0.0.bpkg");
 
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", csSample, "--arch", "both", "--out", csStage], repoRoot);
+            RunSdkBuildAssertZeroWarnings(sdkCliDll, csSample, csStage, "FullBclCSharpApp", repoRoot);
             ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", csSample, "--stage", csStage, "--out", csBpkg, "--official-test-key"], repoRoot);
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", fsSample, "--arch", "both", "--out", fsStage], repoRoot);
+            RunSdkBuildAssertZeroWarnings(sdkCliDll, fsSample, fsStage, "FullBclFSharpApp", repoRoot);
             ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", fsSample, "--stage", fsStage, "--out", fsBpkg, "--official-test-key"], repoRoot);
+            VerifyIlcWarningFailureRegression(repoRoot, sdkCliDll);
 
             PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "x64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0x8664);
             PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "arm64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0xAA64);
@@ -1429,6 +1430,8 @@ namespace Basalt.Verify
                 }
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-fullbcl.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             bool useKvm = File.Exists("/dev/kvm");
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
@@ -1451,6 +1454,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -1475,6 +1480,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
                     SendQmpCommandLines(qmpSock, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg install https://pkg.basalt.os/pkgs/basalt.sample-bcl-cs-1.0.0.bpkg"
                     ]);
@@ -1542,6 +1549,158 @@ namespace Basalt.Verify
             Console.WriteLine("[VERIFY] QEMU Full-BCL C# (GC+LINQ+Basalt.Sdk) and F# (FSharp.Core+GC+Basalt.Sdk) live Ring-3 execution ok (images_verified=7, exit=33)");
         }
 
+        /// <summary>Invokes `Basalt.Sdk.Cli build` for both architectures, streams combined output, and fails on non-zero exit or any compiler, MSBuild, trim, or AOT warning.</summary>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        /// <param name="sampleDir">Sample project directory containing `basalt.pkg.json`.</param>
+        /// <param name="stageDir">Output staging directory.</param>
+        /// <param name="label">Display label for error diagnostics.</param>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunSdkBuildAssertZeroWarnings(string sdkCliDll, string sampleDir, string stageDir, string label, string repoRoot)
+        {
+            var (exitCode, output) = RunSdkBuildCapture(sdkCliDll, sampleDir, "both", stageDir, repoRoot);
+            if (!string.IsNullOrEmpty(output))
+            {
+                Console.Out.Write(output);
+            }
+            if (exitCode != 0)
+            {
+                throw new InvalidOperationException($"{label} build failed with exit code {exitCode}");
+            }
+            string[] warningMarkers = ["warning IL", "warning CS", "warning FS", "warning MSB", "Trim analysis warning", "AOT analysis warning"];
+            foreach (string line in output.Split('\n'))
+            {
+                foreach (string marker in warningMarkers)
+                {
+                    if (line.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"{label} build emitted prohibited warning: {line.Trim()}");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Confirms that a deliberate NativeAOT IL2026 warning inside a temporary Full-BCL fixture fails `Basalt.Sdk.Cli build` and preserves the diagnostic in output.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        private static void VerifyIlcWarningFailureRegression(string repoRoot, string sdkCliDll)
+        {
+            string fixtureDir = Path.Combine(repoRoot, "artifacts", "pkgs", "warn-regression-fixture");
+            string stageDir = Path.Combine(repoRoot, "artifacts", "pkgs", "warn-regression-stage");
+            if (Directory.Exists(fixtureDir))
+            {
+                Directory.Delete(fixtureDir, recursive: true);
+            }
+            if (Directory.Exists(stageDir))
+            {
+                Directory.Delete(stageDir, recursive: true);
+            }
+            Directory.CreateDirectory(fixtureDir);
+            try
+            {
+                string targetsImport = Path.Combine(repoRoot, "user", "Sdk", "Build", "Basalt.Sdk.targets");
+                string propsImport = Path.Combine(repoRoot, "user", "Sdk", "Build", "Basalt.Sdk.props");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "basalt.pkg.json"),
+                    "{\n" +
+                    "  \"id\": \"basalt.warn-regression\",\n" +
+                    "  \"version\": \"1.0.0\",\n" +
+                    "  \"kind\": \"app\",\n" +
+                    "  \"profile\": \"full-bcl\",\n" +
+                    "  \"serviceTag\": \"APP.WRN\",\n" +
+                    "  \"project\": \"WarnFixture.csproj\",\n" +
+                    "  \"outputExe\": \"WARNFIX.EXE\"\n" +
+                    "}\n");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "WarnFixture.csproj"),
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+                    $"  <Import Project=\"{propsImport}\" />\n" +
+                    "  <PropertyGroup>\n" +
+                    "    <OutputType>Exe</OutputType>\n" +
+                    "    <BasaltProfile>full-bcl</BasaltProfile>\n" +
+                    "    <AssemblyName>WarnFixture</AssemblyName>\n" +
+                    "    <Nullable>disable</Nullable>\n" +
+                    "    <ImplicitUsings>disable</ImplicitUsings>\n" +
+                    "  </PropertyGroup>\n" +
+                    $"  <Import Project=\"{targetsImport}\" />\n" +
+                    "</Project>\n");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "Program.cs"),
+                    "using System.Diagnostics.CodeAnalysis;\n" +
+                    "namespace WarnFixture\n" +
+                    "{\n" +
+                    "    /// <summary>Deliberate IL2026 warning regression fixture.</summary>\n" +
+                    "    public static class Program\n" +
+                    "    {\n" +
+                    "        /// <summary>Invokes a trim-unsafe member so NativeAOT emits IL2026.</summary>\n" +
+                    "        /// <returns>Zero on success.</returns>\n" +
+                    "        public static int Main()\n" +
+                    "        {\n" +
+                    "            TriggerTrimWarning();\n" +
+                    "            return 0;\n" +
+                    "        }\n" +
+                    "        /// <summary>Marked with RequiresUnreferencedCode to trigger IL2026 under ilc.</summary>\n" +
+                    "        [RequiresUnreferencedCode(\"Intentional Basalt warning regression\")]\n" +
+                    "        private static void TriggerTrimWarning()\n" +
+                    "        {\n" +
+                    "        }\n" +
+                    "    }\n" +
+                    "}\n");
+
+                var (exitCode, output) = RunSdkBuildCapture(sdkCliDll, fixtureDir, "x64", stageDir, repoRoot);
+                if (exitCode == 0)
+                {
+                    throw new InvalidOperationException("IL2026 warning regression fixture unexpectedly succeeded instead of failing under ilc --warnaserror");
+                }
+                if (!output.Contains("IL2026", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"IL2026 warning regression fixture failed (exit={exitCode}) but omitted IL2026 diagnostic: {output}");
+                }
+                Console.WriteLine("[VERIFY] NativeAOT --warnaserror regression check ok (IL2026 failed build and preserved diagnostic)");
+            }
+            finally
+            {
+                if (Directory.Exists(fixtureDir))
+                {
+                    Directory.Delete(fixtureDir, recursive: true);
+                }
+                if (Directory.Exists(stageDir))
+                {
+                    Directory.Delete(stageDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Executes `Basalt.Sdk.Cli build` and captures combined stdout and stderr without throwing on non-zero exit.</summary>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        /// <param name="projectDir">Directory containing `basalt.pkg.json`.</param>
+        /// <param name="arch">Target architecture (`x64`, `arm64`, or `both`).</param>
+        /// <param name="outDir">Output staging directory.</param>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <returns>Exit code and combined stdout/stderr text.</returns>
+        private static (int ExitCode, string Output) RunSdkBuildCapture(string sdkCliDll, string projectDir, string arch, string outDir, string repoRoot)
+        {
+            var psi = new ProcessStartInfo("dotnet")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(sdkCliDll);
+            psi.ArgumentList.Add("build");
+            psi.ArgumentList.Add(projectDir);
+            psi.ArgumentList.Add("--arch");
+            psi.ArgumentList.Add(arch);
+            psi.ArgumentList.Add("--out");
+            psi.ArgumentList.Add(outDir);
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet Basalt.Sdk.Cli build");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            string combined = string.IsNullOrEmpty(stderr) ? stdout : stdout + "\n" + stderr;
+            return (proc.ExitCode, combined);
+        }
+
         /// <summary>Builds dual-arch `basalt.sample-desktop-app-1.0.0.bpkg`, installs `basalt.desktop-1.0.0.bpkg` (`GPU.VK` + `UI.COMP` + `UI.SHELL`) and the sample GUI app over TLS 1.3 HTTPS onto Shippable Base OS, exercises live USB HID routing into `UI.COMP`/`UI.SHELL`, runs the sample GUI app before and after cold reboot, and verifies persisted output and clean teardown.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         private static void RunBaseDesktopBpkgCheck(string repoRoot)
@@ -1591,6 +1750,8 @@ namespace Basalt.Verify
             }
 
             bool useKvm = File.Exists("/dev/kvm");
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-desktop.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
                 var psi1 = new ProcessStartInfo("qemu-system-x86_64")
@@ -1612,6 +1773,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
@@ -1639,6 +1802,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
                     SendSerialCommandLines(serialSock1, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg install https://pkg.basalt.os/pkgs/basalt.desktop-1.0.0.bpkg"
                     ]);
@@ -1834,7 +1999,7 @@ namespace Basalt.Verify
         /// <param name="serialSockPath">Unix-domain socket path exposed by QEMU `-chardev socket,id=ser0,...`.</param>
         /// <param name="lines">Console command lines to transmit.</param>
         /// <param name="interCommandDelayMs">Delay in milliseconds after each newline before transmitting the next command.</param>
-        private static void SendSerialCommandLines(string serialSockPath, string[] lines, int interCommandDelayMs = 900)
+        internal static void SendSerialCommandLines(string serialSockPath, string[] lines, int interCommandDelayMs = 900)
         {
             using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             var sw = Stopwatch.StartNew();
@@ -2011,9 +2176,14 @@ namespace Basalt.Verify
             }
             Console.WriteLine("[VERIFY] QEMU OVMF SMM Secure Boot 1-byte tamper rejection ok (blocked before EfiMain)");
 
+            string serialSockInstall = Path.Combine(repoRoot, "artifacts", "ser-usb-install.sock");
             if (File.Exists(serialInstall))
             {
                 File.Delete(serialInstall);
+            }
+            if (File.Exists(serialSockInstall))
+            {
+                File.Delete(serialSockInstall);
             }
             if (File.Exists(qmpSock))
             {
@@ -2028,10 +2198,20 @@ namespace Basalt.Verify
                 useKvm,
                 usbInstallerImg: usbImg,
                 nvmeTargetImg: targetNvme,
-                bootFromNvme: false);
+                bootFromNvme: false,
+                serialSock: serialSockInstall);
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-x64.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
+            string usbLocalDevHash;
             using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
+                installPsi.ArgumentList.Add("-drive");
+                installPsi.ArgumentList.Add($"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}");
+                installPsi.ArgumentList.Add("-device");
+                installPsi.ArgumentList.Add("ich9-ahci,id=ahci0");
+                installPsi.ArgumentList.Add("-device");
+                installPsi.ArgumentList.Add("ide-hd,drive=testcadisk,bus=ahci0.0");
                 installPsi.ArgumentList.Add("-netdev");
                 installPsi.ArgumentList.Add($"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}");
                 installPsi.ArgumentList.Add("-device");
@@ -2046,12 +2226,24 @@ namespace Basalt.Verify
                     try
                     {
                         WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 25000);
+                        SendSerialCommandLines(
+                            serialSockInstall,
+                            ["file hash /system/keys/local-dev.pub"],
+                            interCommandDelayMs: 600);
                         SendQmpCommandLines(
                             qmpSock,
                             [
                                 "install status",
                                 "install inspect",
-                                "install run target:nvme",
+                                "install run target:nvme"
+                            ],
+                            interCommandDelayMs: 3500);
+                        Thread.Sleep(5000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
+                                "volume mount testca backend:ahci fstype:fat32 ro:true",
+                                "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                                 "net dhcp",
                                 "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
                             ],
@@ -2087,6 +2279,8 @@ namespace Basalt.Verify
                             throw new InvalidOperationException($"USB installer expected secure_boot=1 setup_mode=0, got sb={sbEv.GetUInt64("secure_boot")} sm={sbEv.GetUInt64("setup_mode")}");
                         }
                         AssertAuditEvent(TelemetryParser.RequirePass(instEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                        usbLocalDevHash = ExtractFileHashFnv1a64(installLog, "2649");
+                        Console.WriteLine($"[VERIFY] Clean install A local-dev.pub fnv1a_64={usbLocalDevHash}");
                     }
                     finally
                     {
@@ -2098,16 +2292,45 @@ namespace Basalt.Verify
                         {
                             File.Delete(qmpSock);
                         }
+                        if (File.Exists(serialSockInstall))
+                        {
+                            File.Delete(serialSockInstall);
+                        }
                     }
                 }
             }
 
             DualBootInstallerDiskHelper.VerifyDualBootPreservationAndInstall(targetNvme, foreignCanarySha256, isArm64: false);
-            Console.WriteLine("[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BasaltFS + A/B ESP installed)");
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint stagedState,
+                out ulong stagedSeq,
+                out uint stagedAttempts,
+                out ulong stagedPendingStamp,
+                out ulong stagedConfirmedStamp);
+            if (stagedState != 1u || stagedAttempts != 1u || stagedPendingStamp == 0UL)
+            {
+                throw new InvalidOperationException($"Expected TrialPending OTA slot after `install update`, got state={stagedState} attempts={stagedAttempts} pending={stagedPendingStamp}");
+            }
+            string x64ActiveVerBefore = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string x64NextVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.NEXT/BOOT.CFG");
+            if (x64ActiveVerBefore != "1.0.0" || x64NextVer != "1.0.1")
+            {
+                throw new InvalidOperationException($"Expected x64 versions active=1.0.0 next=1.0.1 before trial boot, got active={x64ActiveVerBefore} next={x64NextVer}");
+            }
+            string stagedNvmeBackup = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-staged.img");
+            File.Copy(targetNvme, stagedNvmeBackup, overwrite: true);
+            Console.WriteLine($"[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BASALT.NEXT TrialPending seq={stagedSeq} pending={stagedPendingStamp})");
 
+            string serialSockCold = Path.Combine(repoRoot, "artifacts", "ser-nvme-cold.sock");
             if (File.Exists(serialCold))
             {
                 File.Delete(serialCold);
+            }
+            if (File.Exists(serialSockCold))
+            {
+                File.Delete(serialSockCold);
             }
             var coldPsi = BuildSecBootQemuPsi(
                 repoRoot,
@@ -2118,9 +2341,11 @@ namespace Basalt.Verify
                 useKvm,
                 usbInstallerImg: null,
                 nvmeTargetImg: targetNvme,
-                bootFromNvme: true);
+                bootFromNvme: true,
+                serialSock: serialSockCold);
 
-            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) cold boot from installed NVMe alone under OVMF SMM Secure Boot...");
+            string nvmeLocalDevHash;
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) trial boot + auto-promotion from installed NVMe under OVMF SMM Secure Boot...");
             using (Process coldProc = Process.Start(coldPsi) ?? throw new InvalidOperationException("Failed to start QEMU for installed NVMe cold boot"))
             {
                 coldProc.StandardInput.Close();
@@ -2129,6 +2354,11 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 25000);
+                    Thread.Sleep(2500);
+                    SendSerialCommandLines(
+                        serialSockCold,
+                        ["file hash /system/keys/local-dev.pub"],
+                        interCommandDelayMs: 600);
                     SendQmpCommandLines(
                         qmpSock,
                         [
@@ -2156,16 +2386,26 @@ namespace Basalt.Verify
                     TelemetryEvent coldSb = TelemetryParser.RequirePass(coldEvents, "early_boot", "uefi_secboot");
                     if (coldSb.GetUInt64("secure_boot") != 1 ||
                         coldSb.GetUInt64("setup_mode") != 0 ||
-                        coldSb.GetUInt64("slot") != 0 ||
                         coldSb.GetUInt64("nvram_boot") != 1)
                     {
-                        throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 slot=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} slot={coldSb.GetUInt64("slot")} nvram={coldSb.GetUInt64("nvram_boot")}");
+                        throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} nvram={coldSb.GetUInt64("nvram_boot")}");
+                    }
+                    TelemetryEvent coldAuth = TelemetryParser.RequirePass(coldEvents, "early_boot", "boot_set_auth");
+                    if (coldAuth.GetUInt64("slot") != 2 || coldAuth.GetUInt64("strict") != 1 || coldAuth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException($"Installed NVMe trial boot expected boot_set_auth slot=2 strict=1 verified_sips=7, got slot={coldAuth.GetUInt64("slot")} strict={coldAuth.GetUInt64("strict")} sips={coldAuth.GetUInt64("verified_sips")}");
                     }
                     if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("Installed NVMe cold boot expected images_verified=7");
                     }
                     AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                    nvmeLocalDevHash = ExtractFileHashFnv1a64(coldLog, "2649");
+                    if (string.Equals(usbLocalDevHash, nvmeLocalDevHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"Two clean installs with identical BOOT.CFG reused local-dev.pub hash {nvmeLocalDevHash}");
+                    }
+                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub distinct fnv1a_64={nvmeLocalDevHash}");
                 }
                 finally
                 {
@@ -2177,9 +2417,101 @@ namespace Basalt.Verify
                     {
                         File.Delete(qmpSock);
                     }
+                    if (File.Exists(serialSockCold))
+                    {
+                        File.Delete(serialSockCold);
+                    }
                 }
             }
-            Console.WriteLine("[VERIFY] QEMU Installed NVMe cold boot under Secure Boot + Boot005A NVRAM registration ok (sb=1, slot=0, nvram_boot=1, images=7, delta=0)");
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint promotedState,
+                out _,
+                out _,
+                out ulong promotedPending,
+                out ulong promotedConfirmed);
+            if (promotedState != 0u || promotedPending != 0UL || promotedConfirmed != stagedPendingStamp)
+            {
+                throw new InvalidOperationException($"Expected Confirmed slot after trial health check, got state={promotedState} pending={promotedPending} confirmed={promotedConfirmed} expected={stagedPendingStamp}");
+            }
+            string x64ActiveVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string x64PrevVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.PREV/BOOT.CFG");
+            if (x64ActiveVerAfter != "1.0.1" || x64PrevVerAfter != "1.0.0")
+            {
+                throw new InvalidOperationException($"Expected x64 versions active=1.0.1 prev=1.0.0 after promotion, got active={x64ActiveVerAfter} prev={x64PrevVerAfter}");
+            }
+            Console.WriteLine($"[VERIFY] QEMU Installed NVMe trial boot promoted BASALT.NEXT -> BASALT (state=Confirmed, version=1.0.1, prev=1.0.0, confirmed_ota={promotedConfirmed})");
+
+            string faultTamperedNext = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-next.img");
+            File.Copy(stagedNvmeBackup, faultTamperedNext, overwrite: true);
+            DualBootInstallerDiskHelper.TamperEspFileByte(faultTamperedNext, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.NEXT/CONSOLE.EXE");
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultTamperedNext, "tampered-next", expectedSlot: 0, expectedFinalState: 3u);
+
+            string faultUnconfirmed = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-unconfirmed.img");
+            File.Copy(stagedNvmeBackup, faultUnconfirmed, overwrite: true);
+            DualBootInstallerDiskHelper.WriteEspSlotState(faultUnconfirmed, DualBootInstallerDiskHelper.TargetEspFirstLba, 2u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultUnconfirmed, "unconfirmed-trial", expectedSlot: 0, expectedFinalState: 3u);
+
+            string faultPromoting = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-promoting.img");
+            File.Copy(stagedNvmeBackup, faultPromoting, overwrite: true);
+            DualBootInstallerDiskHelper.WriteEspSlotState(faultPromoting, DualBootInstallerDiskHelper.TargetEspFirstLba, 4u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
+            DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(faultPromoting);
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultPromoting, "mid-promoting-recovery", expectedSlot: 2, expectedFinalState: 0u);
+            Console.WriteLine("[VERIFY] QEMU x64 A/B power-loss & failure-injection checks ok (tampered-next, unconfirmed-trial, mid-promoting-recovery)");
+
+            string serialPersist = Path.Combine(repoRoot, "artifacts", "serial-nvme-key-persist.log");
+            string serialSockPersist = Path.Combine(repoRoot, "artifacts", "ser-nvme-key-persist.sock");
+            string varsPersist = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.keypersist.fd");
+            File.Copy(varsEnrolled, varsPersist, overwrite: true);
+            if (File.Exists(serialPersist))
+            {
+                File.Delete(serialPersist);
+            }
+            if (File.Exists(serialSockPersist))
+            {
+                File.Delete(serialSockPersist);
+            }
+            var persistPsi = BuildSecBootQemuPsi(repoRoot, secCode, varsPersist, serialPersist, qmpSock, useKvm, usbInstallerImg: null, nvmeTargetImg: targetNvme, bootFromNvme: true, serialSock: serialSockPersist);
+            using (Process pProc = Process.Start(persistPsi) ?? throw new InvalidOperationException("Failed to start QEMU for local-dev key persistence check"))
+            {
+                pProc.StandardInput.Close();
+                pProc.BeginOutputReadLine();
+                pProc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(pProc, serialPersist, "[PASS] BOOT_READY", 25000);
+                    SendSerialCommandLines(serialSockPersist, ["file hash /system/keys/local-dev.pub"], interCommandDelayMs: 600);
+                    SendQmpCommandLines(qmpSock, ["system halt"], interCommandDelayMs: 600);
+                    if (!pProc.WaitForExit(20000))
+                    {
+                        pProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("Local-dev key persistence reboot did not halt");
+                    }
+                    pProc.WaitForExit();
+                    string persistHash = ExtractFileHashFnv1a64(File.ReadAllText(serialPersist), "2649");
+                    if (!string.Equals(nvmeLocalDevHash, persistHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"local-dev.pub changed across cold reboot: before={nvmeLocalDevHash} after={persistHash}");
+                    }
+                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub persisted across cold reboot (fnv1a_64={persistHash})");
+                }
+                finally
+                {
+                    if (!pProc.HasExited)
+                    {
+                        pProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                    if (File.Exists(serialSockPersist))
+                    {
+                        File.Delete(serialSockPersist);
+                    }
+                }
+            }
 
             DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(targetNvme);
             if (File.Exists(serialFallback))
@@ -2227,6 +2559,11 @@ namespace Basalt.Verify
                     {
                         throw new InvalidOperationException($"A/B Slot B fallback expected secure_boot=1 slot=1, got sb={fbSb.GetUInt64("secure_boot")} slot={fbSb.GetUInt64("slot")}");
                     }
+                    TelemetryEvent fbAuth = TelemetryParser.RequirePass(fbEvents, "early_boot", "boot_set_auth");
+                    if (fbAuth.GetUInt64("slot") != 1 || fbAuth.GetUInt64("strict") != 1 || fbAuth.GetUInt64("verified_sips") != 7 || fbAuth.GetUInt64("primary_err") == 0)
+                    {
+                        throw new InvalidOperationException("A/B Slot B fallback expected boot_set_auth slot=1 strict=1 verified_sips=7 primary_err!=0");
+                    }
                     if (TelemetryParser.RequirePass(fbEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("A/B Slot B fallback expected images_verified=7");
@@ -2246,6 +2583,171 @@ namespace Basalt.Verify
                 }
             }
             Console.WriteLine("[VERIFY] QEMU A/B Slot B automatic fallback under Secure Boot ok (sb=1, slot=1, images=7, exit=33, delta=0)");
+
+            string missingSipEsp = Path.Combine(repoRoot, "artifacts", "basalt-bootset-missing.img");
+            string tamperedSipEsp = Path.Combine(repoRoot, "artifacts", "basalt-bootset-tampered.img");
+            string serialMissingSip = Path.Combine(repoRoot, "artifacts", "serial-bootset-missing.log");
+            string serialTamperedSip = Path.Combine(repoRoot, "artifacts", "serial-bootset-tampered.log");
+            File.Copy(baseEsp, missingSipEsp, overwrite: true);
+            File.Copy(baseEsp, tamperedSipEsp, overwrite: true);
+            DualBootInstallerDiskHelper.DeleteEspFile(missingSipEsp, 2048UL, "EFI/BASALT/NET.EXE");
+            DualBootInstallerDiskHelper.TamperEspFileByte(tamperedSipEsp, 2048UL, "EFI/BASALT/CONSOLE.EXE");
+
+            string varsMissing = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.bootset.missing.fd");
+            File.Copy(varsEnrolled, varsMissing, overwrite: true);
+            RunOneSecBootSingleShot(repoRoot, secCode, varsMissing, missingSipEsp, serialMissingSip, useKvm, expectExit33: false, timeoutMs: 12000);
+            string missLog = File.Exists(serialMissingSip) ? File.ReadAllText(serialMissingSip) : string.Empty;
+            if (!missLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                missLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                missLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(missLog);
+                throw new InvalidOperationException("Missing-SIP Base OS ESP was not rejected before root_handoff");
+            }
+
+            string varsSipTamper = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.bootset.tamper.fd");
+            File.Copy(varsEnrolled, varsSipTamper, overwrite: true);
+            RunOneSecBootSingleShot(repoRoot, secCode, varsSipTamper, tamperedSipEsp, serialTamperedSip, useKvm, expectExit33: false, timeoutMs: 12000);
+            string sipTamperLog = File.Exists(serialTamperedSip) ? File.ReadAllText(serialTamperedSip) : string.Empty;
+            if (!sipTamperLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                sipTamperLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                sipTamperLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(sipTamperLog);
+                throw new InvalidOperationException("Tampered-SIP Base OS ESP was not rejected before root_handoff");
+            }
+            Console.WriteLine("[VERIFY] QEMU x64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE halted before Supervisor)");
+        }
+
+        /// <summary>Executes one OVMF SMM Secure Boot cold boot against a fault-injected NVMe disk copy and asserts the expected active slot and resulting BASALT.SLOT state.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="secCode">Path to OVMF_CODE.secboot.4m.fd.</param>
+        /// <param name="varsEnrolled">Path to enrolled OVMF_VARS template.</param>
+        /// <param name="qmpSock">QMP socket path.</param>
+        /// <param name="useKvm">True when KVM is available.</param>
+        /// <param name="nvmeImg">Fault-injected NVMe disk image path.</param>
+        /// <param name="label">Short diagnostic label for logs and filenames.</param>
+        /// <param name="expectedSlot">Expected `boot_set_auth` slot (0=BASALT, 1=BASALT.PREV, 2=BASALT.NEXT).</param>
+        /// <param name="expectedFinalState">Expected durable `BASALT.SLOT` state after boot (0=Confirmed, 3=RolledBack).</param>
+        private static void RunNvmeSlotFaultBootCheck(
+            string repoRoot,
+            string secCode,
+            string varsEnrolled,
+            string qmpSock,
+            bool useKvm,
+            string nvmeImg,
+            string label,
+            ulong expectedSlot,
+            uint expectedFinalState)
+        {
+            string varsCopy = Path.Combine(repoRoot, "artifacts", $"OVMF_VARS.fault.{label}.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", $"serial-nvme-fault-{label}.log");
+            File.Copy(varsEnrolled, varsCopy, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            var psi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsCopy,
+                serialLog,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: null,
+                nvmeTargetImg: nvmeImg,
+                bootFromNvme: true);
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) NVMe A/B fault check '{label}'...");
+            using (Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start QEMU for NVMe fault check '{label}'"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 25000);
+                    if (expectedSlot == 2UL)
+                    {
+                        Thread.Sleep(2500);
+                    }
+                    SendQmpCommandLines(qmpSock, ["install status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException($"NVMe fault check '{label}' did not halt after `system halt`");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected exit 33, got {proc.ExitCode}");
+                    }
+                    string outLog = File.ReadAllText(serialLog);
+                    List<TelemetryEvent> events = TelemetryParser.Parse(outLog);
+                    TelemetryEvent auth = TelemetryParser.RequirePass(events, "early_boot", "boot_set_auth");
+                    if (auth.GetUInt64("slot") != expectedSlot || auth.GetUInt64("strict") != 1 || auth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected slot={expectedSlot} strict=1 sips=7, got slot={auth.GetUInt64("slot")} strict={auth.GetUInt64("strict")} sips={auth.GetUInt64("verified_sips")}");
+                    }
+                    if (TelemetryParser.RequirePass(events, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected images_verified=7");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                nvmeImg,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint finalState,
+                out _,
+                out _,
+                out _,
+                out _);
+            if (finalState != expectedFinalState)
+            {
+                throw new InvalidOperationException($"NVMe fault check '{label}' expected final BASALT.SLOT state={expectedFinalState}, got {finalState}");
+            }
+        }
+
+        /// <summary>Extracts the 16-hex-digit `fnv1a_64` value from `file hash` console UART output after confirming the reported byte count.</summary>
+        /// <param name="serialLog">Captured serial UART log text.</param>
+        /// <param name="expectedBytes">Expected decimal file byte length string.</param>
+        /// <returns>Extracted `0x...` 64-bit FNV-1a hash string.</returns>
+        private static string ExtractFileHashFnv1a64(string serialLog, string expectedBytes)
+        {
+            if (!serialLog.Contains(expectedBytes, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Expected file hash output with byte count {expectedBytes} in serial log");
+            }
+            const string marker = "fnv1a_64";
+            int idx = serialLog.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                throw new InvalidOperationException("Missing fnv1a_64 row in serial log");
+            }
+            int hexIdx = serialLog.IndexOf("0x", idx, StringComparison.Ordinal);
+            if (hexIdx < 0 || hexIdx + 18 > serialLog.Length)
+            {
+                throw new InvalidOperationException("Missing 16-digit hex fnv1a_64 digest in serial log");
+            }
+            string digest = serialLog.Substring(hexIdx, 18);
+            if (string.Equals(digest, "0x0000000000000000", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Unexpected zero fnv1a_64 digest for local-dev.pub");
+            }
+            return digest;
         }
 
         /// <summary>Executes one short OVMF SMM Secure Boot run for enrollment or tampered-image rejection checks.</summary>
@@ -2342,6 +2844,7 @@ namespace Basalt.Verify
         /// <param name="usbInstallerImg">Optional 320 MB USB installer disk image path.</param>
         /// <param name="nvmeTargetImg">256 MB dual-boot target NVMe disk image path.</param>
         /// <param name="bootFromNvme">True to boot directly from NVMe (bootindex=1), false to boot from USB installer.</param>
+        /// <param name="serialSock">Optional UNIX socket path to attach COM1 as a bidirectional chardev with logging.</param>
         /// <returns>Configured <see cref="ProcessStartInfo"/>.</returns>
         private static ProcessStartInfo BuildSecBootQemuPsi(
             string repoRoot,
@@ -2352,7 +2855,8 @@ namespace Basalt.Verify
             bool useKvm,
             string? usbInstallerImg,
             string nvmeTargetImg,
-            bool bootFromNvme)
+            bool bootFromNvme,
+            string? serialSock = null)
         {
             var psi = new ProcessStartInfo("qemu-system-x86_64")
             {
@@ -2380,13 +2884,25 @@ namespace Basalt.Verify
                 "-device", "usb-kbd,bus=xhci.0",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeTargetImg}",
                 "-device", bootFromNvme ? "nvme,drive=nvmedisk,serial=instdisk,bootindex=1" : "nvme,drive=nvmedisk,serial=instdisk",
-                "-qmp", $"unix:{qmpSock},server=on,wait=off",
-                "-serial", $"file:{serialLog}",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off"
+            };
+            if (!string.IsNullOrEmpty(serialSock))
+            {
+                args.AddRange([
+                    "-chardev", $"socket,id=ser0,path={serialSock},server=on,wait=off,logfile={serialLog}",
+                    "-serial", "chardev:ser0"
+                ]);
+            }
+            else
+            {
+                args.AddRange(["-serial", $"file:{serialLog}"]);
+            }
+            args.AddRange([
                 "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                 "-accel", useKvm ? "kvm" : "tcg",
                 "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
-            };
+            ]);
             if (!string.IsNullOrEmpty(usbInstallerImg))
             {
                 args.AddRange([
@@ -2417,7 +2933,7 @@ namespace Basalt.Verify
             DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(
                 baseEsp,
                 hwEsp,
-                "root=SUPERVISOR profile=hwcheck auto_halt=1\n",
+                File.ReadAllText(Path.Combine(repoRoot, "artifacts", "obj", "BOOT.hwcheck.x64.CFG")),
                 out byte[] espShaBefore);
             DualBootInstallerDiskHelper.BuildCanaryRawDisk(nvmeImg, 64, out byte[] nvmeShaBefore);
             if (File.Exists(serialLog))
@@ -2681,6 +3197,8 @@ namespace Basalt.Verify
                 }
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-basebpkg.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             bool useKvm = File.Exists("/dev/kvm");
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
@@ -2703,6 +3221,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -2727,6 +3247,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
                     SendQmpCommandLines(qmpSock1, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg sync"
                     ]);
@@ -2962,6 +3484,8 @@ namespace Basalt.Verify
                 fs.SetLength(64L * 1024L * 1024L);
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", $"test-ca-{label}.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             using var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false);
             bool useKvm = ProcessRunner.CanAccessKvm();
             var psi = new ProcessStartInfo("qemu-system-x86_64")
@@ -2989,6 +3513,8 @@ namespace Basalt.Verify
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
+                "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -3022,6 +3548,8 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net status",
                         "net dhcp",
                         $"net fetch {url} out:{outPath}"
@@ -3537,6 +4065,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("base-iso-cdrom expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(cdEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertIsoIommuConsoleOutput(cdSerial, cdEvents, "base-iso-cdrom", expectedActive: 1, expectedEventKind: "vtd", expectedConsoleValue: "Intel VT-d", assertNoPcieServices: false);
 
             string serialLogNoIommu = Path.Combine(repoRoot, "artifacts", "serial-base-iso-noiommu.log");
             string serialSockNoIommu = Path.Combine(repoRoot, "artifacts", "ser-base-iso-noiommu.sock");
@@ -3592,7 +4121,7 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(proc, serialLogNoIommu, "[PASS] BOOT_READY", 25000);
-                    SendSerialCommandLines(serialSockNoIommu, ["system status", "system halt"], interCommandDelayMs: 600);
+                    SendSerialCommandLines(serialSockNoIommu, ["system status", "service list", "system halt"], interCommandDelayMs: 600);
                     if (!proc.WaitForExit(20000))
                     {
                         proc.Kill(entireProcessTree: true);
@@ -3618,14 +4147,183 @@ namespace Basalt.Verify
                 }
             }
 
-            List<TelemetryEvent> niEvents = TelemetryParser.Parse(File.ReadAllText(serialLogNoIommu));
+            string niSerial = File.ReadAllText(serialLogNoIommu);
+            List<TelemetryEvent> niEvents = TelemetryParser.Parse(niSerial);
             AssertCommonEarlyBootEvents(niEvents, "base-iso-noiommu");
             if (TelemetryParser.RequirePass(niEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
             {
                 throw new InvalidOperationException("base-iso-noiommu expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(niEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS hybrid ISO ok (CD-ROM+VT-d, GPT+noiommu, images=7, exit=33, delta=0)");
+            AssertIsoIommuConsoleOutput(niSerial, niEvents, "base-iso-noiommu", expectedActive: 0, expectedEventKind: "none", expectedConsoleValue: "disabled", assertNoPcieServices: true);
+            if (!niSerial.Contains("volume_backend   RAMDisk", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("base-iso-noiommu expected volume_backend RAMDisk");
+            }
+
+            string serialLogAmdVi = Path.Combine(repoRoot, "artifacts", "serial-base-iso-amdvi.log");
+            string serialSockAmdVi = Path.Combine(repoRoot, "artifacts", "ser-base-iso-amdvi.sock");
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            foreach (string p in new[] { serialLogAmdVi, serialSockAmdVi })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            var psiAmdVi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] argsAmdVi =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "ide-cd,drive=cd0,bootindex=1",
+                "-device", "amd-iommu,intremap=on,dma-remap=on,xtsup=on",
+                "-chardev", $"socket,id=ser0,path={serialSockAmdVi},server=on,wait=off,logfile={serialLogAmdVi}",
+                "-serial", "chardev:ser0",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in argsAmdVi)
+            {
+                psiAmdVi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS hybrid ISO CD-ROM + AMD-Vi boot...");
+            using (Process proc = Process.Start(psiAmdVi) ?? throw new InvalidOperationException("Failed to start QEMU for base-iso-amdvi"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLogAmdVi, "[PASS] BOOT_READY", 25000);
+                    SendSerialCommandLines(serialSockAmdVi, ["system status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("base-iso-amdvi did not halt cleanly");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLogAmdVi));
+                        throw new InvalidOperationException($"base-iso-amdvi expected exit 33, got {proc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(serialSockAmdVi))
+                    {
+                        File.Delete(serialSockAmdVi);
+                    }
+                }
+            }
+
+            string amdViSerial = File.ReadAllText(serialLogAmdVi);
+            List<TelemetryEvent> amdViEvents = TelemetryParser.Parse(amdViSerial);
+            AssertCommonEarlyBootEvents(amdViEvents, "base-iso-amdvi");
+            if (TelemetryParser.RequirePass(amdViEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("base-iso-amdvi expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(amdViEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertIsoIommuConsoleOutput(amdViSerial, amdViEvents, "base-iso-amdvi", expectedActive: 1, expectedEventKind: "amdvi", expectedConsoleValue: "AMD-Vi", assertNoPcieServices: false);
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS hybrid ISO ok (CD-ROM+VT-d, CD-ROM+AMD-Vi, GPT+noiommu, images=7, exit=33, delta=0)");
+        }
+
+        /// <summary>Asserts that kernel IOMMU telemetry, console startup notice, `system status`, and optional `service list` output agree.</summary>
+        /// <param name="serialOutput">Captured serial log text.</param>
+        /// <param name="events">Parsed telemetry events from <paramref name="serialOutput"/>.</param>
+        /// <param name="label">Check label for error diagnostics.</param>
+        /// <param name="expectedActive">Expected kernel IOMMU active flag (0 or 1).</param>
+        /// <param name="expectedEventKind">Expected kernel IOMMU kind string (`none`, `vtd`, `amdvi`, or `smmuv3`).</param>
+        /// <param name="expectedConsoleValue">Expected `iommu` row value from `system status`.</param>
+        /// <param name="assertNoPcieServices">True to assert that `service list` exposes no PCIe driver services.</param>
+        internal static void AssertIsoIommuConsoleOutput(
+            string serialOutput,
+            List<TelemetryEvent> events,
+            string label,
+            ulong expectedActive,
+            string expectedEventKind,
+            string expectedConsoleValue,
+            bool assertNoPcieServices)
+        {
+            TelemetryEvent iommuEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            ulong actualActive = iommuEv.GetUInt64("active");
+            string actualKind = iommuEv.GetString("kind");
+            if (actualActive != expectedActive || !string.Equals(actualKind, expectedEventKind, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"{label}: expected kernel iommu active={expectedActive} kind={expectedEventKind}, got active={actualActive} kind={actualKind}");
+            }
+
+            const string DisabledNotice = "Notice: IOMMU disabled";
+            bool sawNotice = serialOutput.Contains(DisabledNotice, StringComparison.Ordinal);
+            if (expectedActive == 0 && !sawNotice)
+            {
+                throw new InvalidOperationException($"{label}: expected disabled IOMMU startup notice on console output");
+            }
+            if (expectedActive != 0 && sawNotice)
+            {
+                throw new InvalidOperationException($"{label}: unexpected disabled IOMMU startup notice when IOMMU is active");
+            }
+
+            string? iommuRowValue = null;
+            foreach (string rawLine in serialOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                string trimmed = rawLine.Trim();
+                if (!trimmed.StartsWith("iommu", StringComparison.Ordinal) || trimmed.Length <= 5 || !char.IsWhiteSpace(trimmed[5]))
+                {
+                    continue;
+                }
+                iommuRowValue = trimmed.Substring(5).Trim();
+                break;
+            }
+            if (!string.Equals(iommuRowValue, expectedConsoleValue, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"{label}: expected `system status` iommu row '{expectedConsoleValue}', got '{iommuRowValue ?? "<missing>"}'");
+            }
+
+            if (assertNoPcieServices)
+            {
+                string[] forbiddenServices = ["BLK.AHCI", "HID.IN", "NET.IP", "BLK.USB", "NET.USB"];
+                foreach (string rawLine in serialOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string trimmed = rawLine.Trim();
+                    foreach (string svc in forbiddenServices)
+                    {
+                        if (trimmed.StartsWith(svc, StringComparison.Ordinal) &&
+                            trimmed.Contains("online", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException($"{label}: unexpected PCIe service '{svc}' online with IOMMU disabled: {trimmed}");
+                        }
+                    }
+                }
+            }
         }
 
         /// <summary>Validates ISO-9660 PVD, El Torito EFI boot catalog checksum, and primary/backup GPT signatures on a hybrid ISO image.</summary>

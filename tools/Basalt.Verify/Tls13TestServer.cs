@@ -44,6 +44,9 @@ namespace Basalt.Verify
         /// <summary>Trusted Ed25519 Root CA 32-byte public key matching InputNetworkProtocol.DefaultRootCaPub0..3.</summary>
         internal static readonly byte[] TrustedRootPub = Ed25519PublicFromSeed(TrustedRootSeed);
 
+        /// <summary>Self-signed DER X.509v3 Root CA certificate for <see cref="TrustedRootSeed"/> used strictly by test harnesses.</summary>
+        internal static readonly byte[] TrustedRootCertDer = BuildX509Ed25519RootCaCert(TrustedRootSeed, TrustedRootPub, "Basalt Root CA");
+
         /// <summary>Rogue untrusted Ed25519 CA 32-byte seed for port 8443 rejection verification.</summary>
         private static readonly byte[] RogueRootSeed = SHA512.HashData(Encoding.ASCII.GetBytes("Basalt-Rogue-CA-Ed25519-v1"))[..32];
 
@@ -1146,6 +1149,40 @@ namespace Basalt.Verify
 
             byte[] tbs = DerSeq([version, serial, ed25519AlgId, issuer, validity, subject, spki, exts]);
             byte[] sig = Ed25519Sign(issuerSeed, tbs);
+            byte[] sigBits = new byte[65];
+            sigBits[0] = 0;
+            sig.CopyTo(sigBits, 1);
+            return DerSeq([tbs, ed25519AlgId, DerTlv(0x03, sigBits)]);
+        }
+
+        /// <summary>Constructs a minimal self-signed DER X.509v3 Ed25519 Root CA certificate with BasicConstraints cA=true.</summary>
+        /// <param name="caSeed">32-byte Ed25519 CA private seed.</param>
+        /// <param name="caPub">32-byte Ed25519 CA public key.</param>
+        /// <param name="commonName">Subject and Issuer Common Name.</param>
+        /// <returns>DER-encoded X.509v3 Root CA certificate bytes.</returns>
+        private static byte[] BuildX509Ed25519RootCaCert(byte[] caSeed, byte[] caPub, string commonName)
+        {
+            byte[] ed25519AlgId = DerSeq([DerTlv(0x06, [0x2B, 0x65, 0x70])]);
+            byte[] version = DerTlv(0xA0, DerTlv(0x02, [0x02]));
+            byte[] serial = DerTlv(0x02, [0x01, 0x01]);
+            byte[] cnOid = DerTlv(0x06, [0x55, 0x04, 0x03]);
+            byte[] dn = DerSeq([DerTlv(0x31, DerSeq([cnOid, DerTlv(0x0C, Encoding.ASCII.GetBytes(commonName))]))]);
+            byte[] validity = DerSeq([
+                DerTlv(0x17, Encoding.ASCII.GetBytes("250101000000Z")),
+                DerTlv(0x17, Encoding.ASCII.GetBytes("350101000000Z"))
+            ]);
+            byte[] spkiKeyBits = new byte[33];
+            spkiKeyBits[0] = 0;
+            caPub.CopyTo(spkiKeyBits, 1);
+            byte[] spki = DerSeq([ed25519AlgId, DerTlv(0x03, spkiKeyBits)]);
+            byte[] bcExt = DerSeq([
+                DerTlv(0x06, [0x55, 0x1D, 0x13]),
+                DerTlv(0x01, [0xFF]),
+                DerTlv(0x04, DerSeq([DerTlv(0x01, [0xFF])]))
+            ]);
+            byte[] exts = DerTlv(0xA3, DerSeq([bcExt]));
+            byte[] tbs = DerSeq([version, serial, ed25519AlgId, dn, validity, dn, spki, exts]);
+            byte[] sig = Ed25519Sign(caSeed, tbs);
             byte[] sigBits = new byte[65];
             sigBits[0] = 0;
             sig.CopyTo(sigBits, 1);

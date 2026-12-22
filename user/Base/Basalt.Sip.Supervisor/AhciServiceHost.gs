@@ -31,6 +31,9 @@ public shared class AhciServiceHost {
     /// Non-zero when profile=hwcheck read-only lockout is active for AHCI.EXE.
     private var _readOnlyCompat uint32 = 0U
 
+    /// Non-zero when AHCI.EXE discovered a read-only superfloppy FAT32 volume excluded from root auto-selection.
+    private var _readOnlyFat32 uint32 = 0U
+
     /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to AHCI.EXE for bounded hardware timeouts.
     private var _tscHz uint64 = 2000000000UL
 
@@ -86,6 +89,7 @@ public shared class AhciServiceHost {
         AhciSessions = 0U
         AhciHealthy = 0U
         AhciDiskReady = 0U
+        _readOnlyFat32 = 0U
         LastStartError = 0UL
         _activeRootDevCap = 0UL
         _activeAbarIdx = 5UL
@@ -160,7 +164,7 @@ public shared class AhciServiceHost {
         isAdmin bool,
         callerCapMask uint64
     ) int32 {
-        if AhciHealthy == 0U || (!isAdmin && AhciDiskReady == 0U) || _ahciCtrlEp == 0UL {
+        if AhciHealthy == 0U || (!isAdmin && AhciDiskReady == 0U && _readOnlyFat32 == 0U) || _ahciCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
@@ -312,6 +316,7 @@ public shared class AhciServiceHost {
             TeardownAhciResources()
         }
         AhciDiskReady = 0U
+        _readOnlyFat32 = 0U
         _activeRootDevCap = 0UL
         _activeAbarIdx = 5UL
         _activeAbarSize = 0UL
@@ -411,7 +416,13 @@ public shared class AhciServiceHost {
         let stWord = SipAbi.ReadU64(AhciCtrlRingBase + 0x20UL)
         if magic == SipServiceProtocol.SessionRingMagic && stWord == 1UL {
             let visBlocks = SipAbi.ReadU64(AhciCtrlRingBase + 0x28UL)
-            AhciDiskReady = if visBlocks > 0UL {
+            let isRoFat = SipAbi.ReadU64(AhciCtrlRingBase + 0x40UL)
+            _readOnlyFat32 = if visBlocks > 0UL && isRoFat != 0UL {
+                1U
+            } else {
+                0U
+            }
+            AhciDiskReady = if visBlocks > 0UL && isRoFat == 0UL {
                 1U
             } else {
                 0U

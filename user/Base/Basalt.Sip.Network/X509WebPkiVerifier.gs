@@ -396,21 +396,6 @@ public shared class X509WebPkiVerifier {
                 }
                 r = r + 1
             }
-            if !anchored && _cSigAlg[top] == SigAlgEd25519 {
-                anchored = VerifyCertSigWithKey(
-                    _chainAddrs[top],
-                    _cTbsOff[top],
-                    _cTbsLen[top],
-                    _cSigAlg[top],
-                    _cSigOff[top],
-                    _cSigLen[top],
-                    KeyTypeEd25519,
-                    pinnedEd25519Pub,
-                    0,
-                    32,
-                    0U
-                )
-            }
         }
 
         if !anchored {

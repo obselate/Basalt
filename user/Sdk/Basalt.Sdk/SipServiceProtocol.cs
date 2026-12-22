@@ -114,6 +114,12 @@ namespace Basalt.Sip.Common
         /// <summary>RPC status code indicating a non-reentrant Supervisor operation is currently in progress.</summary>
         public const int RpcErrBusy = -28;
 
+        /// <summary>RPC status code indicating required hardware entropy is unavailable for key generation or TLS.</summary>
+        public const int RpcErrNoEntropy = -29;
+
+        /// <summary>RPC status code indicating local credential generation or persistence failed.</summary>
+        public const int RpcErrKeyPersistFailed = -30;
+
         /// <summary>Directory opcode requesting brokered peer-to-peer connection to a registered service tag.</summary>
         public const uint DirOpConnect = 1U;
 

@@ -280,9 +280,12 @@ public shared class Tls13Client {
         _appUnreadOff = 0U
         _appUnreadLen = 0U
 
-        GenerateEntropy32(0x4B455931UL, _clientPriv)
-        GenerateEntropy32(0x524E4431UL, _clientRandom)
-        GenerateEntropy32(0x53494431UL, _sessionId)
+        if !GenerateEntropy32(0x4B455931UL, _clientPriv) ||
+            !GenerateEntropy32(0x524E4431UL, _clientRandom) ||
+            !GenerateEntropy32(0x53494431UL, _sessionId) {
+            TcpConnection.Close()
+            return SipServiceProtocol.RpcErrNoEntropy
+        }
         if !Curve25519AndEd25519.X25519Base(_clientPriv, _clientPub) {
             TcpConnection.Close()
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
@@ -1173,9 +1176,9 @@ public shared class Tls13Client {
     /// Generates 32 cryptographically strong bytes from the hardware-seeded fast-key-erasure ChaCha20 CSPRNG.
     /// @param domainTag 64-bit domain separation constant.
     /// @param out32 32-byte output array.
-    private func GenerateEntropy32(domainTag uint64, out32[]uint8) void {
-        HardwareCsprng.FillBytes32(domainTag, out32)
-    }
+    /// @returns True when 32 random bytes were generated from seeded hardware entropy.
+    private func GenerateEntropy32(domainTag uint64, out32[]uint8) bool ->
+    HardwareCsprng.TryFillBytes32(domainTag, out32)
 
     /// Reads a 24-bit big-endian integer from mapped memory at <paramref name="addr"/>.
     /// @param addr Source virtual address.

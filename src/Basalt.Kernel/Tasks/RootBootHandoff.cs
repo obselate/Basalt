@@ -110,9 +110,11 @@ namespace Basalt.Kernel.Tasks
             hdr.BootFlags = (byte)((config.AutoHalt & 1u) |
                 ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
                 ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
-                ((uint)(UefiSipImageReader.ActiveBootSlot & 1u) << 3) |
+                ((UefiSipImageReader.ActiveBootSlot == 1 ? 1u : 0u) << 3) |
                 ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4) |
-                ((uint)(config.HardwareCompat & 1u) << 5));
+                ((uint)(config.HardwareCompat & 1u) << 5) |
+                ((UefiSipImageReader.ActiveBootSlot == 2 ? 1u : 0u) << 6) |
+                ((UefiSipImageReader.SlotLifecycleState == (byte)BootSlotLifecycleState.Promoting ? 1u : 0u) << 7));
             hdr.DeviceTableOffset = deviceTableOffset;
             hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;
@@ -245,6 +247,16 @@ namespace Basalt.Kernel.Tasks
             {
                 platformExt.BootEntropySeed[0] ^= freshHwSeed;
                 platformExt.EntropySourceFlags |= ArchHal.HardwareEntropyFlags;
+            }
+            byte* bootCfgPtr = UefiSipImageReader.GetBootCfgPtr();
+            nuint bootCfgLen = UefiSipImageReader.StagedBootCfgBytes;
+            if (bootCfgPtr != null && bootCfgLen > 0 && bootCfgLen <= PageTables.Page4K &&
+                VmoStore.Create(rootTask, PageTables.Page4K, 0, out ulong cfgVmoHandle) == KernelStatus.Ok &&
+                VmoStore.WriteBytes(rootTask, cfgVmoHandle, 0UL, bootCfgPtr, (ulong)bootCfgLen) == KernelStatus.Ok &&
+                TaskManager.TryAttenuateHandleRights(rootTask, cfgVmoHandle, ObjectKind.Vmo, BootRoRights, out ulong cfgRoHandle))
+            {
+                platformExt.BootCfgVmoHandle = cfgRoHandle;
+                platformExt.BootCfgBytes = (ulong)bootCfgLen;
             }
             ulong actualPlatformExtOffset = (((ulong)hdr.ImageTableOffset + ((ulong)hdr.ImageCount * (ulong)sizeof(BasaltBootImageEntry))) + 63UL) & ~63UL;
 

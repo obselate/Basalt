@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Basalt.ImageBuilder;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Uefi;
 
@@ -187,7 +188,345 @@ namespace Basalt.Kernel.Tests
             UefiEntropyAndTime.CapturePreExitBootServices(&st, 0x3000UL);
             Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceUefiRng) == 0u, "All-0xFF EFI_RNG output must be rejected");
 
+            UefiEntropyAndTime.MixHardwareEntropy(0u, null, 0, 0x4444UL);
+            Assert(UefiEntropyAndTime.EntropySourceFlags == 0u, "No hardware entropy must keep EntropySourceFlags == 0");
+            Assert(UefiEntropyAndTime.SeedWord0 == 0UL && UefiEntropyAndTime.SeedWord7 == 0UL, "No hardware entropy must not synthesize seed words from cycle counter");
+
             UefiEntropyAndTime.Reset();
+            TestBootSetAuthenticatorContracts();
+        }
+
+        /// <summary>Verifies <see cref="BootSetAuthenticator"/> accepts valid x64 and ARM64 signed boot sets and rejects every tamper, omission, arch mismatch, policy violation, and extra-SIP case.</summary>
+        private static void TestBootSetAuthenticatorContracts()
+        {
+            ulong[] tags =
+            [
+                0x0000_0000_4943_4841UL,
+                0x0045_4C4F_534E_4F43UL,
+                0x0000_0000_0000_5346UL,
+                0x0000_0000_0054_454EUL,
+                0x0000_0000_454D_564EUL,
+                0x5349_5652_4550_5553UL,
+                0x0000_0000_4943_4858UL
+            ];
+
+            VerifyBootSetForArch(isArm64: false, expectedMachine: 0x8664u, tags);
+            VerifyBootSetForArch(isArm64: true, expectedMachine: 0xAA64u, tags);
+            VerifyBasaltSlotStateMachine();
+            VerifyReleaseSigningSeparation();
+        }
+
+        /// <summary>Runs valid and adversarial <see cref="BootSetAuthenticator"/> cases for one target architecture.</summary>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="expectedMachine">PE32+ machine code (`0x8664` or `0xAA64`).</param>
+        /// <param name="tags">Canonical 7 Base OS SIP tags.</param>
+        private static void VerifyBootSetForArch(bool isArm64, uint expectedMachine, ulong[] tags)
+        {
+            byte[] kernel = MakeMinimalPe32Plus(expectedMachine, 0x10);
+            byte[][] sips = new byte[7][];
+            for (int i = 0; i < 7; i++)
+            {
+                sips[i] = MakeMinimalPe32Plus(expectedMachine, (byte)(0x20 + i));
+            }
+            string signedCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.0",
+                kernel,
+                sips);
+            byte[] cfgBytes = System.Text.Encoding.ASCII.GetBytes(signedCfg);
+
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Valid signed boot set must authenticate");
+
+            byte[] badCfg = (byte[])cfgBytes.Clone();
+            badCfg[20] ^= 0x01;
+            Assert(InvokeBootSetAuth(badCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Modified BOOT.CFG must fail signature");
+
+            byte[] unsignedCfg = System.Text.Encoding.ASCII.GetBytes("root=SUPERVISOR profile=default auto_halt=0\n");
+            Assert(InvokeBootSetAuth(unsignedCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Unsigned BOOT.CFG must fail");
+
+            Assert(InvokeBootSetAuth(cfgBytes, true, expectedMachine, kernel, tags, sips) == BootSetAuthResult.LoadOptionsViolation, "Disallowed LoadOptions must fail");
+
+            uint wrongMachine = isArm64 ? 0x8664u : 0xAA64u;
+            Assert(InvokeBootSetAuth(cfgBytes, false, wrongMachine, kernel, tags, sips) == BootSetAuthResult.ArchMismatch, "Wrong architecture must fail");
+
+            byte[] badKernel = (byte[])kernel.Clone();
+            badKernel[200] ^= 0x01;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, badKernel, tags, sips) == BootSetAuthResult.KernelMismatch, "Modified kernel must fail");
+
+            for (int i = 0; i < 7; i++)
+            {
+                byte[] orig = sips[i];
+                byte[] tampered = (byte[])orig.Clone();
+                tampered[200] ^= 0x01;
+                sips[i] = tampered;
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.SipDigestMismatch, "Tampered SIP must fail");
+                sips[i] = orig;
+
+                byte[][] missingSips = new byte[6][];
+                ulong[] missingTags = new ulong[6];
+                int dst = 0;
+                for (int j = 0; j < 7; j++)
+                {
+                    if (j == i)
+                    {
+                        continue;
+                    }
+                    missingSips[dst] = sips[j];
+                    missingTags[dst] = tags[j];
+                    dst++;
+                }
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, missingTags, missingSips) == BootSetAuthResult.IncompleteOrExtraSips, "Missing SIP must fail");
+            }
+
+            byte[][] extraSips = new byte[8][];
+            ulong[] extraTags = new ulong[8];
+            for (int i = 0; i < 7; i++)
+            {
+                extraSips[i] = sips[i];
+                extraTags[i] = tags[i];
+            }
+            extraSips[7] = MakeMinimalPe32Plus(expectedMachine, 0x99);
+            extraTags[7] = 0x4B48434E52454BUL;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, extraTags, extraSips) == BootSetAuthResult.IncompleteOrExtraSips, "Extra unauthorized image must fail");
+
+            byte[] hwcheckCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=hwcheck auto_halt=0", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(hwcheckCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Signed hwcheck policy must authenticate");
+
+            byte[] badPolicyCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=memory-caps auto_halt=1", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(badPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "Disallowed Base OS policy must fail");
+        }
+
+        /// <summary>Verifies <see cref="BasaltSlotState"/> CRC-32 serialization, corruption rejection, and all A/B trial/rollback/promotion transitions.</summary>
+        private static void VerifyBasaltSlotStateMachine()
+        {
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            BasaltSlotRecord rec = new BasaltSlotRecord
+            {
+                Magic = BasaltSlotState.ExpectedMagic,
+                Version = BasaltSlotState.ExpectedVersion,
+                State = BootSlotLifecycleState.TrialPending,
+                Sequence = 10UL,
+                AttemptsRemaining = 1u,
+                PendingOtaStampSec = 1800000500UL,
+                ConfirmedOtaStampSec = 1800000100UL
+            };
+            BasaltSlotState.Serialize(in rec, buf);
+            Assert(BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out BasaltSlotRecord parsed), "Valid slot state must parse");
+            Assert(parsed.State == BootSlotLifecycleState.TrialPending, "Parsed state mismatch");
+            Assert(parsed.Sequence == 10UL && parsed.AttemptsRemaining == 1u, "Parsed sequence/attempts mismatch");
+            Assert(parsed.PendingOtaStampSec == 1800000500UL && parsed.ConfirmedOtaStampSec == 1800000100UL, "Parsed stamps mismatch");
+
+            buf[20] ^= 0x01;
+            Assert(!BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out _), "Corrupt slot state CRC must be rejected");
+            buf[20] ^= 0x01;
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: false, in parsed, hasMatchingVolatileHandoff: false, out BootSlotAction act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Missing slot file must boot primary");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in parsed, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord next);
+            Assert(act == BootSlotAction.ChainloadNextAsTrial, "TrialPending with attempts must chainload NEXT");
+            Assert(next.State == BootSlotLifecycleState.TrialBooting && next.AttemptsRemaining == 0u && next.Sequence == 11UL, "TrialPending transition mismatch");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "TrialBooting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rolled);
+            Assert(act == BootSlotAction.RollbackFailedTrial, "Unconfirmed TrialBooting without handoff must roll back");
+            Assert(rolled.State == BootSlotLifecycleState.RolledBack && rolled.ConfirmedOtaStampSec == 1800000100UL && rolled.PendingOtaStampSec == 0UL, "Rollback must preserve confirmed floor and clear pending");
+
+            BasaltSlotRecord zeroAttempts = parsed;
+            zeroAttempts.AttemptsRemaining = 0u;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in zeroAttempts, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rbZero);
+            Assert(act == BootSlotAction.RollbackFailedTrial && rbZero.State == BootSlotLifecycleState.RolledBack, "TrialPending with zero attempts must roll back");
+
+            BasaltSlotRecord promoting = parsed;
+            promoting.State = BootSlotLifecycleState.Promoting;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord promNext);
+            Assert(act == BootSlotAction.ChainloadNextForPromotion && promNext.State == BootSlotLifecycleState.Promoting && promNext.Sequence == 11UL, "Promoting without handoff must chainload NEXT to finish promotion");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "Promoting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotRecord confirmed = parsed;
+            confirmed.State = BootSlotLifecycleState.Confirmed;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in confirmed, hasMatchingVolatileHandoff: false, out act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Confirmed state must boot primary");
+        }
+
+        /// <summary>Verifies fail-closed external release signing rejects missing, in-repo, and dev keys and isolates release-signed boot manifests from dev trust anchors.</summary>
+        private static void VerifyReleaseSigningSeparation()
+        {
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing"], out _, out _), "Release signing without key dir must fail");
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing", "--unsigned-only", "--release-keys-dir", "ext"], out _, out _), "Conflicting signing flags must fail");
+
+            string repoRoot = System.IO.Directory.GetCurrentDirectory();
+            string inRepoDir = System.IO.Path.Combine(repoRoot, "artifacts", "in-repo-keys-test");
+            bool threwInRepo = false;
+            try
+            {
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(inRepoDir, repoRoot);
+            }
+            catch (InvalidOperationException)
+            {
+                threwInRepo = true;
+            }
+            Assert(threwInRepo, "In-repo release key directory must be rejected");
+
+            string tempKeysDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relkeys-test-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                System.IO.Directory.CreateDirectory(tempKeysDir);
+                using (System.Security.Cryptography.RSA rsa = System.Security.Cryptography.RSA.Create(2048))
+                {
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(tempKeysDir, "db.key.pem"), rsa.ExportPkcs8PrivateKeyPem());
+                    var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                        "CN=Basalt External Test DB",
+                        rsa,
+                        System.Security.Cryptography.HashAlgorithmName.SHA256,
+                        System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                    using System.Security.Cryptography.X509Certificates.X509Certificate2 cert = req.CreateSelfSigned(
+                        System.DateTimeOffset.UtcNow.AddDays(-1),
+                        System.DateTimeOffset.UtcNow.AddYears(1));
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "db.cert.der"), cert.RawData);
+                }
+                byte[] extRootEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRootMl = new byte[32];
+                byte[] extRelEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRelMl = new byte[32];
+                extRootEd[0] = 0xA1;
+                extRootMl[0] = 0xB2;
+                extRelEd[0] = 0xC3;
+                extRelMl[0] = 0xD4;
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), extRootEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.mldsa87.seed"), extRootMl);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.ed448.seed"), extRelEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.mldsa87.seed"), extRelMl);
+
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                Assert(ReleaseSigningProvider.IsReleaseModeActive, "Release mode must report active");
+
+                byte[] kernel = MakeMinimalPe32Plus(0x8664u, 0x10);
+                byte[][] sips = new byte[7][];
+                ulong[] tags =
+                [
+                    0x0000_0000_4943_4841UL,
+                    0x0045_4C4F_534E_4F43UL,
+                    0x0000_0000_0000_5346UL,
+                    0x0000_0000_0054_454EUL,
+                    0x0000_0000_454D_564EUL,
+                    0x5349_5652_4550_5553UL,
+                    0x0000_0000_4943_4858UL
+                ];
+                for (int i = 0; i < 7; i++)
+                {
+                    sips[i] = MakeMinimalPe32Plus(0x8664u, (byte)(0x20 + i));
+                }
+                byte[] relCfg = System.Text.Encoding.ASCII.GetBytes(
+                    BootSetManifestBuilder.BuildSignedBootCfg(false, "root=SUPERVISOR profile=default auto_halt=0", "1.0.0", kernel, sips));
+                Assert(InvokeBootSetAuth(relCfg, false, 0x8664u, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Dev verifier must reject external release-signed BOOT.CFG");
+
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
+                bool threwDevSeed = false;
+                try
+                {
+                    ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwDevSeed = true;
+                }
+                Assert(threwDevSeed, "Release signing must reject development Tier-1 root seeds");
+            }
+            finally
+            {
+                ReleaseSigningProvider.ResetToDevSigning();
+                if (System.IO.Directory.Exists(tempKeysDir))
+                {
+                    System.IO.Directory.Delete(tempKeysDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>
+        /// <param name="cfgBytes">ASCII `BOOT.CFG` bytes.</param>
+        /// <param name="loadOptsForbidden">Simulated LoadOptions policy violation flag.</param>
+        /// <param name="expectedMachine">Expected PE32+ machine code.</param>
+        /// <param name="kernelBytes">Kernel image bytes.</param>
+        /// <param name="tags">Staged SIP tags.</param>
+        /// <param name="sips">Staged SIP byte arrays.</param>
+        /// <returns>Authentication outcome.</returns>
+        private static BootSetAuthResult InvokeBootSetAuth(
+            byte[] cfgBytes,
+            bool loadOptsForbidden,
+            uint expectedMachine,
+            byte[] kernelBytes,
+            ulong[] tags,
+            byte[][] sips)
+        {
+            BootConfig parsed = BootOptions.CreateDefault();
+            fixed (byte* cfgPtr = cfgBytes)
+            fixed (byte* kernPtr = kernelBytes)
+            fixed (ulong* tagPtr = tags)
+            {
+                BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref parsed);
+                byte** dataPtrs = stackalloc byte*[sips.Length];
+                nuint* lens = stackalloc nuint[sips.Length];
+                System.Runtime.InteropServices.GCHandle[] pins = new System.Runtime.InteropServices.GCHandle[sips.Length];
+                try
+                {
+                    for (int i = 0; i < sips.Length; i++)
+                    {
+                        pins[i] = System.Runtime.InteropServices.GCHandle.Alloc(sips[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                        dataPtrs[i] = (byte*)pins[i].AddrOfPinnedObject();
+                        lens[i] = (nuint)sips[i].Length;
+                    }
+                    return BootSetAuthenticator.VerifyBootSet(
+                        cfgPtr,
+                        cfgBytes.Length,
+                        in parsed,
+                        loadOptsForbidden,
+                        expectedMachine,
+                        kernPtr,
+                        (nuint)kernelBytes.Length,
+                        (uint)sips.Length,
+                        tagPtr,
+                        dataPtrs,
+                        lens);
+                }
+                finally
+                {
+                    for (int i = 0; i < pins.Length; i++)
+                    {
+                        if (pins[i].IsAllocated)
+                        {
+                            pins[i].Free();
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>Builds a minimal 256-byte synthetic PE32+ header buffer for unit testing <see cref="BootSetAuthenticator"/>.</summary>
+        /// <param name="machine">COFF machine identifier (`0x8664` or `0xAA64`).</param>
+        /// <param name="salt">Payload byte making each test image digest distinct.</param>
+        /// <returns>256-byte synthetic PE32+ array.</returns>
+        private static byte[] MakeMinimalPe32Plus(uint machine, byte salt)
+        {
+            byte[] pe = new byte[256];
+            pe[0] = (byte)'M';
+            pe[1] = (byte)'Z';
+            pe[0x3C] = 0x80;
+            pe[0x80] = (byte)'P';
+            pe[0x81] = (byte)'E';
+            pe[0x84] = (byte)(machine & 0xFFu);
+            pe[0x85] = (byte)((machine >> 8) & 0xFFu);
+            pe[0x98] = 0x0B;
+            pe[0x99] = 0x02;
+            pe[200] = salt;
+            return pe;
         }
 
         /// <summary>Unmanaged UEFI RuntimeServices.GetTime mock callback.</summary>

@@ -27,26 +27,17 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Non-zero when a pending installer NVRAM.REQ entry was committed to Boot#### and BootOrder.</summary>
         internal static byte NvramBootRegistered;
 
-        /// <summary>Reads UEFI SecureBoot and SetupMode state, flushes any prior BasaltFlightRec variable to \EFI\BASALT\LASTBOOT.LOG, and consumes \EFI\BASALT\NVRAM.REQ before ExitBootServices unless read-only mode is active.</summary>
-        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <summary>Reads only UEFI SecureBoot and SetupMode variables without modifying NVRAM or the ESP.</summary>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
-        /// <param name="readOnlyMode">True when profile=hwcheck read-only hardware compatibility mode forbids any ESP or NVRAM writes.</param>
-        internal static void ProcessPreExitBootServices(void* imageHandle, EfiSystemTable* systemTable, bool readOnlyMode)
+        internal static void ReadSecureBootState(EfiSystemTable* systemTable)
         {
             SecureBootActive = 0;
             SetupModeActive = 0;
-            NvramBootRegistered = 0;
-            if (systemTable == null || systemTable->RuntimeServices == null)
+            if (systemTable == null || systemTable->RuntimeServices == null || systemTable->RuntimeServices->GetVariable == null)
             {
                 return;
             }
-
             EfiRuntimeServices* rt = systemTable->RuntimeServices;
-            if (rt->GetVariable == null)
-            {
-                return;
-            }
-
             EfiGuid globalGuid = EfiGuids.GlobalVariable;
             byte sbVal = 0;
             uint attr = 0;
@@ -58,7 +49,6 @@ namespace Basalt.Kernel.Uefi
                     SecureBootActive = sbVal != 0 ? (byte)1 : (byte)0;
                 }
             }
-
             byte smVal = 0;
             sz = 1;
             fixed (char* smName = "SetupMode")
@@ -68,7 +58,21 @@ namespace Basalt.Kernel.Uefi
                     SetupModeActive = smVal != 0 ? (byte)1 : (byte)0;
                 }
             }
+        }
 
+        /// <summary>Reads UEFI SecureBoot and SetupMode state, flushes any prior BasaltFlightRec variable to \EFI\BASALT\LASTBOOT.LOG, and consumes \EFI\BASALT\NVRAM.REQ before ExitBootServices unless read-only mode is active.</summary>
+        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        /// <param name="readOnlyMode">True when profile=hwcheck read-only hardware compatibility mode forbids any ESP or NVRAM writes.</param>
+        internal static void ProcessPreExitBootServices(void* imageHandle, EfiSystemTable* systemTable, bool readOnlyMode)
+        {
+            NvramBootRegistered = 0;
+            ReadSecureBootState(systemTable);
+            if (systemTable == null || systemTable->RuntimeServices == null)
+            {
+                return;
+            }
+            EfiRuntimeServices* rt = systemTable->RuntimeServices;
             if (!readOnlyMode && imageHandle != null && systemTable->BootServices != null && rt->SetVariable != null)
             {
                 TryFlushPriorFlightRecorderVariable(imageHandle, systemTable, rt);

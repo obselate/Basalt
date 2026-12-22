@@ -246,6 +246,7 @@ namespace Basalt.Sdk.Cli
                 "--noinlinetls",
                 "--noscan",
                 "--nativelib",
+                "--warnaserror",
                 "-O",
                 "-o", outObj
             ]);
@@ -391,6 +392,8 @@ namespace Basalt.Sdk.Cli
                 "--feature:System.Diagnostics.Tracing.EventSource.IsSupported=false",
                 "--feature:System.Diagnostics.StackTrace.IsSupported=false",
                 "--feature:System.Resources.UseSystemResourceKeys=true",
+                "--feature:System.Resources.ResourceManager.AllowCustomResourceTypes=false",
+                "--feature:System.StartupHookProvider.IsSupported=false",
                 "--feature:System.Diagnostics.Debugger.IsSupported=false",
                 "--feature:System.Runtime.InteropServices.BuiltInComInterop.IsSupported=false",
                 "--targetos:windows",
@@ -404,6 +407,7 @@ namespace Basalt.Sdk.Cli
                 "--methodbodyfolding:all",
                 "--Os",
                 "--resilient",
+                "--warnaserror",
                 "-o", outObj
             ]);
 
@@ -536,6 +540,8 @@ namespace Basalt.Sdk.Cli
             var psi = new ProcessStartInfo(fileName)
             {
                 WorkingDirectory = workDir,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 UseShellExecute = false
             };
             foreach (string a in args)
@@ -547,10 +553,23 @@ namespace Basalt.Sdk.Cli
             {
                 throw new InvalidOperationException($"Failed to start process: {fileName}");
             }
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
             proc.WaitForExit();
+            if (!string.IsNullOrEmpty(stdout))
+            {
+                Console.Out.Write(stdout);
+            }
+            if (!string.IsNullOrEmpty(stderr))
+            {
+                Console.Error.Write(stderr);
+            }
             if (proc.ExitCode != 0)
             {
-                throw new InvalidOperationException($"{fileName} exited with code {proc.ExitCode}");
+                string combined = (stderr + "\n" + stdout).Trim();
+                string tail = combined.Length > 1024 ? combined.Substring(combined.Length - 1024) : combined;
+                string detail = string.IsNullOrEmpty(tail) ? string.Empty : $": {tail}";
+                throw new InvalidOperationException($"{fileName} exited with code {proc.ExitCode}{detail}");
             }
         }
     }

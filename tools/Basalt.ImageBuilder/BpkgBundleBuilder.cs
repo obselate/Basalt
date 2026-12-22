@@ -121,17 +121,51 @@ namespace Basalt.ImageBuilder
             (byte)'S', (byte)'i', (byte)'g', (byte)'E', (byte)'d', (byte)'4', (byte)'4', (byte)'8', 0, 0
         ];
 
-        /// <summary>Tier-1 Offline Root Ed448 57-byte seed.</summary>
-        internal static readonly byte[] Tier1RootEdSeed = DeriveSeed("Basalt-Tier1-Offline-Root-Ed448-v2", Ed448KeyBytes);
+        /// <summary>Deterministic development Tier-1 Offline Root Ed448 57-byte seed.</summary>
+        internal static readonly byte[] DevTier1RootEdSeed = DeriveSeed("Basalt-Tier1-Offline-Root-Ed448-v2", Ed448KeyBytes);
 
-        /// <summary>Tier-1 Offline Root ML-DSA-87 32-byte seed.</summary>
-        internal static readonly byte[] Tier1RootMlSeed = DeriveSeed("Basalt-Tier1-Offline-Root-MLDSA87-v2", 32);
+        /// <summary>Deterministic development Tier-1 Offline Root ML-DSA-87 32-byte seed.</summary>
+        internal static readonly byte[] DevTier1RootMlSeed = DeriveSeed("Basalt-Tier1-Offline-Root-MLDSA87-v2", 32);
 
-        /// <summary>Tier-1 short-lived Release Ed448 57-byte seed.</summary>
-        internal static readonly byte[] Tier1RelEdSeed = DeriveSeed("Basalt-Tier1-Release-Ed448-v2", Ed448KeyBytes);
+        /// <summary>Deterministic development Tier-1 short-lived Release Ed448 57-byte seed.</summary>
+        internal static readonly byte[] DevTier1RelEdSeed = DeriveSeed("Basalt-Tier1-Release-Ed448-v2", Ed448KeyBytes);
 
-        /// <summary>Tier-1 short-lived Release ML-DSA-87 32-byte seed.</summary>
-        internal static readonly byte[] Tier1RelMlSeed = DeriveSeed("Basalt-Tier1-Release-MLDSA87-v2", 32);
+        /// <summary>Deterministic development Tier-1 short-lived Release ML-DSA-87 32-byte seed.</summary>
+        internal static readonly byte[] DevTier1RelMlSeed = DeriveSeed("Basalt-Tier1-Release-MLDSA87-v2", 32);
+
+        /// <summary>Active Tier-1 Offline Root Ed448 57-byte seed.</summary>
+        internal static byte[] Tier1RootEdSeed = (byte[])DevTier1RootEdSeed.Clone();
+
+        /// <summary>Active Tier-1 Offline Root ML-DSA-87 32-byte seed.</summary>
+        internal static byte[] Tier1RootMlSeed = (byte[])DevTier1RootMlSeed.Clone();
+
+        /// <summary>Active Tier-1 short-lived Release Ed448 57-byte seed.</summary>
+        internal static byte[] Tier1RelEdSeed = (byte[])DevTier1RelEdSeed.Clone();
+
+        /// <summary>Active Tier-1 short-lived Release ML-DSA-87 32-byte seed.</summary>
+        internal static byte[] Tier1RelMlSeed = (byte[])DevTier1RelMlSeed.Clone();
+
+        /// <summary>Replaces the active Tier-1 hybrid signing seeds with validated external release credentials.</summary>
+        /// <param name="rootEdSeed">57-byte Tier-1 offline root Ed448 seed.</param>
+        /// <param name="rootMlSeed">32-byte Tier-1 offline root ML-DSA-87 seed.</param>
+        /// <param name="relEdSeed">57-byte Tier-1 release Ed448 seed.</param>
+        /// <param name="relMlSeed">32-byte Tier-1 release ML-DSA-87 seed.</param>
+        internal static void SetActiveTier1Seeds(byte[] rootEdSeed, byte[] rootMlSeed, byte[] relEdSeed, byte[] relMlSeed)
+        {
+            Tier1RootEdSeed = (byte[])rootEdSeed.Clone();
+            Tier1RootMlSeed = (byte[])rootMlSeed.Clone();
+            Tier1RelEdSeed = (byte[])relEdSeed.Clone();
+            Tier1RelMlSeed = (byte[])relMlSeed.Clone();
+        }
+
+        /// <summary>Restores the deterministic development Tier-1 hybrid signing seeds.</summary>
+        internal static void ResetTier1SeedsToDev()
+        {
+            Tier1RootEdSeed = (byte[])DevTier1RootEdSeed.Clone();
+            Tier1RootMlSeed = (byte[])DevTier1RootMlSeed.Clone();
+            Tier1RelEdSeed = (byte[])DevTier1RelEdSeed.Clone();
+            Tier1RelMlSeed = (byte[])DevTier1RelMlSeed.Clone();
+        }
 
         /// <summary>Tier-2 publisher `acme` key A Ed448 57-byte seed.</summary>
         internal static readonly byte[] AcmeKeyAEdSeed = DeriveSeed("Basalt-Pub-Acme-KeyA-Ed448-v2", Ed448KeyBytes);
@@ -569,17 +603,32 @@ namespace Basalt.ImageBuilder
             string entryField = isArm64
                 ? "\"entry_arm64\":\"esp/BOOTAA64.EFI\""
                 : "\"entry_x64\":\"esp/BOOTX64.EFI\"";
+            byte[] kernelBytes = File.ReadAllBytes(bootEfiPath);
+            byte[] ahciBytes = File.ReadAllBytes(ahciPath);
+            byte[] consoleBytes = File.ReadAllBytes(consolePath);
+            byte[] fsBytes = File.ReadAllBytes(fsPath);
+            byte[] netBytes = File.ReadAllBytes(netPath);
+            byte[] nvmeBytes = File.ReadAllBytes(nvmePath);
+            byte[] supBytes = File.ReadAllBytes(supervisorPath);
+            byte[] xhciBytes = File.ReadAllBytes(xhciPath);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.1",
+                kernelBytes,
+                [ahciBytes, consoleBytes, fsBytes, netBytes, nvmeBytes, supBytes, xhciBytes]);
             string manifest = $"{{\"id\":\"basalt.base-os\",\"version\":\"1.0.1\",\"kind\":\"app\",\"auto_start\":false,{entryField},\"capabilities\":[\"storage.app\"]}}";
             byte[] otaBytes = BuildSignedBundle(
                 [
-                    new BpkgFileEntry($"esp/{kernName}", File.ReadAllBytes(bootEfiPath), 1),
-                    new BpkgFileEntry("esp/SUPERVISOR.EXE", File.ReadAllBytes(supervisorPath), 1),
-                    new BpkgFileEntry("esp/NVME.EXE", File.ReadAllBytes(nvmePath), 1),
-                    new BpkgFileEntry("esp/AHCI.EXE", File.ReadAllBytes(ahciPath), 1),
-                    new BpkgFileEntry("esp/FS.EXE", File.ReadAllBytes(fsPath), 1),
-                    new BpkgFileEntry("esp/XHCI.EXE", File.ReadAllBytes(xhciPath), 1),
-                    new BpkgFileEntry("esp/NET.EXE", File.ReadAllBytes(netPath), 1),
-                    new BpkgFileEntry("esp/CONSOLE.EXE", File.ReadAllBytes(consolePath), 1),
+                    new BpkgFileEntry($"esp/{kernName}", kernelBytes, 1),
+                    new BpkgFileEntry("esp/BOOT.CFG", Encoding.ASCII.GetBytes(signedBootCfg), 0),
+                    new BpkgFileEntry("esp/SUPERVISOR.EXE", supBytes, 1),
+                    new BpkgFileEntry("esp/NVME.EXE", nvmeBytes, 1),
+                    new BpkgFileEntry("esp/AHCI.EXE", ahciBytes, 1),
+                    new BpkgFileEntry("esp/FS.EXE", fsBytes, 1),
+                    new BpkgFileEntry("esp/XHCI.EXE", xhciBytes, 1),
+                    new BpkgFileEntry("esp/NET.EXE", netBytes, 1),
+                    new BpkgFileEntry("esp/CONSOLE.EXE", consoleBytes, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(manifest), 0)
                 ],
                 TierOfficialRelease,

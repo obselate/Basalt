@@ -38,6 +38,9 @@ public shared class NetworkProgram {
     /// Calibrated hardware cycle frequency in Hertz captured from the control ring header.
     private var _tscHz uint64 = 2000000000UL
 
+    /// True when hardware entropy seeding from BasaltBootPlatformExt succeeded.
+    private var _entropyReady bool = false
+
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
     /// @param reserved Unused secondary entry argument.
@@ -63,7 +66,7 @@ public shared class NetworkProgram {
             2000000000UL
         }
         let platformExtVaddr = CtrlRingVaddr + SipServiceProtocol.PlatformExtCtrlRingOffset
-        let _ = HardwareCsprng.SeedFromPlatformExt(platformExtVaddr)
+        _entropyReady = HardwareCsprng.SeedFromPlatformExt(platformExtVaddr)
         UtcWallClock.InitializeFromPlatformExt(platformExtVaddr, _tscHz)
         let nicKind = uint32(SipAbi.ReadU64(CtrlRingVaddr + 0x30UL))
         let vidDid = SipAbi.ReadU64(CtrlRingVaddr + 0x38UL)
@@ -131,7 +134,9 @@ public shared class NetworkProgram {
             return
         }
         Ipv4Stack.Reset()
-        HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
+        if _entropyReady {
+            HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
+        }
 
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
@@ -779,6 +784,9 @@ public shared class NetworkProgram {
         var contentLen uint64 = 0UL
         var cipher uint16 = 0U
         var streamId uint64 = 0UL
+        if !_entropyReady || !HardwareCsprng.IsSeeded || HardwareCsprng.EntropyFlags == 0U {
+            return SipServiceProtocol.RpcErrNoEntropy
+        }
         let st = HttpsClient.OpenStream(
             slot,
             dstIp,
@@ -1159,7 +1167,7 @@ public shared class NetworkProgram {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Populates <see cref="_rootCaPub"/> from either the caller-pinned key at PinnedKeyRingOffset or the built-in deterministic Ed25519 trust anchor.
+    /// Populates <see cref="_rootCaPub"/> strictly from the caller-pinned key at PinnedKeyRingOffset when `NetFlagPinnedRootKey` is set, otherwise zeroes it.
     /// @param ring Client session ring base virtual address.
     /// @param fl Request flags bitmask.
     private func LoadRootCaPublicKey(ring uint64, fl uint32) void {
@@ -1171,21 +1179,10 @@ public shared class NetworkProgram {
             }
             return
         }
-        WriteU64ToKey(_rootCaPub, 0, InputNetworkProtocol.DefaultRootCaPub0)
-        WriteU64ToKey(_rootCaPub, 8, InputNetworkProtocol.DefaultRootCaPub1)
-        WriteU64ToKey(_rootCaPub, 16, InputNetworkProtocol.DefaultRootCaPub2)
-        WriteU64ToKey(_rootCaPub, 24, InputNetworkProtocol.DefaultRootCaPub3)
-    }
-
-    /// Writes one 64-bit little-endian key word into <paramref name="dst"/> at <paramref name="off"/>.
-    /// @param dst Destination 32-byte key array.
-    /// @param off Byte offset (0, 8, 16, or 24).
-    /// @param w 64-bit little-endian word.
-    private func WriteU64ToKey(dst[]uint8, off int32, w uint64) void {
-        var i int32 = 0
-        while i < 8 {
-            dst[off + i] = uint8((w >> (i * 8)) & 0xFFUL)
-            i = i + 1
+        var j int32 = 0
+        while j < 32 {
+            _rootCaPub[j] = 0U
+            j = j + 1
         }
     }
 

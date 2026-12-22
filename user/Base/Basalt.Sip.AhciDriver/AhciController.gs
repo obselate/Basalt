@@ -55,6 +55,7 @@ public shared class AhciController {
     /// @param outVisibleBlocks Receives the count of authorized BasaltFS 512-byte sectors exposed to normal clients, or 0 if unprovisioned.
     /// @param outSerialWord Receives the unswapped 8-byte little-endian ASCII serial prefix.
     /// @param outHasWriteCache Receives true when the drive advertises an enabled volatile write cache.
+    /// @param outReadOnlyFat32 Receives true when the drive is a read-only superfloppy FAT32 media volume.
     /// @returns 1 when an attached SATA disk is ready, 2 when no SATA disk is present, or a negative error code.
     public func Initialize(
         devCap uint64,
@@ -70,7 +71,8 @@ public shared class AhciController {
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64,
         out outSerialWord uint64,
-        out outHasWriteCache bool
+        out outHasWriteCache bool,
+        out outReadOnlyFat32 bool
     ) int32 {
         outAbarVirt = 0UL
         outWorkVmo = 0UL
@@ -82,6 +84,7 @@ public shared class AhciController {
         outVisibleBlocks = 0UL
         outSerialWord = 0UL
         outHasWriteCache = false
+        outReadOnlyFat32 = false
 
         var abarVirt uint64 = 0UL
         var workVmo uint64 = 0UL
@@ -164,7 +167,8 @@ public shared class AhciController {
                         out outPartBaseLba,
                         out outVisibleBlocks,
                         out outSerialWord,
-                        out outHasWriteCache
+                        out outHasWriteCache,
+                        out outReadOnlyFat32
                     ) {
                         outPortBase = portBase
                         outPortBit = portBit
@@ -319,6 +323,7 @@ public shared class AhciController {
     /// @param outVisibleBlocks Receives authorized sector count, or 0 if unprovisioned.
     /// @param outSerialWord Receives unswapped 8-byte ASCII serial prefix.
     /// @param outHasWriteCache Receives true when volatile write cache is enabled.
+    /// @param outReadOnlyFat32 Receives true when the port hosts a read-only superfloppy FAT32 media volume.
     /// @returns True when the port hosts a reachable SATA disk with at least 128 sectors.
     private func ProbeAndConfigurePort(
         abarVirt uint64,
@@ -331,13 +336,15 @@ public shared class AhciController {
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64,
         out outSerialWord uint64,
-        out outHasWriteCache bool
+        out outHasWriteCache bool,
+        out outReadOnlyFat32 bool
     ) bool {
         outTotalSectors = 0UL
         outPartBaseLba = 0UL
         outVisibleBlocks = 0UL
         outSerialWord = 0UL
         outHasWriteCache = false
+        outReadOnlyFat32 = false
 
         StopPort(portBase, tscHz)
         SipAbi.MemZero(WorkVaddr, WorkVmoBytes)
@@ -428,7 +435,8 @@ public shared class AhciController {
             serialWord,
             provGuard,
             out outPartBaseLba,
-            out outVisibleBlocks
+            out outVisibleBlocks,
+            out outReadOnlyFat32
         )
         return true
     }
@@ -444,6 +452,7 @@ public shared class AhciController {
     /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param outPartBaseLba Receives authorized starting 512-byte sector LBA.
     /// @param outVisibleBlocks Receives authorized 512-byte sector count.
+    /// @param outReadOnlyFat32 Receives true when LBA 0 is a superfloppy FAT32 volume exposed strictly read-only.
     /// @returns True when normal client writes are authorized to the returned BasaltFS extent.
     public func InspectPartitionSafety(
         abarVirt uint64,
@@ -455,11 +464,13 @@ public shared class AhciController {
         serialWord uint64,
         provGuard DiskProvisionGuard,
         out outPartBaseLba uint64,
-        out outVisibleBlocks uint64
+        out outVisibleBlocks uint64,
+        out outReadOnlyFat32 bool
     ) bool {
         provGuard.BeginScan()
         outPartBaseLba = 0UL
         outVisibleBlocks = 0UL
+        outReadOnlyFat32 = false
 
         let scratchIova = WorkIova + ScratchOffset
         let scratchVaddr = WorkVaddr + ScratchOffset
@@ -472,6 +483,17 @@ public shared class AhciController {
         if totalSectors >= 64UL && SipAbi.ReadU64(scratchVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
             outPartBaseLba = 0UL
             outVisibleBlocks = totalSectors
+            provGuard.LockForeignIntervals()
+            return true
+        }
+
+        if totalSectors >= 64UL && SipAbi.ReadU16(scratchVaddr + 510UL) == 0xAA55U && SipAbi.ReadU32(
+            scratchVaddr + 82UL
+        ) == 0x33544146U &&
+            SipAbi.ReadU8(scratchVaddr + 86UL) == 0x32U {
+            outPartBaseLba = 0UL
+            outVisibleBlocks = totalSectors
+            outReadOnlyFat32 = true
             provGuard.LockForeignIntervals()
             return true
         }

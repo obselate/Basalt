@@ -518,11 +518,11 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Read-only bitmask of detected x86_64 or ARM64 hardware crypto and vector extensions for RX-branched Ring-3 dispatch.</summary>
         internal ulong CpuFeatureFlags;
 
-        /// <summary>Reserved trailer word 2 keeping the structure strictly 128 bytes.</summary>
-        internal ulong Reserved2;
+        /// <summary>Packed read-only VMO handle holding the active slot's authenticated `BOOT.CFG` bytes, or 0 if absent.</summary>
+        internal ulong BootCfgVmoHandle;
 
-        /// <summary>Reserved trailer word 3 keeping the structure strictly 128 bytes.</summary>
-        internal ulong Reserved3;
+        /// <summary>Exact byte length of the authenticated `BOOT.CFG` payload backed by <see cref="BootCfgVmoHandle"/>.</summary>
+        internal ulong BootCfgBytes;
     }
 
     /// <summary>Packs and unpacks 64-bit generational capability handle tokens.</summary>

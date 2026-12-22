@@ -1596,7 +1596,7 @@ namespace Basalt.ImageBuilder
             string outExe,
             Action<string, string[], string> runProcess)
         {
-            string[] ilcArgs = new string[extraInputDlls.Length + 23];
+            string[] ilcArgs = new string[extraInputDlls.Length + 24];
             int idx = 0;
             ilcArgs[idx++] = sipDll;
             for (int i = 0; i < extraInputDlls.Length; i++)
@@ -1622,6 +1622,7 @@ namespace Basalt.ImageBuilder
             ilcArgs[idx++] = "--noinlinetls";
             ilcArgs[idx++] = "--noscan";
             ilcArgs[idx++] = "--nativelib";
+            ilcArgs[idx++] = "--warnaserror";
             ilcArgs[idx++] = "-O";
             ilcArgs[idx++] = "-o";
             ilcArgs[idx++] = outObj;

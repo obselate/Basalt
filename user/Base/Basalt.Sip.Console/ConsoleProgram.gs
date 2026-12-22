@@ -236,9 +236,10 @@ public shared class ConsoleProgram {
         let cmdResult = ConsoleTable()
 
         log.PushLiteral("Basalt OS Base Console (type 'system status' or 'pkg list')", 0xFF94A3B8U)
-        if bootInfoBase != 0UL && SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U {
+        let iommuDisabled = bootInfoBase == 0UL || SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U
+        if iommuDisabled {
             log.PushLiteral(
-                "Notice: No hardware IOMMU active (RAMDisk mode, enable VT-d or AMD-Vi for PCIe I/O)",
+                "Notice: IOMMU disabled (RAMDisk mode, enable VT-d, AMD-Vi, or SMMUv3 for PCIe I/O)",
                 0xFFFBBF24U
             )
         }
@@ -251,7 +252,26 @@ public shared class ConsoleProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
-        _uartEmittedLines = log.TotalLines
+        if bootInfoBase != 0UL {
+            let bFlags = SipAbi.ReadU8(bootInfoBase + 0x1FUL)
+            if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U {
+                var confirmMsg = ""
+                if InstallCommandHandler.TryConfirmPendingTrialBoot(exec, out confirmMsg) {
+                    log.PushLiteral(confirmMsg, 0xFF34D399U)
+                } else {
+                    log.PushLiteral(confirmMsg, 0xFFF87171U)
+                }
+                if _hasGop {
+                    RenderAndBlit(exec, log)
+                }
+            }
+        }
+
+        _uartEmittedLines = if iommuDisabled {
+            1
+        } else {
+            log.TotalLines
+        }
         let pollTicks = if tscHz >= 1000UL {
             tscHz / 100UL
         } else {

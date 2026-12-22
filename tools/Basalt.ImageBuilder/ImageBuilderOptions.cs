@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 
 namespace Basalt.ImageBuilder
@@ -18,6 +19,9 @@ namespace Basalt.ImageBuilder
         /// <param name="baseOnly">True to repack only the Shippable Base OS ESP image.</param>
         /// <param name="iwlwifiUcodePath">Optional path to an Intel AX211 `.ucode` firmware file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
         /// <param name="iwlwifiPnvmPath">Optional path to an Intel AX211 `.pnvm` calibration file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
+        /// <param name="releaseSigning">True to enforce fail-closed external production signing keys.</param>
+        /// <param name="releaseKeysDir">Path to an external directory outside the repository holding release signing keys.</param>
+        /// <param name="unsignedOnly">True to emit deterministic unsigned PE32+ outputs for offline signing.</param>
         internal ImageBuilderOptions(
             string bootCfgText,
             bool repackCfgOnly,
@@ -27,7 +31,10 @@ namespace Basalt.ImageBuilder
             string targetArch,
             bool baseOnly,
             string? iwlwifiUcodePath = null,
-            string? iwlwifiPnvmPath = null)
+            string? iwlwifiPnvmPath = null,
+            bool releaseSigning = false,
+            string? releaseKeysDir = null,
+            bool unsignedOnly = false)
         {
             BootCfgText = bootCfgText;
             RepackCfgOnly = repackCfgOnly;
@@ -38,6 +45,9 @@ namespace Basalt.ImageBuilder
             BaseOnly = baseOnly;
             IwlwifiUcodePath = iwlwifiUcodePath;
             IwlwifiPnvmPath = iwlwifiPnvmPath;
+            ReleaseSigning = releaseSigning;
+            ReleaseKeysDir = releaseKeysDir;
+            UnsignedOnly = unsignedOnly;
         }
 
         /// <summary>Gets the ASCII configuration text placed in \EFI\BASALT\BOOT.CFG.</summary>
@@ -67,6 +77,15 @@ namespace Basalt.ImageBuilder
         /// <summary>Gets an optional host file path to an Intel AX211 `.pnvm` calibration file embedded into `basalt.iwlwifi-1.0.0.bpkg`.</summary>
         internal string? IwlwifiPnvmPath { get; }
 
+        /// <summary>Gets a value indicating whether fail-closed external production signing is active.</summary>
+        internal bool ReleaseSigning { get; }
+
+        /// <summary>Gets the external directory path holding production signing credentials when <see cref="ReleaseSigning"/> is set.</summary>
+        internal string? ReleaseKeysDir { get; }
+
+        /// <summary>Gets a value indicating whether PE32+ outputs are left deterministically unsigned for external offline signing.</summary>
+        internal bool UnsignedOnly { get; }
+
         /// <summary>Parses command-line arguments into an <see cref="ImageBuilderOptions"/> instance.</summary>
         /// <param name="args">Command-line argument vector.</param>
         /// <param name="options">Receives the parsed options when parsing succeeds.</param>
@@ -83,6 +102,9 @@ namespace Basalt.ImageBuilder
             bool baseOnly = false;
             string? iwlwifiUcodePath = null;
             string? iwlwifiPnvmPath = null;
+            bool releaseSigning = false;
+            string? releaseKeysDir = null;
+            bool unsignedOnly = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -129,12 +151,41 @@ namespace Basalt.ImageBuilder
                 {
                     iwlwifiPnvmPath = args[++i];
                 }
+                else if (args[i] == "--release-signing")
+                {
+                    releaseSigning = true;
+                }
+                else if (args[i] == "--release-keys-dir" && i + 1 < args.Length)
+                {
+                    releaseKeysDir = args[++i];
+                }
+                else if (args[i] == "--unsigned-only")
+                {
+                    unsignedOnly = true;
+                }
                 else
                 {
                     options = null;
                     error = $"Unknown image builder argument: {args[i]}";
                     return false;
                 }
+            }
+
+            if (releaseSigning && unsignedOnly)
+            {
+                options = null;
+                error = "--release-signing cannot be combined with --unsigned-only";
+                return false;
+            }
+            if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
+            {
+                releaseKeysDir = Environment.GetEnvironmentVariable("BASALT_RELEASE_KEYS_DIR");
+            }
+            if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
+            {
+                options = null;
+                error = "--release-signing requires --release-keys-dir or BASALT_RELEASE_KEYS_DIR";
+                return false;
             }
 
             string targetArch = explicitArch ?? (customOutArm64Efi != null
@@ -149,7 +200,10 @@ namespace Basalt.ImageBuilder
                 targetArch,
                 baseOnly,
                 iwlwifiUcodePath,
-                iwlwifiPnvmPath);
+                iwlwifiPnvmPath,
+                releaseSigning,
+                releaseKeysDir,
+                unsignedOnly);
             error = null;
             return true;
         }

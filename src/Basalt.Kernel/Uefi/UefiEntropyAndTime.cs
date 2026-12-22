@@ -148,18 +148,6 @@ namespace Basalt.Kernel.Uefi
                 }
                 StoreSeedFromBuffer(pool);
             }
-            else if (EntropySourceFlags == 0u)
-            {
-                ulong s = cycleSalt ^ BootUtcSeconds ^ 0x9E37_79B9_7F4A_7C15UL;
-                SeedWord0 = SplitMix64(s + 0x1001UL);
-                SeedWord1 = SplitMix64(s + 0x2002UL);
-                SeedWord2 = SplitMix64(s + 0x3003UL);
-                SeedWord3 = SplitMix64(s + 0x4004UL);
-                SeedWord4 = SplitMix64(s + 0x5005UL);
-                SeedWord5 = SplitMix64(s + 0x6006UL);
-                SeedWord6 = SplitMix64(s + 0x7007UL);
-                SeedWord7 = SplitMix64(s + 0x8008UL);
-            }
         }
 
         /// <summary>Copies the 8 captured 64-bit boot seed words into <paramref name="dst8"/>.</summary>

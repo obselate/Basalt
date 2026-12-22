@@ -365,6 +365,8 @@ public shared class NetCommandHandler {
             return
         }
 
+        let _ = PkgCommandHandler.TryLoadSystemCaBundle(exec, netEp, NetRingVaddr)
+
         if !SipServiceProtocol.WriteRingPathSlice(NetRingVaddr, line, hostOff, hostLen) {
             result.SetError("Invalid HTTPS hostname")
             return

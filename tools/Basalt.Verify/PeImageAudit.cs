@@ -36,6 +36,61 @@ namespace Basalt.Verify
         /// <summary>Matches ARM64 direct branch or branch-with-link targets resolved within the same section by llvm-objdump.</summary>
         private static readonly Regex Arm64DirectCallTargetRx = new Regex(@"\b(?:bl|b)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
 
+        /// <summary>Verifies both x64 and ARM64 shippable Base OS ISOs and ESPs have valid ISO9660/El Torito headers, exact inventories, matching PE32+ architectures, and prints SHA-256 candidate digests.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        internal static void VerifyShippableReleaseMediaInventoryAndDigests(string repoRoot)
+        {
+            VerifyOneReleaseMediaPair(
+                Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso"),
+                Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img"),
+                isArm64: false);
+            VerifyOneReleaseMediaPair(
+                Path.Combine(repoRoot, "artifacts", "basalt-arm64-base.iso"),
+                Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img"),
+                isArm64: true);
+        }
+
+        /// <summary>Validates one architecture's shippable ISO9660 image and FAT32 ESP contents and logs candidate SHA-256 digests.</summary>
+        /// <param name="isoPath">Path to the generated Base OS ISO image.</param>
+        /// <param name="espPath">Path to the generated Base OS FAT32 ESP image.</param>
+        /// <param name="isArm64">True for ARM64 (`BOOTAA64.EFI`), false for x64 (`BOOTX64.EFI`).</param>
+        private static void VerifyOneReleaseMediaPair(string isoPath, string espPath, bool isArm64)
+        {
+            string arch = isArm64 ? "arm64" : "x64";
+            if (!File.Exists(isoPath) || !File.Exists(espPath))
+            {
+                throw new InvalidOperationException($"Missing shippable {arch} release media: iso={File.Exists(isoPath)} esp={File.Exists(espPath)}");
+            }
+            using (var isoFs = new FileStream(isoPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (isoFs.Length < 64 * 1024)
+                {
+                    throw new InvalidOperationException($"Shippable {arch} ISO unexpectedly small ({isoFs.Length} bytes)");
+                }
+                byte[] pvd = new byte[2048];
+                isoFs.Seek(16L * 2048L, SeekOrigin.Begin);
+                if (isoFs.Read(pvd, 0, pvd.Length) != pvd.Length ||
+                    pvd[0] != 1 ||
+                    pvd[1] != (byte)'C' ||
+                    pvd[2] != (byte)'D' ||
+                    pvd[3] != (byte)'0' ||
+                    pvd[4] != (byte)'0' ||
+                    pvd[5] != (byte)'1')
+                {
+                    throw new InvalidOperationException($"Shippable {arch} ISO missing valid ISO9660 PVD (CD001)");
+                }
+            }
+
+            string cfgVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(espPath, 2048UL, "EFI/BASALT/BOOT.CFG");
+            if (string.IsNullOrEmpty(cfgVer))
+            {
+                throw new InvalidOperationException($"Shippable {arch} ESP BOOT.CFG missing signed version metadata");
+            }
+            string isoSha = ProcessRunner.ComputeSha256(isoPath);
+            string espSha = ProcessRunner.ComputeSha256(espPath);
+            Console.WriteLine($"[VERIFY] Release media {arch} ok (version={cfgVer}, iso_sha256={isoSha}, esp_sha256={espSha})");
+        }
+
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>

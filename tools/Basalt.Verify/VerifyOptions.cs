@@ -26,6 +26,7 @@ namespace Basalt.Verify
         /// <param name="soakIncludeArm64">True to include live ARM64 QEMU checks in soak or perf-suite mode.</param>
         /// <param name="perfSaveBaseline">True to write the captured performance report to docs/perf-baseline.json.</param>
         /// <param name="perfComparePath">Optional path to a prior performance JSON report for delta comparison.</param>
+        /// <param name="allowSkipArm64">True to permit skipping live ARM64 checks when QEMU or firmware is absent (disabled by default).</param>
         internal VerifyOptions(
             string mode,
             ulong seed,
@@ -36,7 +37,8 @@ namespace Basalt.Verify
             bool soakHostOnly = false,
             bool soakIncludeArm64 = false,
             bool perfSaveBaseline = false,
-            string? perfComparePath = null)
+            string? perfComparePath = null,
+            bool allowSkipArm64 = false)
         {
             Mode = mode;
             Seed = seed;
@@ -48,6 +50,7 @@ namespace Basalt.Verify
             SoakIncludeArm64 = soakIncludeArm64;
             PerfSaveBaseline = perfSaveBaseline;
             PerfComparePath = perfComparePath;
+            AllowSkipArm64 = allowSkipArm64;
         }
 
         /// <summary>Gets the requested canonical verification mode.</summary>
@@ -80,6 +83,9 @@ namespace Basalt.Verify
         /// <summary>Gets an optional baseline JSON path compared against the current perf-suite run.</summary>
         internal string? PerfComparePath { get; }
 
+        /// <summary>Gets a value indicating whether live ARM64 checks may be skipped when QEMU or firmware is unavailable.</summary>
+        internal bool AllowSkipArm64 { get; }
+
         /// <summary>Gets the seed formatted as a 16-digit 0x-prefixed uppercase hexadecimal string.</summary>
         internal string SeedHex => $"0x{Seed:X16}";
 
@@ -101,6 +107,7 @@ namespace Basalt.Verify
             bool soakIncludeArm64 = false;
             bool perfSaveBaseline = false;
             string? perfComparePath = null;
+            bool allowSkipArm64 = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -162,6 +169,10 @@ namespace Basalt.Verify
                 else if (args[i] == "--include-arm64")
                 {
                     soakIncludeArm64 = true;
+                }
+                else if (args[i] == "--allow-skip-arm64")
+                {
+                    allowSkipArm64 = true;
                 }
                 else if (args[i] == "--save-baseline")
                 {
@@ -227,7 +238,8 @@ namespace Basalt.Verify
                 soakHostOnly,
                 soakIncludeArm64,
                 perfSaveBaseline,
-                perfComparePath);
+                perfComparePath,
+                allowSkipArm64);
             error = null;
             return true;
         }
