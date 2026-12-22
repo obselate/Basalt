@@ -3512,8 +3512,10 @@ public shared class PackageServiceHost {
         let rngChunk0 = [32]uint8{}
         let rngChunk1 = [32]uint8{}
         let rngChunk2 = [32]uint8{}
-        let gotRng = HardwareCsprng.TryFillBytes32(0x4C4445564B455931UL, rngChunk0) &&
-            HardwareCsprng.TryFillBytes32(0x4C4445564B455932UL, rngChunk1) &&
+        let gotRng = HardwareCsprng.TryFillBytes32(0x4C4445564B455931UL, rngChunk0) && HardwareCsprng.TryFillBytes32(
+            0x4C4445564B455932UL,
+            rngChunk1
+        ) &&
             HardwareCsprng.TryFillBytes32(0x4C4445564B455933UL, rngChunk2)
         if !gotRng {
             Shake256AndCrypto.ZeroBytes(rngChunk0, 0, 32)
