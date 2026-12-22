@@ -4,11 +4,11 @@ import Basalt.Sip.Common
 
 /// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, WebPKI X.509v3 certificate chain verification (Ed25519, ECDSA P-256, ECDSA P-384, RSA-PSS), TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
 public shared class Tls13Client {
-    /// Virtual mapping base for the 64 KB TLS record and handshake staging VMO.
+    /// Virtual mapping base for the 88 KB TLS record, handshake, and HTTP staging VMO.
     private const WorkVaddr uint64 = 0x0000008001060000UL
 
-    /// Total byte length of the TLS working VMO (64 KB).
-    private const WorkVmoBytes uint64 = 65536UL
+    /// Total byte length of the TLS working VMO (88 KB, reserving 32 KB at +0xE000 for HttpsClient).
+    private const WorkVmoBytes uint64 = 90112UL
 
     /// Offset inside WorkVaddr for inbound encrypted/plaintext TLS record staging (20 KB).
     private const OffRecBuf uint64 = 0x0000UL

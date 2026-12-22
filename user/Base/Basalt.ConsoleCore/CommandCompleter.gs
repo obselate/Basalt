@@ -564,7 +564,20 @@ public shared class CommandCompleter {
             }
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "pkg") {
-            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "install") {
+            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "install") || TextBuf.EqualsIgnoreCase(
+                buf,
+                vOff,
+                vLen,
+                "upgrade"
+            ) {
+                var n = MatchLiteralPrefix("gh:", buf, pOff, pLen, dst, cap)
+                if n > 0 {
+                    return n
+                }
+                n = MatchLiteralPrefix("https://", buf, pOff, pLen, dst, cap)
+                if n > 0 {
+                    return n
+                }
                 return MatchLiteralPrefix("/users/default/work/", buf, pOff, pLen, dst, cap)
             }
             return MatchLiteralPrefix("/pkgs/", buf, pOff, pLen, dst, cap)

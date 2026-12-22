@@ -38,7 +38,7 @@ public shared class X509WebPkiVerifier {
     private const SigAlgRsaPkcs1Sha384 uint32 = 7U
 
     /// Maximum number of Root CA trust anchors cached in the WebPKI trust store.
-    public const MaxRootCas int32 = 32
+    public const MaxRootCas int32 = 48
 
     /// Maximum key byte length stored per trust anchor (512 bytes for RSA-4096).
     private const RootKeyStride int32 = 512
@@ -62,19 +62,19 @@ public shared class X509WebPkiVerifier {
     public var RootCaCount int32 = 0
 
     /// Per-root-CA key type codes.
-    private var _rootKeyTypes[]uint32 = [32]uint32{}
+    private var _rootKeyTypes[]uint32 = [48]uint32{}
 
     /// Per-root-CA key byte lengths.
-    private var _rootKeyLens[]int32 = [32]int32{}
+    private var _rootKeyLens[]int32 = [48]int32{}
 
     /// Per-root-CA RSA exponents.
-    private var _rootRsaExps[]uint32 = [32]uint32{}
+    private var _rootRsaExps[]uint32 = [48]uint32{}
 
-    /// Flattened root CA public key byte pool (32 * 512 = 16,384 bytes).
-    private var _rootKeyPool[]uint8 = [16384]uint8{}
+    /// Flattened root CA public key byte pool (48 * 512 = 24,576 bytes).
+    private var _rootKeyPool[]uint8 = [24576]uint8{}
 
-    /// Per-root-CA Subject DN SHA-256 hashes (32 * 32 = 1,024 bytes).
-    private var _rootSubjHashes[]uint8 = [1024]uint8{}
+    /// Per-root-CA Subject DN SHA-256 hashes (48 * 32 = 1,536 bytes).
+    private var _rootSubjHashes[]uint8 = [1536]uint8{}
 
     /// Per-chain-cert virtual base addresses.
     private var _chainAddrs[]uint64 = [4]uint64{}
@@ -162,15 +162,53 @@ public shared class X509WebPkiVerifier {
         return added
     }
 
-    /// Extracts the Subject DN hash and public key from one DER X.509v3 Root CA certificate and registers it in the WebPKI trust store.
-    /// @param certAddr Mapped readable virtual address of one DER X.509v3 Root CA certificate.
-    /// @param certLen Exact byte length of the DER certificate.
-    /// @returns True when the Root CA certificate was parsed and added.
-    public func AddRootCaDer(certAddr uint64, certLen uint32) bool {
-        if RootCaCount >= MaxRootCas || certLen < 64U || certLen > 8192U {
+    /// Registers a pre-parsed Root CA trust anchor into the WebPKI trust store, deduplicating identical anchors idempotently.
+    /// @param keyType Public key type code (`KeyType*`).
+    /// @param rsaExp RSA public exponent (0 for non-RSA keys).
+    /// @param subjHash32 32-byte SHA-256 digest of the Root CA Subject DN DER bytes.
+    /// @param keyBytes Public key byte buffer.
+    /// @param keyLen Valid public key byte length (1..512).
+    /// @returns True when the anchor was registered or already present in the trust store.
+    public func AddRootCaAnchor(keyType uint32, rsaExp uint32, subjHash32[]uint8, keyBytes[]uint8, keyLen int32) bool {
+        if keyType == 0U || keyLen <= 0 || keyLen > RootKeyStride {
+            return false
+        }
+        var existing int32 = 0
+        while existing < RootCaCount {
+            if _rootKeyTypes[existing] == keyType &&
+                _rootKeyLens[existing] == keyLen &&
+                _rootRsaExps[existing] == rsaExp &&
+                Shake256AndCrypto.ConstantTimeEquals(_rootSubjHashes, existing * 32, subjHash32, 0, 32) &&
+                Shake256AndCrypto.ConstantTimeEquals(_rootKeyPool, existing * RootKeyStride, keyBytes, 0, keyLen) {
+                return true
+            }
+            existing = existing + 1
+        }
+        if RootCaCount >= MaxRootCas {
             return false
         }
         let slot = RootCaCount
+        _rootKeyTypes[slot] = keyType
+        _rootKeyLens[slot] = keyLen
+        _rootRsaExps[slot] = rsaExp
+        Copy32(_rootSubjHashes, slot * 32, subjHash32)
+        var i int32 = 0
+        while i < keyLen {
+            _rootKeyPool[(slot * RootKeyStride) + i] = keyBytes[i]
+            i = i + 1
+        }
+        RootCaCount = RootCaCount + 1
+        return true
+    }
+
+    /// Extracts the Subject DN hash and public key from one DER X.509v3 Root CA certificate and registers it in the WebPKI trust store.
+    /// @param certAddr Mapped readable virtual address of one DER X.509v3 Root CA certificate.
+    /// @param certLen Exact byte length of the DER certificate.
+    /// @returns True when the Root CA certificate was parsed and added (or already present).
+    public func AddRootCaDer(certAddr uint64, certLen uint32) bool {
+        if certLen < 64U || certLen > 8192U {
+            return false
+        }
         var tbsOff uint32 = 0U
         var tbsLen uint32 = 0U
         var sigAlg uint32 = 0U
@@ -200,23 +238,14 @@ public shared class X509WebPkiVerifier {
             out isCa,
             _cIssHash,
             0,
-            _rootSubjHashes,
-            slot * 32,
+            _cSubjHash,
+            0,
             out dummySan
         )
         if st != SipServiceProtocol.RpcOk || keyType == 0U || keyLen <= 0 || keyLen > RootKeyStride {
             return false
         }
-        _rootKeyTypes[slot] = keyType
-        _rootKeyLens[slot] = keyLen
-        _rootRsaExps[slot] = rsaExp
-        var i int32 = 0
-        while i < keyLen {
-            _rootKeyPool[(slot * RootKeyStride) + i] = _issuerKey[i]
-            i = i + 1
-        }
-        RootCaCount = RootCaCount + 1
-        return true
+        return AddRootCaAnchor(keyType, rsaExp, _cSubjHash, _issuerKey, keyLen)
     }
 
     /// Verifies a TLS 1.3 Certificate message chain (up to 4 certificates) against the WebPKI Root CA trust store or pinned Ed25519 anchor and validates leaf SAN dNSName.
@@ -331,15 +360,27 @@ public shared class X509WebPkiVerifier {
             c = c + 1
         }
 
+        var anchored = false
         c = 0
-        while c < (count - 1) {
-            if _cIsCa[c + 1] == 0U {
+        while c < count {
+            if c > 0 && _cIsCa[c] == 0U {
                 return SipServiceProtocol.RpcErrTlsUntrustedCert
             }
-            if !Shake256AndCrypto.ConstantTimeEquals(_cIssHash, c * 32, _cSubjHash, (c + 1) * 32, 32) {
-                return SipServiceProtocol.RpcErrTlsUntrustedCert
+            if !forcePinnedOnly && VerifyCertSignedByAnyRoot(c) {
+                anchored = true
+                break
             }
-            if !VerifyCertSigWithKey(
+            if c == (count - 1) {
+                break
+            }
+            if _cIsCa[c + 1] == 0U || !Shake256AndCrypto.ConstantTimeEquals(
+                _cIssHash,
+                c * 32,
+                _cSubjHash,
+                (c + 1) * 32,
+                32
+            ) ||
+                !VerifyCertSigWithKey(
                 _chainAddrs[c],
                 _cTbsOff[c],
                 _cTbsLen[c],
@@ -357,9 +398,8 @@ public shared class X509WebPkiVerifier {
             c = c + 1
         }
 
-        let top = count - 1
-        var anchored = false
         if forcePinnedOnly {
+            let top = count - 1
             anchored = VerifyCertSigWithKey(
                 _chainAddrs[top],
                 _cTbsOff[top],
@@ -373,29 +413,6 @@ public shared class X509WebPkiVerifier {
                 32,
                 0U
             )
-        } else {
-            var r int32 = 0
-            while r < RootCaCount {
-                if Shake256AndCrypto.ConstantTimeEquals(_cIssHash, top * 32, _rootSubjHashes, r * 32, 32) {
-                    if VerifyCertSigWithKey(
-                        _chainAddrs[top],
-                        _cTbsOff[top],
-                        _cTbsLen[top],
-                        _cSigAlg[top],
-                        _cSigOff[top],
-                        _cSigLen[top],
-                        _rootKeyTypes[r],
-                        _rootKeyPool,
-                        r * RootKeyStride,
-                        _rootKeyLens[r],
-                        _rootRsaExps[r]
-                    ) {
-                        anchored = true
-                        break
-                    }
-                }
-                r = r + 1
-            }
         }
 
         if !anchored {
@@ -414,6 +431,34 @@ public shared class X509WebPkiVerifier {
             k = k + 1
         }
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Checks whether parsed chain certificate <paramref name="certIdx"/> is directly signed by any trusted Root CA in the WebPKI trust store.
+    /// @param certIdx Zero-based index into the parsed server certificate chain arrays.
+    /// @returns True when a matching trusted Root CA verified the certificate signature.
+    private func VerifyCertSignedByAnyRoot(certIdx int32) bool {
+        var r int32 = 0
+        while r < RootCaCount {
+            if Shake256AndCrypto.ConstantTimeEquals(_cIssHash, certIdx * 32, _rootSubjHashes, r * 32, 32) {
+                if VerifyCertSigWithKey(
+                    _chainAddrs[certIdx],
+                    _cTbsOff[certIdx],
+                    _cTbsLen[certIdx],
+                    _cSigAlg[certIdx],
+                    _cSigOff[certIdx],
+                    _cSigLen[certIdx],
+                    _rootKeyTypes[r],
+                    _rootKeyPool,
+                    r * RootKeyStride,
+                    _rootKeyLens[r],
+                    _rootRsaExps[r]
+                ) {
+                    return true
+                }
+            }
+            r = r + 1
+        }
+        return false
     }
 
     /// Verifies a TLS 1.3 `CertificateVerify` signature using the verified leaf certificate public key extracted by <see cref="VerifyTlsCertificateList"/>.

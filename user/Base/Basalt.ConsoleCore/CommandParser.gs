@@ -279,7 +279,7 @@ public shared class CommandParser {
         return FindOptionColon(line, off, len) > 0
     }
 
-    /// Finds the delimiter colon index of an alphabetic option key (e.g. `size:64kb`, `text:"hi"`), rejecting PCI BDF tokens (`00:02.0`), URIs (`https://...`), and IPv6 literals (`feaa::1`).
+    /// Finds the delimiter colon index of an alphabetic option key (e.g. `size:64kb`, `text:"hi"`), rejecting PCI BDF tokens (`00:02.0`), URIs (`https://...`), GitHub package refs (`gh:...`, `github:...`), and IPv6 literals (`feaa::1`).
     /// @param line Source input line.
     /// @param off Token starting offset.
     /// @param len Token byte length.
@@ -294,6 +294,10 @@ public shared class CommandParser {
                     return -1
                 }
                 if (i + 1) < len && line[off + i + 1] == 58U {
+                    return -1
+                }
+                if (i == 2 && TextBuf.EqualsIgnoreCase(line, off, 3, "gh:")) ||
+                    (i == 6 && TextBuf.EqualsIgnoreCase(line, off, 7, "github:")) {
                     return -1
                 }
                 return if hasAlpha && i > 0 {

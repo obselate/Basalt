@@ -4,17 +4,23 @@ import Basalt.Sip.Common
 
 /// HTTP/1.1 over TLS 1.3 client supporting dual-stack IPv4/IPv6, bounded HTTPS redirect following with downgrade protection, Content-Length and incremental chunked transfer-encoding, and unlimited streaming downloads.
 public shared class HttpsClient {
-    /// Virtual base address inside Tls13Client's working window reserved for post-handshake HTTP request, header, and prefetch staging (8 KB).
+    /// Virtual base address inside Tls13Client's working window reserved for post-handshake HTTP request, header, and prefetch staging (32 KB).
     private const HttpScratchVaddr uint64 = 0x000000800106E000UL
 
-    /// Maximum HTTP response header bytes parsed before rejecting a malformed response.
-    private const MaxHeaderBytes uint32 = 4096U
+    /// Maximum HTTP response header bytes parsed before rejecting a malformed response (16 KB).
+    private const MaxHeaderBytes uint32 = 16384U
 
-    /// Offset inside <see cref="HttpScratchVaddr"/> for prefetched response body bytes (4 KB).
-    private const OffPrefetch uint64 = 4096UL
+    /// Offset inside <see cref="HttpScratchVaddr"/> for prefetched response body bytes (16 KB).
+    private const OffPrefetch uint64 = 16384UL
 
-    /// Byte capacity of the prefetched response body staging buffer.
-    private const PrefetchCap uint32 = 4096U
+    /// Byte capacity of the prefetched response body staging buffer (matches MaxHeaderBytes so zero body bytes are truncated).
+    private const PrefetchCap uint32 = 16384U
+
+    /// Maximum HTTP redirect request-target path length in bytes (8 KB, meeting RFC 9110 Section 4.1 8,000-octet recommendation).
+    private const MaxRedirectPathBytes uint32 = 8192U
+
+    /// Maximum HTTP Location header value length in bytes (scheme, host, port, and 8 KB path).
+    private const MaxLocationBytes uint32 = 8448U
 
     /// Maximum number of HTTP 301/302/307/308 redirects followed per request before returning RpcErrTooManyRedirects.
     private const MaxRedirects uint32 = 5U
@@ -61,11 +67,11 @@ public shared class HttpsClient {
     /// Active host staging array (preserved across redirect handshakes).
     private var _curHost[]uint8 = [256]uint8{}
 
-    /// Active path staging array (preserved across redirect handshakes).
-    private var _curPath[]uint8 = [512]uint8{}
+    /// Active path staging array (preserved across redirect handshakes, 8 KB per RFC 9110 Section 4.1).
+    private var _curPath[]uint8 = [8192]uint8{}
 
     /// Parsed Location header value staging array.
-    private var _locBuf[]uint8 = [640]uint8{}
+    private var _locBuf[]uint8 = [8448]uint8{}
 
     /// Executes a one-shot authenticated HTTPS GET request over TLS 1.3 (IPv4 or IPv6) with bounded redirect following and writes the decoded response body directly into <paramref name="outVaddr"/>.
     /// @param dstIp Resolved server IPv4 address (or 0 to resolve via DNS).
@@ -654,7 +660,7 @@ public shared class HttpsClient {
             if locLen >= 2U && loc[1] == 0x2FU {
                 return SipServiceProtocol.RpcErrTlsDowngrade
             }
-            if locLen > InputNetworkProtocol.UrlPathMaxBytes {
+            if locLen > MaxRedirectPathBytes {
                 return SipServiceProtocol.RpcErrInvalid
             }
             var i uint32 = 0U
@@ -725,7 +731,7 @@ public shared class HttpsClient {
 
         if pos < locLen {
             let newPathLen = locLen - pos
-            if newPathLen > InputNetworkProtocol.UrlPathMaxBytes {
+            if newPathLen > MaxRedirectPathBytes {
                 return SipServiceProtocol.RpcErrInvalid
             }
             var pi uint32 = 0U
@@ -888,7 +894,7 @@ public shared class HttpsClient {
                     vEnd = vEnd - 1U
                 }
                 let rawLen = vEnd - vPos
-                if rawLen > 0U && rawLen <= 640U {
+                if rawLen > 0U && rawLen <= MaxLocationBytes {
                     var li uint32 = 0U
                     while li < rawLen {
                         outLocBuf[int32(li)] = SipAbi.ReadU8(buf + uint64(vPos + li))

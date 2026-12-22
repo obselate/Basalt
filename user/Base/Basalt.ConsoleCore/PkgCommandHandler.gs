@@ -491,7 +491,7 @@ public shared class PkgCommandHandler {
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
-    /// Executes `pkg install|upgrade <path-or-https-url> [approve:caps]`, fetching over TLS 1.3 when given an HTTPS URL and installing via `DirOpPkgInstall`.
+    /// Executes `pkg install|upgrade <path|https://url|gh:owner/repo[@tag][/asset]> [approve:caps]`, fetching over TLS 1.3 when given an HTTPS or GitHub release specifier and installing via `DirOpPkgInstall`.
     /// @param exec Owning CommandExecutor.
     /// @param line Input command line buffer.
     /// @param st Parsed command stage.
@@ -503,7 +503,7 @@ public shared class PkgCommandHandler {
         result ConsoleTable
     ) void {
         if st.TargetTok < 0 {
-            result.SetError("Usage: pkg install|upgrade <path-or-https-url> [approve:caps]")
+            result.SetError("Usage: pkg install|upgrade <path|https://url|gh:owner/repo[@tag][/asset]> [approve:caps]")
             return
         }
         let tOff = st.TokOffs[st.TargetTok]
@@ -526,8 +526,20 @@ public shared class PkgCommandHandler {
         var bpkgVmo uint64 = 0UL
         var bpkgBytes uint64 = 0UL
         let isHttps = tLen > 8 && TextBuf.EqualsIgnoreCase(line, tOff, 8, "https://")
+        let isGhShort = (tLen > 3 && TextBuf.EqualsIgnoreCase(line, tOff, 3, "gh:")) ||
+            (tLen > 7 && TextBuf.EqualsIgnoreCase(line, tOff, 7, "github:"))
         if isHttps {
             if !DownloadHttpsBpkg(exec, line, tOff, tLen, result, out bpkgVmo, out bpkgBytes) {
+                return
+            }
+        } else if isGhShort {
+            let ghUrlBuf = [512]uint8{}
+            var ghUrlLen int32 = 0
+            if !TryResolveGitHubPackageUrl(line, tOff, tLen, ghUrlBuf, out ghUrlLen) {
+                result.SetError("Invalid GitHub package reference (expected gh:owner/repo[@tag][/asset.bpkg])")
+                return
+            }
+            if !DownloadHttpsBpkg(exec, ghUrlBuf, 0, ghUrlLen, result, out bpkgVmo, out bpkgBytes) {
                 return
             }
         } else {
@@ -1928,7 +1940,23 @@ public shared class PkgCommandHandler {
                 )
             }
             CloseNetSession(netEp, netRingVmo)
-            result.SetError("HTTPS package download failed or returned non-200 status")
+            if openSt == SipServiceProtocol.RpcErrTlsUntrustedCert {
+                result.SetError("TLS certificate rejected: untrusted root CA")
+            } else if openSt == SipServiceProtocol.RpcErrTlsHostnameMismatch {
+                result.SetError("TLS certificate rejected: hostname mismatch")
+            } else if openSt == SipServiceProtocol.RpcErrTlsCertExpired {
+                result.SetError("TLS certificate rejected: expired or not yet valid")
+            } else if openSt == SipServiceProtocol.RpcErrTlsHandshakeFailed {
+                result.SetError("TLS 1.3 handshake or signature verification failed")
+            } else if openSt == SipServiceProtocol.RpcErrDnsNotFound {
+                result.SetError("HTTPS package host not found in DNS")
+            } else if openSt == SipServiceProtocol.RpcErrTooManyRedirects {
+                result.SetError("HTTPS package download exceeded redirect limit")
+            } else if openSt == SipServiceProtocol.RpcErrTlsDowngrade {
+                result.SetError("HTTPS package download rejected insecure redirect")
+            } else {
+                result.SetError("HTTPS package download failed or returned non-200 status")
+            }
             return false
         }
         let streamId = r0
@@ -2169,6 +2197,138 @@ public shared class PkgCommandHandler {
         let _ = SipAbi.CapRevoke(netEp, 0UL)
         let _ = SipAbi.VmoUnmap(0UL, netRingVmo, PkgNetRingVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(netRingVmo, 1UL)
+    }
+
+    /// Resolves a `gh:<owner>/<repo>[@<tag>][/<asset>]` or `github:<owner>/<repo>[@<tag>][/<asset>]` shorthand into a canonical GitHub Releases `https://github.com/...` URL.
+    /// @param line Input command line buffer.
+    /// @param off Starting offset of the GitHub reference token.
+    /// @param len Byte length of the GitHub reference token.
+    /// @param outUrlBuf Destination buffer (at least 512 bytes) receiving the resolved HTTPS URL.
+    /// @param outUrlLen Receives exact byte length written to <paramref name="outUrlBuf"/>.
+    /// @returns True when the GitHub reference was valid and resolved cleanly.
+    private func TryResolveGitHubPackageUrl(
+        line[]uint8,
+        off int32,
+        len int32,
+        outUrlBuf[]uint8,
+        out outUrlLen int32
+    ) bool {
+        outUrlLen = 0
+        var prefixLen int32 = 0
+        if len > 3 && TextBuf.EqualsIgnoreCase(line, off, 3, "gh:") {
+            prefixLen = 3
+        } else if len > 7 && TextBuf.EqualsIgnoreCase(line, off, 7, "github:") {
+            prefixLen = 7
+        } else {
+            return false
+        }
+
+        let specStart = off + prefixLen
+        let specEnd = off + len
+        var slash1 = specStart
+        while slash1 < specEnd && line[slash1] != 0x2FU {
+            slash1 = slash1 + 1
+        }
+        let ownerOff = specStart
+        let ownerLen = slash1 - ownerOff
+        if !IsValidGitHubSegment(line, ownerOff, ownerLen, 39, false) || slash1 >= (specEnd - 1) {
+            return false
+        }
+
+        let afterOwner = slash1 + 1
+        var slash2 = afterOwner
+        while slash2 < specEnd && line[slash2] != 0x2FU {
+            slash2 = slash2 + 1
+        }
+        var atPos = afterOwner
+        while atPos < slash2 && line[atPos] != 0x40U {
+            atPos = atPos + 1
+        }
+
+        let repoOff = afterOwner
+        let repoLen = atPos - repoOff
+        if !IsValidGitHubSegment(line, repoOff, repoLen, 100, true) {
+            return false
+        }
+
+        var hasTag = false
+        var tagOff int32 = 0
+        var tagLen int32 = 0
+        if atPos < slash2 {
+            hasTag = true
+            tagOff = atPos + 1
+            tagLen = slash2 - tagOff
+            if !IsValidGitHubSegment(line, tagOff, tagLen, 128, true) {
+                return false
+            }
+        }
+
+        var hasAsset = false
+        var assetOff int32 = 0
+        var assetLen int32 = 0
+        if slash2 < specEnd {
+            hasAsset = true
+            assetOff = slash2 + 1
+            assetLen = specEnd - assetOff
+            if !IsValidGitHubSegment(line, assetOff, assetLen, 128, true) {
+                return false
+            }
+        }
+
+        var uLen int32 = 0
+        TextBuf.AppendLiteral(outUrlBuf, ref uLen, 512, "https://github.com/")
+        TextBuf.AppendSlice(outUrlBuf, ref uLen, 512, line, ownerOff, ownerLen)
+        TextBuf.AppendByte(outUrlBuf, ref uLen, 512, 0x2FU)
+        TextBuf.AppendSlice(outUrlBuf, ref uLen, 512, line, repoOff, repoLen)
+        if hasTag {
+            TextBuf.AppendLiteral(outUrlBuf, ref uLen, 512, "/releases/download/")
+            TextBuf.AppendSlice(outUrlBuf, ref uLen, 512, line, tagOff, tagLen)
+            TextBuf.AppendByte(outUrlBuf, ref uLen, 512, 0x2FU)
+        } else {
+            TextBuf.AppendLiteral(outUrlBuf, ref uLen, 512, "/releases/latest/download/")
+        }
+        if hasAsset {
+            TextBuf.AppendSlice(outUrlBuf, ref uLen, 512, line, assetOff, assetLen)
+        } else {
+            TextBuf.AppendSlice(outUrlBuf, ref uLen, 512, line, repoOff, repoLen)
+            TextBuf.AppendLiteral(outUrlBuf, ref uLen, 512, ".bpkg")
+        }
+        if uLen >= 512 {
+            return false
+        }
+        outUrlLen = uLen
+        return true
+    }
+
+    /// Validates one ASCII segment inside a GitHub `owner/repo[@tag][/asset]` reference, rejecting traversal and special URL characters.
+    /// @param buf Input ASCII buffer.
+    /// @param off Segment starting byte offset.
+    /// @param len Segment byte length.
+    /// @param maxLen Maximum allowed segment length.
+    /// @param allowDotPlus True to permit `.`, `_`, and `+` in addition to alphanumeric and `-`.
+    /// @returns True when every byte is allowed and the segment is not `.` or `..`.
+    private func IsValidGitHubSegment(buf[]uint8, off int32, len int32, maxLen int32, allowDotPlus bool) bool {
+        if len <= 0 || len > maxLen {
+            return false
+        }
+        if (len == 1 && buf[off] == 0x2EU) || (len == 2 && buf[off] == 0x2EU && buf[off + 1] == 0x2EU) {
+            return false
+        }
+        var i int32 = 0
+        while i < len {
+            let c = buf[off + i]
+            let isAlnum = (c >= 0x30U && c <= 0x39U) || (c >= 0x41U && c <= 0x5AU) || (c >= 0x61U && c <= 0x7AU)
+            let isDash = c == 0x2DU
+            let isExtra = allowDotPlus && (c == 0x2EU || c == 0x5FU || c == 0x2BU)
+            if !isAlnum && !isDash && !isExtra {
+                return false
+            }
+            if c == 0x2EU && (i + 1) < len && buf[off + i + 1] == 0x2EU {
+                return false
+            }
+            i = i + 1
+        }
+        return true
     }
 
     /// Parses `https://<host>[:port][/path]` into host slice, port, and path slice.

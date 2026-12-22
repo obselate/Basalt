@@ -483,9 +483,10 @@
       "tier": "base",
       "status": "verified",
       "owner": "NET.EXE",
-      "currentState": "TLS 1.3 verifies multi-certificate X.509v3 chains for Ed25519, ECDSA P-256, ECDSA P-384, and RSA-2048..4096 (RSASSA-PSS and PKCS#1 v1.5) against a dynamic /system/keys/ DER Root CA trust store with BasicConstraints, UTC expiry, SAN dNSName, and bounded HTTPS 301/302/307/308 redirect following that strictly rejects plaintext http:// downgrades and loops.",
-      "requirement": "Add ECDSA P-256/P-384 and RSA-PSS X.509 verifiers, a /system/keys/ root CA bundle, and bounded HTTPS redirect handling.",
+      "currentState": "TLS 1.3 verifies multi-certificate X.509v3 chains for Ed25519, ECDSA P-256, ECDSA P-384, and RSA-2048..4096 (RSASSA-PSS and PKCS#1 v1.5) against 18 built-in curated Mozilla NSS public WebPKI Root CAs (strictly excluding test CAs) plus optional /system/keys/ca-bundle.der roots, with early trust-anchor matching for cross-signed chains, BasicConstraints, UTC expiry, SAN dNSName, 16 KB response headers, and RFC 9110 8 KB HTTPS 301/302/307/308 redirect following that strictly rejects plaintext http:// downgrades and loops.",
+      "requirement": "Add ECDSA P-256/P-384 and RSA-PSS X.509 verifiers, built-in public WebPKI root CAs, /system/keys/ root CA bundle support, and bounded HTTPS redirect handling.",
       "files": [
+        "user/Base/Basalt.Sip.Network/BuiltInWebPkiRoots.gs",
         "user/Base/Basalt.Sip.Network/Tls13Client.gs",
         "user/Base/Basalt.Sip.Network/WebPkiBigInt.gs",
         "user/Base/Basalt.Sip.Network/WebPkiEcdsaAndRsa.gs",
@@ -693,12 +694,13 @@
       "title": "Public catalog and update delivery",
       "area": "Release engineering",
       "tier": "base",
-      "status": "missing",
+      "status": "bounded",
       "owner": "NET.EXE + CONSOLE.EXE",
-      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path excludes the verification CA and requires an explicit CA bundle or caller-supplied pin. A public service and release trust store have not been qualified.",
+      "currentState": "Built-in public WebPKI Root CAs (18 curated Mozilla NSS roots excluding test CAs), 16 KB response headers with 8 KB RFC 9110 redirect paths, and pkg install gh:<owner>/<repo>[@<tag>][/<asset>] GitHub Releases shorthand are implemented and verified live against GitHub over TLS 1.3. A public Basalt package catalog and Base OS OTA mirror endpoint remain to be provisioned.",
       "requirement": "Provision public HTTPS endpoints and a release CA policy that excludes test roots. Exercise catalog sync, package install, OTA update and recovery from clean images on both architectures.",
       "files": [
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+        "user/Base/Basalt.Sip.Network/BuiltInWebPkiRoots.gs",
         "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
         "user/Base/Basalt.Sip.Network/X509WebPkiVerifier.gs",
         "tools/Basalt.Verify/Tls13TestServer.cs"

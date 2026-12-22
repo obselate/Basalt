@@ -1,0 +1,552 @@
+package Basalt.Sip.Network
+
+/// Curated public WebPKI Root CA trust anchors extracted from the Mozilla NSS root store (strictly excluding test CAs).
+public shared class BuiltInWebPkiRoots {
+    /// Number of built-in public WebPKI Root CA trust anchors loaded at NET.IP startup.
+    public const RootCount int32 = 18
+
+    /// Reusable 32-byte Subject DN SHA-256 staging buffer.
+    private var _subjHash[]uint8 = [32]uint8{}
+
+    /// Reusable 512-byte public key staging buffer.
+    private var _keyBuf[]uint8 = [512]uint8{}
+
+    /// Loads all curated public WebPKI Root CA trust anchors into <see cref="X509WebPkiVerifier"/>.
+    /// @returns Number of trust anchors successfully registered.
+    public func LoadIntoTrustStore() int32 {
+        var added int32 = 0
+        if LoadIsrgRootX1() {
+            added = added + 1
+        }
+        if LoadIsrgRootX2() {
+            added = added + 1
+        }
+        if LoadSectigoRootE46() {
+            added = added + 1
+        }
+        if LoadSectigoRootR46() {
+            added = added + 1
+        }
+        if LoadUserTrustEcc() {
+            added = added + 1
+        }
+        if LoadUserTrustRsa() {
+            added = added + 1
+        }
+        if LoadDigiCertGlobalRootG2() {
+            added = added + 1
+        }
+        if LoadDigiCertGlobalRootG3() {
+            added = added + 1
+        }
+        if LoadDigiCertTlsEccG5() {
+            added = added + 1
+        }
+        if LoadDigiCertTlsRsaG5() {
+            added = added + 1
+        }
+        if LoadGtsRootR1() {
+            added = added + 1
+        }
+        if LoadGtsRootR4() {
+            added = added + 1
+        }
+        if LoadAmazonRootCa1() {
+            added = added + 1
+        }
+        if LoadAmazonRootCa4() {
+            added = added + 1
+        }
+        if LoadGlobalSignRootE46() {
+            added = added + 1
+        }
+        if LoadGlobalSignRootR46() {
+            added = added + 1
+        }
+        if LoadMicrosoftEccRoot2017() {
+            added = added + 1
+        }
+        if LoadMicrosoftRsaRoot2017() {
+            added = added + 1
+        }
+        return added
+    }
+
+    /// Writes 16 big-endian bytes into <paramref name="dst"/> starting at <paramref name="off"/>.
+    /// @param dst Destination byte array.
+    /// @param off Starting byte index.
+    /// @param hi First 8 big-endian bytes.
+    /// @param lo Next 8 big-endian bytes.
+    private func Put16(dst[]uint8, off int32, hi uint64, lo uint64) void {
+        var i int32 = 0
+        while i < 8 {
+            let shift = (7 - i) * 8
+            dst[off + i] = uint8((hi >> shift) & 0xFFUL)
+            dst[off + 8 + i] = uint8((lo >> shift) & 0xFFUL)
+            i = i + 1
+        }
+    }
+
+    /// Registers ISRG Root X1 (DER SHA-256 prefix 96bcec06264976f3).
+    /// @returns True when registered in the trust store.
+    private func LoadIsrgRootX1() bool {
+        Put16(_subjHash, 0, 0xF6DB2FBD9DD85D92UL, 0x59DDB3C6DE7D7B2FUL)
+        Put16(_subjHash, 16, 0xEC3F3E0CEF1761BCUL, 0xBF3320571E2D30F8UL)
+        Put16(_keyBuf, 0, 0xADE82473F41437F3UL, 0x9B9E2B57281C87BEUL)
+        Put16(_keyBuf, 16, 0xDCB7DF38908C6E3CUL, 0xE657A078F775C2A2UL)
+        Put16(_keyBuf, 32, 0xFEF56A6EF6004F28UL, 0xDBDE68866C4493B6UL)
+        Put16(_keyBuf, 48, 0xB163FD14126BBF1FUL, 0xD2EA319B217ED133UL)
+        Put16(_keyBuf, 64, 0x3CBA48F5DD79DFB3UL, 0xB8FF12F1219A4BC1UL)
+        Put16(_keyBuf, 80, 0x8A8671694A66666CUL, 0x8F7E3C70BFAD2922UL)
+        Put16(_keyBuf, 96, 0x06F3E4C0E680AEE2UL, 0x4B8FB7997E94039FUL)
+        Put16(_keyBuf, 112, 0xD347977C99482353UL, 0xE838AE4F0A6F832EUL)
+        Put16(_keyBuf, 128, 0xD149578C8074B6DAUL, 0x2FD0388D7B037021UL)
+        Put16(_keyBuf, 144, 0x1B75F2303CFA8FAEUL, 0xDDDA63ABEB164FC2UL)
+        Put16(_keyBuf, 160, 0x8E114B7ECF0BE8FFUL, 0xB5772EF4B27B4AE0UL)
+        Put16(_keyBuf, 176, 0x4C12250C708D0329UL, 0xA0E15324EC13D9EEUL)
+        Put16(_keyBuf, 192, 0x19BF10B34A8C3F89UL, 0xA36151DEAC870794UL)
+        Put16(_keyBuf, 208, 0xF46371EC2EE26F5BUL, 0x9881E1895C34796CUL)
+        Put16(_keyBuf, 224, 0x76EF3B906279E6DBUL, 0xA49A2F26C5D010E1UL)
+        Put16(_keyBuf, 240, 0x0EDED9108E16FBB7UL, 0xF7A8F7C7E5020798UL)
+        Put16(_keyBuf, 256, 0x8F360895E7E23796UL, 0x0D36759EFB0E72B1UL)
+        Put16(_keyBuf, 272, 0x1D9BBC03F94905D8UL, 0x81DD05B42AD641E9UL)
+        Put16(_keyBuf, 288, 0xAC0176950A0FD8DFUL, 0xD5BD121F352F2817UL)
+        Put16(_keyBuf, 304, 0x6CD298C1A8096477UL, 0x6E4737BACEAC595EUL)
+        Put16(_keyBuf, 320, 0x689D7F72D689C506UL, 0x41293E593EDD26F5UL)
+        Put16(_keyBuf, 336, 0x24C911A75AA34C40UL, 0x1F46A199B5A73A51UL)
+        Put16(_keyBuf, 352, 0x6E863B9E7D72A712UL, 0x057859ED3E517815UL)
+        Put16(_keyBuf, 368, 0x0B038F8DD02F05B2UL, 0x3E7B4A1C4B730512UL)
+        Put16(_keyBuf, 384, 0xFCC6EAE050137C43UL, 0x9374B3CA74E78E1FUL)
+        Put16(_keyBuf, 400, 0x0108D030D45B7136UL, 0xB407BAC130305C48UL)
+        Put16(_keyBuf, 416, 0xB7823B98A67D608AUL, 0xA2A32982CCBABD83UL)
+        Put16(_keyBuf, 432, 0x041BA2830341A1D6UL, 0x05F11BC2B6F0A87CUL)
+        Put16(_keyBuf, 448, 0x863B46A8482A88DCUL, 0x769A76BF1F6AA53DUL)
+        Put16(_keyBuf, 464, 0x198FEB38F364DEC8UL, 0x2B0D0A28FFF7DBE2UL)
+        Put16(_keyBuf, 480, 0x1542D422D0275DE1UL, 0x79FE18E77088AD4EUL)
+        Put16(_keyBuf, 496, 0xE6D98B3AC6DD2751UL, 0x6EFFBC64F533434FUL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers ISRG Root X2 (DER SHA-256 prefix 69729b8e15a86efc).
+    /// @returns True when registered in the trust store.
+    private func LoadIsrgRootX2() bool {
+        Put16(_subjHash, 0, 0x74D0322C9C0B1779UL, 0x66CFA1BF6CA9A42CUL)
+        Put16(_subjHash, 16, 0xAF69170366BEE319UL, 0x8653DD7972C484ABUL)
+        Put16(_keyBuf, 0, 0x04CD9BD59F80830AUL, 0xEC094AF3164A3E5CUL)
+        Put16(_keyBuf, 16, 0xCF77ACDE67050D1DUL, 0x07B6DC16FB5A8B14UL)
+        Put16(_keyBuf, 32, 0xDBE27160C4BA4595UL, 0x11898EEA06DFF72AUL)
+        Put16(_keyBuf, 48, 0x161CA4B9C5C532E0UL, 0x03E01E8218388BD7UL)
+        Put16(_keyBuf, 64, 0x45D80A6A6EE60077UL, 0xFB02517D22D80A6EUL)
+        Put16(_keyBuf, 80, 0x9A5B77DFF0FA41ECUL, 0x39DC75CA68070C1FUL)
+        _keyBuf[96] = 0xEAU
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers Sectigo Public Server Authentication Root E46 (DER SHA-256 prefix c90f26f0fb1b4018).
+    /// @returns True when registered in the trust store.
+    private func LoadSectigoRootE46() bool {
+        Put16(_subjHash, 0, 0xBFA8D36391568AA3UL, 0x6D54E6E896DA3BBCUL)
+        Put16(_subjHash, 16, 0x1FE7A9742EDE3A12UL, 0x3EFB00C74100687FUL)
+        Put16(_keyBuf, 0, 0x0476FA99A96E20EDUL, 0xF9D777E3073BA8DBUL)
+        Put16(_keyBuf, 16, 0x3D5F38E8AB55A656UL, 0x4FD648EAEC7F2DAAUL)
+        Put16(_keyBuf, 32, 0xC3B2C579EC99617FUL, 0x1079C7025AF90437UL)
+        Put16(_keyBuf, 48, 0xF534352B77CE7F20UL, 0x8F52A30089ECD5A7UL)
+        Put16(_keyBuf, 64, 0xA26D5BE34B9293A0UL, 0x80F50194DCF06807UL)
+        Put16(_keyBuf, 80, 0x1ECDEEFE2552B520UL, 0x431C1BFEEB19CE43UL)
+        _keyBuf[96] = 0xA3U
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers Sectigo Public Server Authentication Root R46 (DER SHA-256 prefix 7bb647a62aeeac88).
+    /// @returns True when registered in the trust store.
+    private func LoadSectigoRootR46() bool {
+        Put16(_subjHash, 0, 0xD7C14E9B9FC7C997UL, 0xFA64915DA8093258UL)
+        Put16(_subjHash, 16, 0x6C2AB4920A96246AUL, 0xC2791103030D0B54UL)
+        Put16(_keyBuf, 0, 0x93BED5365275D801UL, 0x23A01C474249EE63UL)
+        Put16(_keyBuf, 16, 0xB6B721FDC495D548UL, 0x2B267C145310DA79UL)
+        Put16(_keyBuf, 32, 0xFD2BB72DA4D42CFAUL, 0xEA32DD49C2B9BD0FUL)
+        Put16(_keyBuf, 48, 0x483D7B5A9854AF9EUL, 0x5D31744F07FC5021UL)
+        Put16(_keyBuf, 64, 0xDDA4CF684F1B1263UL, 0x6D25994C2A99F348UL)
+        Put16(_keyBuf, 80, 0x3061FA817C1EA708UL, 0x4ADC3E2B1C1F184CUL)
+        Put16(_keyBuf, 96, 0x71AA358CADF86EE8UL, 0x3B4AD9E59402D689UL)
+        Put16(_keyBuf, 112, 0x8413AA6DC84F33CCUL, 0x5096379233DC5F88UL)
+        Put16(_keyBuf, 128, 0xE79F54D948F09843UL, 0xD666FD9F173843C5UL)
+        Put16(_keyBuf, 144, 0x01510BD7E3230F14UL, 0x5D5B14E74BBEDDF4UL)
+        Put16(_keyBuf, 160, 0xC8DA0337D1D639A1UL, 0x21513083B06DD730UL)
+        Put16(_keyBuf, 176, 0x4E965B91F07024ABUL, 0xBF458164430DBD21UL)
+        Put16(_keyBuf, 192, 0x3A2F3CE99E0DCB20UL, 0xB54227CCDA6F9BEEUL)
+        Put16(_keyBuf, 208, 0x64309039CD936581UL, 0x2131B52350333722UL)
+        Put16(_keyBuf, 224, 0xE338EDF83130CC45UL, 0xFE62F9D15D327942UL)
+        Put16(_keyBuf, 240, 0x87DF6ACC5619404DUL, 0xCEAABBF9B5764994UL)
+        Put16(_keyBuf, 256, 0xF127F891A583E506UL, 0xB3630E80DCE01255UL)
+        Put16(_keyBuf, 272, 0x80A63B66B439872DUL, 0xC8F0D0D114E9E40DUL)
+        Put16(_keyBuf, 288, 0x4D0EF65D5772C53BUL, 0x1C47569DE2D5FB81UL)
+        Put16(_keyBuf, 304, 0x618CCC4D8090345BUL, 0xB7D71475DCD80448UL)
+        Put16(_keyBuf, 320, 0x9FC0C12888B4E91CUL, 0xCAA7B1F156B77B49UL)
+        Put16(_keyBuf, 336, 0x4C59E52015A88402UL, 0x29FA3894699A4906UL)
+        Put16(_keyBuf, 352, 0x8FCD1F791417120CUL, 0x837ADE1FB197EEF9UL)
+        Put16(_keyBuf, 368, 0x977828A4C84492E9UL, 0x7D2605A658729B79UL)
+        Put16(_keyBuf, 384, 0x13D8115FAEC53862UL, 0x3468B286308EF890UL)
+        Put16(_keyBuf, 400, 0x619E326CF50736CDUL, 0xA24C6EEC8A36EDF2UL)
+        Put16(_keyBuf, 416, 0xE699154470C37CBCUL, 0x9C39C0B4E16BF783UL)
+        Put16(_keyBuf, 432, 0x252357D91280E549UL, 0xF0750FEF8DEB1C9BUL)
+        Put16(_keyBuf, 448, 0x5428B4213CFC7C0AUL, 0xFFEF7B6B75FF8B1DUL)
+        Put16(_keyBuf, 464, 0xA01905ABFAF82B81UL, 0x42E838BABBFBAAFDUL)
+        Put16(_keyBuf, 480, 0x3DE0F3CADF4E9797UL, 0x29EDF31856E9A596UL)
+        Put16(_keyBuf, 496, 0xACBDC39098B2E0F9UL, 0xA2D4A647437C6DCFUL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers USERTrust ECC Certification Authority (DER SHA-256 prefix 4ff460d54b9c86da).
+    /// @returns True when registered in the trust store.
+    private func LoadUserTrustEcc() bool {
+        Put16(_subjHash, 0, 0x56BDB66F422BF347UL, 0x49590F21F227DE10UL)
+        Put16(_subjHash, 16, 0x933315224B7B3D8FUL, 0x77BF8B4182146FAFUL)
+        Put16(_keyBuf, 0, 0x041AAC545AA9F968UL, 0x23E77AD5246F53C6UL)
+        Put16(_keyBuf, 16, 0x5AD84BABC6D5B6D1UL, 0xE67371AEDD9CD60CUL)
+        Put16(_keyBuf, 32, 0x61FDDBA08903B805UL, 0x14EC57CEEE5D3FE2UL)
+        Put16(_keyBuf, 48, 0x21B3CEF7D48A79E0UL, 0xA3837E2D97D061C4UL)
+        Put16(_keyBuf, 64, 0xF199DC259163AB7FUL, 0x30A3B470E2C7A133UL)
+        Put16(_keyBuf, 80, 0x9CF3BF2E5C53B15FUL, 0xB37D327F8A34E379UL)
+        _keyBuf[96] = 0x79U
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers USERTrust RSA Certification Authority (DER SHA-256 prefix e793c9b02fd8aa13).
+    /// @returns True when registered in the trust store.
+    private func LoadUserTrustRsa() bool {
+        Put16(_subjHash, 0, 0xE65901F5FCFC65ADUL, 0xF59EEBBEE3D8F702UL)
+        Put16(_subjHash, 16, 0xA5F4FB944F2C5802UL, 0x166BC8BC74C87855UL)
+        Put16(_keyBuf, 0, 0x80126517360EC3DBUL, 0x08B3D0AC570D76EDUL)
+        Put16(_keyBuf, 16, 0xCD27D34CAD508361UL, 0xE2AA204D092D6409UL)
+        Put16(_keyBuf, 32, 0xDCCE899FCC3DA9ECUL, 0xF6CFC1DCF1D3B1D6UL)
+        Put16(_keyBuf, 48, 0x7B3728112B47DA39UL, 0xC6BC3A19B45FA6BDUL)
+        Put16(_keyBuf, 64, 0x7D9DA36342B676F2UL, 0xA93B2B91F8E26FD0UL)
+        Put16(_keyBuf, 80, 0xEC162090093EE2E8UL, 0x74C918B491D46264UL)
+        Put16(_keyBuf, 96, 0xDB7FA306F188186AUL, 0x90223CBCFE13F087UL)
+        Put16(_keyBuf, 112, 0x147BF6E41F8ED4E4UL, 0x51C61167460851CBUL)
+        Put16(_keyBuf, 128, 0x8614543FBC33FE7EUL, 0x6C9CFF169D18BD51UL)
+        Put16(_keyBuf, 144, 0x8E35A6A766C87267UL, 0xDB2166B1D49B7803UL)
+        Put16(_keyBuf, 160, 0xC0503AE8CCF0DCBCUL, 0x9E4CFEAF0596351FUL)
+        Put16(_keyBuf, 176, 0x575AB7FFCEF93DB7UL, 0x2CB6F654DDC8E712UL)
+        Put16(_keyBuf, 192, 0x3A4DAE4C8AB75C9AUL, 0xB4B7203DCA7F2234UL)
+        Put16(_keyBuf, 208, 0xAE7E3B68660144E7UL, 0x014E46539B3360F7UL)
+        Put16(_keyBuf, 224, 0x94BE5337907343F3UL, 0x32C353EFDBAAFE74UL)
+        Put16(_keyBuf, 240, 0x4E69C76B8C6093DEUL, 0xC4C70CDFE132AECCUL)
+        Put16(_keyBuf, 256, 0x933B517895678BEEUL, 0x3D56FE0CD0690F1BUL)
+        Put16(_keyBuf, 272, 0x0FF325266B336DF7UL, 0x6E47FA7343E57E0EUL)
+        Put16(_keyBuf, 288, 0xA566B1297C328463UL, 0x5589C40DC1935430UL)
+        Put16(_keyBuf, 304, 0x1913ACD37D37A7EBUL, 0x5D3A6C355CDB41D7UL)
+        Put16(_keyBuf, 320, 0x12DAA9490BDFD880UL, 0x8A0993628EB566CFUL)
+        Put16(_keyBuf, 336, 0x2588CD84B8B13FA4UL, 0x390FD9029EEB124CUL)
+        Put16(_keyBuf, 352, 0x957CF36B05A95E16UL, 0x83CCB867E2E8139DUL)
+        Put16(_keyBuf, 368, 0xCC5B82D34CB3ED5BUL, 0xFFDEE573AC233B2DUL)
+        Put16(_keyBuf, 384, 0x00BF3555740949D8UL, 0x49581A7F9236E651UL)
+        Put16(_keyBuf, 400, 0x920EF3267D1C4D17UL, 0xBCC9EC4326D0BF41UL)
+        Put16(_keyBuf, 416, 0x5F40A94444F499E7UL, 0x57879E501F5754A8UL)
+        Put16(_keyBuf, 432, 0x3EFD74632FB15065UL, 0x09E658422E431A4CUL)
+        Put16(_keyBuf, 448, 0xB4F0254759FA041EUL, 0x93D426464A5081B2UL)
+        Put16(_keyBuf, 464, 0xDEBE78B7FC6715E1UL, 0xC957841E0F63D6E9UL)
+        Put16(_keyBuf, 480, 0x62BAD65F552EEA5CUL, 0xC62808042539B80EUL)
+        Put16(_keyBuf, 496, 0x2BA9F24C971C073FUL, 0x0D52F5EDEF2F820FUL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers DigiCert Global Root G2 (DER SHA-256 prefix cb3ccbb76031e5e0).
+    /// @returns True when registered in the trust store.
+    private func LoadDigiCertGlobalRootG2() bool {
+        Put16(_subjHash, 0, 0xCE6A172B6D7DFE6DUL, 0x530D6EA7CC603E42UL)
+        Put16(_subjHash, 16, 0xF89E836BED6F19E7UL, 0x0F12854A4E5C2DB1UL)
+        Put16(_keyBuf, 0, 0xBB37CD34DC7B6BC9UL, 0xB26890AD4A75FF46UL)
+        Put16(_keyBuf, 16, 0xBA210A088DF51954UL, 0xC9FB88DBF3AEF23AUL)
+        Put16(_keyBuf, 32, 0x89913C7AE6AB061AUL, 0x6BCFAC2DE85E0924UL)
+        Put16(_keyBuf, 48, 0x44BA629A7ED6A3A8UL, 0x7EE054752005AC50UL)
+        Put16(_keyBuf, 64, 0xB79C631A6C30DCDAUL, 0x1F19B1D71EDEFDD7UL)
+        Put16(_keyBuf, 80, 0xE0CB948337AEEC1FUL, 0x434EDD7B2CD2BD2EUL)
+        Put16(_keyBuf, 96, 0xA52FE4A9B8AD3AD4UL, 0x99A4B625E99B6B00UL)
+        Put16(_keyBuf, 112, 0x609260FF4F214918UL, 0xF76790AB61069C8FUL)
+        Put16(_keyBuf, 128, 0xF2BAE9B4E992326BUL, 0xB5F357E85D1BCD8CUL)
+        Put16(_keyBuf, 144, 0x1DAB95049549F335UL, 0x2D96E3496DDD77E3UL)
+        Put16(_keyBuf, 160, 0xFB494BB4AC5507A9UL, 0x8F95B3B423BB4C6DUL)
+        Put16(_keyBuf, 176, 0x45F0F6A9B29530B4UL, 0xFD4C558C274A5714UL)
+        Put16(_keyBuf, 192, 0x7C829DCD7392D316UL, 0x4A060C8C50D18F1EUL)
+        Put16(_keyBuf, 208, 0x09BE17A1E621CAFDUL, 0x83E510BC83A50AC4UL)
+        Put16(_keyBuf, 224, 0x6728F67314143D46UL, 0x76C387148921344DUL)
+        Put16(_keyBuf, 240, 0xAF0F450CA649A1BAUL, 0xBB9CC5B133832985UL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 256)
+    }
+
+    /// Registers DigiCert Global Root G3 (DER SHA-256 prefix 31ad6648f8104138).
+    /// @returns True when registered in the trust store.
+    private func LoadDigiCertGlobalRootG3() bool {
+        Put16(_subjHash, 0, 0x54431F479FE2A4E5UL, 0x636A92ACDBE1E7F6UL)
+        Put16(_subjHash, 16, 0x0028AC4A1A2244EDUL, 0x31BD17C494B6EE3CUL)
+        Put16(_keyBuf, 0, 0x04DDA7D9BB8AB80BUL, 0xFB0B7F21D2F0BEBEUL)
+        Put16(_keyBuf, 16, 0x73F3335D1ABC34EAUL, 0xDEC69BBCD095F6F0UL)
+        Put16(_keyBuf, 32, 0xCCD00BBA615B5146UL, 0x7E9E2D9FEE8E630CUL)
+        Put16(_keyBuf, 48, 0x17EC0770F5CF842EUL, 0x40839CE83F416D3BUL)
+        Put16(_keyBuf, 64, 0xADD3A4145936789DUL, 0x0343EE10136C72DEUL)
+        Put16(_keyBuf, 80, 0xAE88A7A16BB543CEUL, 0x67DC23FF031CA3E2UL)
+        _keyBuf[96] = 0x3EU
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers DigiCert TLS ECC P384 Root G5 (DER SHA-256 prefix 018e13f0772532cf).
+    /// @returns True when registered in the trust store.
+    private func LoadDigiCertTlsEccG5() bool {
+        Put16(_subjHash, 0, 0xAE6377BCDAF87FE1UL, 0xA4F9ADB16543BA10UL)
+        Put16(_subjHash, 16, 0x346A21DE49CC5725UL, 0x95EAF47A6BBD61C4UL)
+        Put16(_keyBuf, 0, 0x04C144A1CF119750UL, 0x9ADE23823507CDD0UL)
+        Put16(_keyBuf, 16, 0xCB189DD2F17F7735UL, 0x4F3BDD947252EDC2UL)
+        Put16(_keyBuf, 32, 0x3BF8ECFA7B6B5820UL, 0xEC99AEC9FC68B375UL)
+        Put16(_keyBuf, 48, 0xB9DB09ECC813F54EUL, 0xC60A1D66304CBB1FUL)
+        Put16(_keyBuf, 64, 0x470A3C611042297CUL, 0xA5080EE022E9D335UL)
+        Put16(_keyBuf, 80, 0x68CE9B639F84B599UL, 0x4D58A08EF554E795UL)
+        _keyBuf[96] = 0xC9U
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers DigiCert TLS RSA4096 Root G5 (DER SHA-256 prefix 371a00dc0533b372).
+    /// @returns True when registered in the trust store.
+    private func LoadDigiCertTlsRsaG5() bool {
+        Put16(_subjHash, 0, 0xA630CFC3A7BE67D2UL, 0x7773B6261C8C92A0UL)
+        Put16(_subjHash, 16, 0xFD242EDA2F8E3A18UL, 0x622172CF9DF25C90UL)
+        Put16(_keyBuf, 0, 0xB3D0F4C979119DFDUL, 0xFC6681E7CCD5E4BCUL)
+        Put16(_keyBuf, 16, 0xEC813E6A358E2EB7UL, 0xE7DEAFF9074DCF30UL)
+        Put16(_keyBuf, 32, 0x9DEA090B99BD6C57UL, 0xDA184AB878AC3A39UL)
+        Put16(_keyBuf, 48, 0xA8A648AC2E72E5BDUL, 0xEBF11ACDE7A403A9UL)
+        Put16(_keyBuf, 64, 0x3F11B4D82F8916FBUL, 0x94013DBB2FF81305UL)
+        Put16(_keyBuf, 80, 0xA1781C8E28E045E0UL, 0x83F4591B95B3AE7EUL)
+        Put16(_keyBuf, 96, 0x0345E5BEC242FEEEUL, 0xF23CB6851398329DUL)
+        Put16(_keyBuf, 112, 0x16A829C20B1C38DCUL, 0x9F31775CBF27A3FCUL)
+        Put16(_keyBuf, 128, 0x27ACB72BBD749B17UL, 0x2DF281DA5DB0E123UL)
+        Put16(_keyBuf, 144, 0x173E884A1223D0EAUL, 0xCF9DDE0317B1424AUL)
+        Put16(_keyBuf, 160, 0xA0164CA46D93E93FUL, 0x3AEE3A7C9D589DF4UL)
+        Put16(_keyBuf, 176, 0x4E8FFC3B23C86DB8UL, 0xE205DACCEBECC331UL)
+        Put16(_keyBuf, 192, 0xF4D7A7295480CF44UL, 0x5B4C6F309EF3CCDDUL)
+        Put16(_keyBuf, 208, 0x1F94439D4D7F7070UL, 0x0DD43AD137F06C9DUL)
+        Put16(_keyBuf, 224, 0x9BC0149358EFCD41UL, 0x3875BC1303957C7FUL)
+        Put16(_keyBuf, 240, 0xE35CE9D50DD5E27CUL, 0x1062AA6BF03D76F3UL)
+        Put16(_keyBuf, 256, 0x3FA3E8B0C1FDEFAAUL, 0x574DAC86A718B429UL)
+        Put16(_keyBuf, 272, 0xC12C0EBF64BE298CUL, 0xD8022DCD5C2FF27FUL)
+        Put16(_keyBuf, 288, 0xEF15F40C15AC0AB0UL, 0xF1D30D4F6A4D7797UL)
+        Put16(_keyBuf, 304, 0x01A0F166B7B7CEEFUL, 0xCEECECA575CAACE3UL)
+        Put16(_keyBuf, 320, 0xE163F7B8A104C8BCUL, 0x7B3F5D2D162256EDUL)
+        Put16(_keyBuf, 336, 0x4849FEA72F793025UL, 0x9BBA6B2D3F9D3BC4UL)
+        Put16(_keyBuf, 352, 0x17E71D2EFBF2CFA6UL, 0xFCE3142C9698218CUL)
+        Put16(_keyBuf, 368, 0xB491E9196083F230UL, 0x2B067350D5983B06UL)
+        Put16(_keyBuf, 384, 0xE9C78A0C608C28F8UL, 0x529B6EE1F64DBB06UL)
+        Put16(_keyBuf, 400, 0x249BD72B263FFD2AUL, 0x2F71F5D624BE7F31UL)
+        Put16(_keyBuf, 416, 0x9E0F6DE88F4F4DA3UL, 0x3FFF35EADF495E41UL)
+        Put16(_keyBuf, 432, 0x8F86F9F177794B1BUL, 0xB4A35E2FFB4602D0UL)
+        Put16(_keyBuf, 448, 0x66135E5E854FCED8UL, 0x70887BCE01B59697UL)
+        Put16(_keyBuf, 464, 0xD7CD7DFD82F8C224UL, 0xC1CA01394F8DA2C1UL)
+        Put16(_keyBuf, 480, 0x14401F9C66D50C09UL, 0x46D6F2D0D1487656UL)
+        Put16(_keyBuf, 496, 0x3A43CBB60A1139BAUL, 0x8C136C06B59ECFEBUL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers GTS Root R1 (DER SHA-256 prefix d947432abde7b7fa).
+    /// @returns True when registered in the trust store.
+    private func LoadGtsRootR1() bool {
+        Put16(_subjHash, 0, 0xB4229779897B2BC6UL, 0xE37A5F67B61DBF32UL)
+        Put16(_subjHash, 16, 0xC537845A621B9AF7UL, 0xB61FDF89CA39D3F6UL)
+        Put16(_keyBuf, 0, 0xB611028B1EE3A177UL, 0x9B3BDCBF943EB795UL)
+        Put16(_keyBuf, 16, 0xA7403CA1FD82F97DUL, 0x32068271F6F68C7FUL)
+        Put16(_keyBuf, 32, 0xFBE8DBBC6A2E9797UL, 0xA38C4BF92BF6B1F9UL)
+        Put16(_keyBuf, 48, 0xCE841DB1F9C597DEUL, 0xEFB9F2A3E9BC1289UL)
+        Put16(_keyBuf, 64, 0x5EA7AA52ABF82327UL, 0xCBA4B19C63DBD799UL)
+        Put16(_keyBuf, 80, 0x7EF00A5EEB68A6F4UL, 0xC65A470D4D1033E3UL)
+        Put16(_keyBuf, 96, 0x4EB113A3C8186C4BUL, 0xECFC0990DF9D6429UL)
+        Put16(_keyBuf, 112, 0x252307A1B4D23D2EUL, 0x60E0CFD20987BBCDUL)
+        Put16(_keyBuf, 128, 0x48F04DC2C27A888AUL, 0xBBBACF5919D6AF8FUL)
+        Put16(_keyBuf, 144, 0xB007B09E31F182C1UL, 0xC0DF2EA66D6C190EUL)
+        Put16(_keyBuf, 160, 0xB5D87E261A45033DUL, 0xB079A49428AD0F7FUL)
+        Put16(_keyBuf, 176, 0x26E5A808FE96E83CUL, 0x689453EE833A882BUL)
+        Put16(_keyBuf, 192, 0x159609B2E07A8C2EUL, 0x75D69CEBA756648FUL)
+        Put16(_keyBuf, 208, 0x964F68AE3D97C284UL, 0x8FC0BC40C00B5CBDUL)
+        Put16(_keyBuf, 224, 0xF687B3356CAC1850UL, 0x7F84E04CCD92D320UL)
+        Put16(_keyBuf, 240, 0xE933BC5299AF32B5UL, 0x29B3252AB448F972UL)
+        Put16(_keyBuf, 256, 0xE1CA64F7E682108DUL, 0xE89DC28A88FA3866UL)
+        Put16(_keyBuf, 272, 0x8AFC63F901F978FDUL, 0x7B5C77FA7687FAECUL)
+        Put16(_keyBuf, 288, 0xDFB10E799557B4BDUL, 0x26EFD601D1EB160AUL)
+        Put16(_keyBuf, 304, 0xBB8E0BB5C5C58A55UL, 0xABD3ACEA914B29CCUL)
+        Put16(_keyBuf, 320, 0x19A432254E2AF165UL, 0x44D002CEAACE49B4UL)
+        Put16(_keyBuf, 336, 0xEA9F7C83B0407BE7UL, 0x43ABA76CA38F7D89UL)
+        Put16(_keyBuf, 352, 0x81FA4CA5FFD58EC3UL, 0xCE4BE0B5D8B38E45UL)
+        Put16(_keyBuf, 368, 0xCF76C0ED402BFD53UL, 0x0FB0A7D53B0DB18AUL)
+        Put16(_keyBuf, 384, 0xA203DE31ADCC77EAUL, 0x6F7B3ED6DF912212UL)
+        Put16(_keyBuf, 400, 0xE6BEFAD832FC1063UL, 0x145172DE5DD61693UL)
+        Put16(_keyBuf, 416, 0xBD296833EF3A66ECUL, 0x078A26DF13D75765UL)
+        Put16(_keyBuf, 432, 0x7827DE5E491400A2UL, 0x007F9AA821B6A9B1UL)
+        Put16(_keyBuf, 448, 0x95B0A5B90D1611DAUL, 0xC76C483C40E07E0DUL)
+        Put16(_keyBuf, 464, 0x5ACD563CD19705B9UL, 0xCB4BED394B9CC43FUL)
+        Put16(_keyBuf, 480, 0xD255136E24B0D671UL, 0xFAF4C1BACCED1BF5UL)
+        Put16(_keyBuf, 496, 0xFE8141D800983D3AUL, 0xC8AE7A9837180595UL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers GTS Root R4 (DER SHA-256 prefix 349dfa4058c5e263).
+    /// @returns True when registered in the trust store.
+    private func LoadGtsRootR4() bool {
+        Put16(_subjHash, 0, 0x4082814C38A68E0AUL, 0xCD41F40453908715UL)
+        Put16(_subjHash, 16, 0xA2D400095A8046E9UL, 0x2E5FD7923FEDC5FDUL)
+        Put16(_keyBuf, 0, 0x04F37473A7688B60UL, 0xAE43B835C581307BUL)
+        Put16(_keyBuf, 16, 0x4B499DFBC161CEE6UL, 0xDE46BD6BD5611835UL)
+        Put16(_keyBuf, 32, 0xAE40DD73F7899130UL, 0x5AEB3CEE857CA240UL)
+        Put16(_keyBuf, 48, 0x763BA9C6B847D82AUL, 0xE792916A73E9B172UL)
+        Put16(_keyBuf, 64, 0x399F299FA298D35FUL, 0x5E5886650FA18465UL)
+        Put16(_keyBuf, 80, 0x06D1DC8BC9C773C8UL, 0x8C6A2FE5C4ABD11DUL)
+        _keyBuf[96] = 0x8AU
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers Amazon Root CA 1 (DER SHA-256 prefix 8ecde6884f3d87b1).
+    /// @returns True when registered in the trust store.
+    private func LoadAmazonRootCa1() bool {
+        Put16(_subjHash, 0, 0x7AFC265B7B428E05UL, 0xC95B83D1619CA61CUL)
+        Put16(_subjHash, 16, 0x6EF8DBACBF8F0C22UL, 0x9FF773B18BCA4CFFUL)
+        Put16(_keyBuf, 0, 0xB2788071CA78D5E3UL, 0x71AF478050747D6EUL)
+        Put16(_keyBuf, 16, 0xD8D78876F49968F7UL, 0x582160F97484012FUL)
+        Put16(_keyBuf, 32, 0xAC022D86D3A0437AUL, 0x4EB2A4D036BA01BEUL)
+        Put16(_keyBuf, 48, 0x8DDB48C80717364CUL, 0xF4EE8823C73EEB37UL)
+        Put16(_keyBuf, 64, 0xF5B519F84968B0DEUL, 0xD7B976381D619EA4UL)
+        Put16(_keyBuf, 80, 0xFE8236A5E54A56E4UL, 0x45E1F9FDB416FA74UL)
+        Put16(_keyBuf, 96, 0xDA9C9B35392FFAB0UL, 0x2050066C7AD080B2UL)
+        Put16(_keyBuf, 112, 0xA6F9AFEC47198F50UL, 0x3807DCA2873958F8UL)
+        Put16(_keyBuf, 128, 0xBAD5A9F948673096UL, 0xEE94785E6F89A351UL)
+        Put16(_keyBuf, 144, 0xC0308666A14566BAUL, 0x54EBA3C391F948DCUL)
+        Put16(_keyBuf, 160, 0xFFD1E8302D7D2D74UL, 0x7035D78824F79EC4UL)
+        Put16(_keyBuf, 176, 0x596EBB738717F232UL, 0x4628B843FAB71DAAUL)
+        Put16(_keyBuf, 192, 0xCAB4F29F240E2D4BUL, 0xF7715C5E69FFEA95UL)
+        Put16(_keyBuf, 208, 0x02CB388AAE50386FUL, 0xDBFB2D621BC5C71EUL)
+        Put16(_keyBuf, 224, 0x54E177E067C80F9CUL, 0x8723D63F40207F20UL)
+        Put16(_keyBuf, 240, 0x80C4804C3E3B2426UL, 0x8E04AE6C9AC8AA0DUL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 256)
+    }
+
+    /// Registers Amazon Root CA 4 (DER SHA-256 prefix e35d28419ed02025).
+    /// @returns True when registered in the trust store.
+    private func LoadAmazonRootCa4() bool {
+        Put16(_subjHash, 0, 0xED63C1CDB7F3B9C5UL, 0x0754F01C09B14A97UL)
+        Put16(_subjHash, 16, 0xD4980F76AAA98DDFUL, 0x160CC25763534AE0UL)
+        Put16(_keyBuf, 0, 0x04D2AB8A374FA353UL, 0x0DFEC18A7B4BA87BUL)
+        Put16(_keyBuf, 16, 0x464B63B062F62D1BUL, 0xDB087121D200E863UL)
+        Put16(_keyBuf, 32, 0xBD9A27FBF0396E5DUL, 0xEA3DA5C981AAA35BUL)
+        Put16(_keyBuf, 48, 0x2098455D16DBFDE8UL, 0x106DE39CE0E3BD5FUL)
+        Put16(_keyBuf, 64, 0x8462F3706433A0CBUL, 0x242F70BA88A12AA0UL)
+        Put16(_keyBuf, 80, 0x75F881AE6206C481UL, 0xDB396E29B01EFA2EUL)
+        _keyBuf[96] = 0x5CU
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers GlobalSign Root E46 (DER SHA-256 prefix cbb9c44d84b8043e).
+    /// @returns True when registered in the trust store.
+    private func LoadGlobalSignRootE46() bool {
+        Put16(_subjHash, 0, 0xD31764D55BCD0EBDUL, 0xDB1C10E694EF60F8UL)
+        Put16(_subjHash, 16, 0xE3B6EEFE5184E013UL, 0xB40B8345F56A6757UL)
+        Put16(_keyBuf, 0, 0x049C0EB1CFB7E89EUL, 0x52777534FAA546A7UL)
+        Put16(_keyBuf, 16, 0xAD321932B407A927UL, 0xCA94BB0CD20A10C7UL)
+        Put16(_keyBuf, 32, 0xDA89B0970C701309UL, 0x018ED8EA47EABEB2UL)
+        Put16(_keyBuf, 48, 0x802BCDFC280DDBACUL, 0xBCA48637ED700800UL)
+        Put16(_keyBuf, 64, 0x75EA930B7B2E529CUL, 0x2368230643EC922FUL)
+        Put16(_keyBuf, 80, 0x5384DBFB471407E8UL, 0x5F94675DC97A813CUL)
+        _keyBuf[96] = 0x20U
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers GlobalSign Root R46 (DER SHA-256 prefix 4fa3126d8d3a11d1).
+    /// @returns True when registered in the trust store.
+    private func LoadGlobalSignRootR46() bool {
+        Put16(_subjHash, 0, 0x5EB519FDC42B79DFUL, 0xA31EA4B4D2D2CDB8UL)
+        Put16(_subjHash, 16, 0xBE74FD3643561529UL, 0x5C561666EADA8564UL)
+        Put16(_keyBuf, 0, 0xACAC7432E8B365E5UL, 0xBAED43261DA6890DUL)
+        Put16(_keyBuf, 16, 0x45BA2988B2A41D63UL, 0xDDD3C12C09578939UL)
+        Put16(_keyBuf, 32, 0xA155E96734770C6EUL, 0xE4551D5225D2136BUL)
+        Put16(_keyBuf, 48, 0x5EE11DA9B77D8932UL, 0x5F0D9E9F2C7A6360UL)
+        Put16(_keyBuf, 64, 0x401FA6B0B6788F99UL, 0x54960858AEE406BCUL)
+        Put16(_keyBuf, 80, 0x62050216BFAFA823UL, 0x03B6940FBC6E6CC2UL)
+        Put16(_keyBuf, 96, 0xCBD5A6BB0CE9F6C1UL, 0x02FB21DE66DD17ABUL)
+        Put16(_keyBuf, 112, 0x7442EFF0742F25F4UL, 0xEA6B555B90DB9DDFUL)
+        Put16(_keyBuf, 128, 0x5E870A40FBAD196BUL, 0xFBF7CA6088DEDAC1UL)
+        Put16(_keyBuf, 144, 0x8FD6AED57FD43C83UL, 0xEED7164C8345336BUL)
+        Put16(_keyBuf, 160, 0x27D086D01C2D6BF3UL, 0xAB7DF185A9F528D2UL)
+        Put16(_keyBuf, 176, 0xADEFF3844B1C87FCUL, 0x13A33A72A25A112BUL)
+        Put16(_keyBuf, 192, 0xD6277127ED812D6DUL, 0x66819287B41B587AUL)
+        Put16(_keyBuf, 208, 0xCC3F0AFA464F4D78UL, 0x5CF82B48E30484CBUL)
+        Put16(_keyBuf, 224, 0x5DF6B46AB365FC42UL, 0x9E51262320CB3D14UL)
+        Put16(_keyBuf, 240, 0xF981ED6516004F1AUL, 0x64976608CF8C7BE3UL)
+        Put16(_keyBuf, 256, 0x2BC09DF914F21BF1UL, 0x566A16BF2C8585CDUL)
+        Put16(_keyBuf, 272, 0x78389AEB426A0234UL, 0x1883174E9456F8B6UL)
+        Put16(_keyBuf, 288, 0x82B5F396DD3DF3BEUL, 0x7F20773E7B19236BUL)
+        Put16(_keyBuf, 304, 0x2CD4727343577DE0UL, 0xF8D7694F173604F9UL)
+        Put16(_keyBuf, 320, 0xC090603745DEE60CUL, 0xD8748DAE9CA26D74UL)
+        Put16(_keyBuf, 336, 0x5D42BE06F5D9646EUL, 0x0210AC89B04C3B07UL)
+        Put16(_keyBuf, 352, 0x4D407E24C58A9882UL, 0x798EA4A782208D23UL)
+        Put16(_keyBuf, 368, 0xFA2771C9DFC64174UL, 0xA04DF69116DC468CUL)
+        Put16(_keyBuf, 384, 0x5F29633159710CD8UL, 0x6FC2B6327DFBE65DUL)
+        Put16(_keyBuf, 400, 0x53A67E15FCBB757CUL, 0x5DECF8F6171CECC7UL)
+        Put16(_keyBuf, 416, 0x6B19CBF37BF02B07UL, 0xA5D96C7954766C9DUL)
+        Put16(_keyBuf, 432, 0x1CA66E0EE9790CA8UL, 0x236AA3DF1B30319FUL)
+        Put16(_keyBuf, 448, 0xB1547BFE6ACB66AAUL, 0xDC65D0A29E4A9A07UL)
+        Put16(_keyBuf, 464, 0x216B818FDBC459FAUL, 0xDE22C0049CE3AA5BUL)
+        Put16(_keyBuf, 480, 0x3693E83DBD7AA19DUL, 0x0B76B10BC79DFDCFUL)
+        Put16(_keyBuf, 496, 0x98A806C2F82AA3A1UL, 0x83A0B72572A502E3UL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+
+    /// Registers Microsoft ECC Root Certificate Authority 2017 (DER SHA-256 prefix 358df39d764af9e1).
+    /// @returns True when registered in the trust store.
+    private func LoadMicrosoftEccRoot2017() bool {
+        Put16(_subjHash, 0, 0x2FBD83FE1738277AUL, 0x97FE7A51D3FB7079UL)
+        Put16(_subjHash, 16, 0x93FAA446DADC52FDUL, 0xF78CBFFB4E652F99UL)
+        Put16(_keyBuf, 0, 0x04D4BC3D02427541UL, 0x1323CD8004860251UL)
+        Put16(_keyBuf, 16, 0x2F6AA881620B65CCUL, 0xF6CA9D1E6F4A6651UL)
+        Put16(_keyBuf, 32, 0xA203D99D91FAB616UL, 0xB18C6EDE7CCDDB79UL)
+        Put16(_keyBuf, 48, 0xA62FCEBBCE712FE5UL, 0xA5AB28EC63046699UL)
+        Put16(_keyBuf, 64, 0xF8FAF2931005E181UL, 0x2842E3C668F4E61BUL)
+        Put16(_keyBuf, 80, 0x84604A89AFED790FUL, 0x3BCEF1F644F50178UL)
+        _keyBuf[96] = 0xC0U
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeEcdsaP384, 0U, _subjHash, _keyBuf, 97)
+    }
+
+    /// Registers Microsoft RSA Root Certificate Authority 2017 (DER SHA-256 prefix c741f70f4b2a8d88).
+    /// @returns True when registered in the trust store.
+    private func LoadMicrosoftRsaRoot2017() bool {
+        Put16(_subjHash, 0, 0xDC537D80C2F1DB57UL, 0x8CF69EDB0966634CUL)
+        Put16(_subjHash, 16, 0xB0729D3C3C90CE6AUL, 0x5FEE5C72BE048B71UL)
+        Put16(_keyBuf, 0, 0xCA5BBE94338C2995UL, 0x91160A95BD4762C1UL)
+        Put16(_keyBuf, 16, 0x89F39936DF4690C9UL, 0xA5ED786A6F479168UL)
+        Put16(_keyBuf, 32, 0xF8276750331DA1A6UL, 0xFBE0E543A3840257UL)
+        Put16(_keyBuf, 48, 0x015D9C4840825310UL, 0xBCBFC73B6890B682UL)
+        Put16(_keyBuf, 64, 0x2DE5F465D0CC6D19UL, 0xCC95F97BAC4A94ADUL)
+        Put16(_keyBuf, 80, 0x0EDE4B431D870792UL, 0x1390808364353904UL)
+        Put16(_keyBuf, 96, 0xFCE5E96CB3B61F50UL, 0x943865505C1746B9UL)
+        Put16(_keyBuf, 112, 0xB685B51CB517E8D6UL, 0x459DD8B226B0CAC4UL)
+        Put16(_keyBuf, 128, 0x704AAE60A4DDB3D9UL, 0xECFC3BD55772BC3FUL)
+        Put16(_keyBuf, 144, 0xC8C9B2DE4B6BF823UL, 0x6C03C005BD95C7CDUL)
+        Put16(_keyBuf, 160, 0x733B668064E31AACUL, 0x2EF94705F206B69BUL)
+        Put16(_keyBuf, 176, 0x73F578335BC7A1FBUL, 0x272AA1B49A918C91UL)
+        Put16(_keyBuf, 192, 0xD33A823E7640B4CDUL, 0x52615170283FC5C5UL)
+        Put16(_keyBuf, 208, 0x5AF2C98C49BB145BUL, 0x4DC8FF674D4C1296UL)
+        Put16(_keyBuf, 224, 0xADF5FE78A89787D7UL, 0xFD5E2080DCA14B22UL)
+        Put16(_keyBuf, 240, 0xFBD489ADBACE4797UL, 0x47557B8F45C86728UL)
+        Put16(_keyBuf, 256, 0x84951C6830EFEF49UL, 0xE0357B64E798B094UL)
+        Put16(_keyBuf, 272, 0xDA4D853B3E55C428UL, 0xAF57F39E13DB4627UL)
+        Put16(_keyBuf, 288, 0x9F1EA25E4483A4A5UL, 0xCAD513B34B3FC4E3UL)
+        Put16(_keyBuf, 304, 0xC2E68661A45230B9UL, 0x7A204F6F0F3853CBUL)
+        Put16(_keyBuf, 320, 0x330C132B8FD69ABDUL, 0x2AC82DB11C7D4B51UL)
+        Put16(_keyBuf, 336, 0xCA47D14827725D87UL, 0xEBD545E648659DAFUL)
+        Put16(_keyBuf, 352, 0x5290BA5BA2186557UL, 0x129F68B9D4156B94UL)
+        Put16(_keyBuf, 368, 0xC4692298F433E0EDUL, 0xF9518E4150C9344FUL)
+        Put16(_keyBuf, 384, 0x7690ACFC38C1D8E1UL, 0x7BB9E3E394E14669UL)
+        Put16(_keyBuf, 400, 0xCB0E0A506B13BAACUL, 0x0F375AB712B59081UL)
+        Put16(_keyBuf, 416, 0x1E56AE572286D9C9UL, 0xD2D1D751E3AB3BC6UL)
+        Put16(_keyBuf, 432, 0x55FD1E0ED3740AD1UL, 0xDAAAEA69B897288FUL)
+        Put16(_keyBuf, 448, 0x48C407F852433AF4UL, 0xCA55352CB0A66AC0UL)
+        Put16(_keyBuf, 464, 0x9CF9F281E1126AC0UL, 0x45D967B3CEFF23A2UL)
+        Put16(_keyBuf, 480, 0x890A54D414B92AA8UL, 0xD7ECF9ABCD255832UL)
+        Put16(_keyBuf, 496, 0x798F905B9839C408UL, 0x06C1AC7F0E3D00A5UL)
+        return X509WebPkiVerifier.AddRootCaAnchor(X509WebPkiVerifier.KeyTypeRsa, 65537U, _subjHash, _keyBuf, 512)
+    }
+}

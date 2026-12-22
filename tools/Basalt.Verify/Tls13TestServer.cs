@@ -534,9 +534,12 @@ namespace Basalt.Verify
             }
             else if (reqPath == "/v1/redir-ok")
             {
-                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: https://api.basalt.os:443/v1/redir-hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                string longSig = new string('a', 1100);
+                string padHeader = new string('p', 5800);
+                fullResp = Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 302 Found\r\nX-Basalt-Pad: {padHeader}\r\nLocation: https://api.basalt.os:443/v1/redir-hop2?sig={longSig}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
-            else if (reqPath == "/v1/redir-hop2")
+            else if (reqPath.StartsWith("/v1/redir-hop2", StringComparison.Ordinal))
             {
                 fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 301 Moved Permanently\r\nLocation: /v1/index.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }

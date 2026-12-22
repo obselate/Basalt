@@ -134,6 +134,8 @@ public shared class NetworkProgram {
             return
         }
         Ipv4Stack.Reset()
+        X509WebPkiVerifier.ResetTrustStore()
+        let _ = BuiltInWebPkiRoots.LoadIntoTrustStore()
         if _entropyReady {
             HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
         }
