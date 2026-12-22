@@ -45,7 +45,7 @@ namespace Basalt.Verify
                 Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img"),
                 isArm64: false);
             VerifyOneReleaseMediaPair(
-                Path.Combine(repoRoot, "artifacts", "basalt-base-arm64.iso"),
+                Path.Combine(repoRoot, "artifacts", "basalt-arm64-base.iso"),
                 Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img"),
                 isArm64: true);
         }
