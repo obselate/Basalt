@@ -235,17 +235,16 @@ public shared class ConsoleProgram {
         let parsed = ParsedCommandLine()
         let cmdResult = ConsoleTable()
 
-        log.PushLiteral("Basalt OS  |  Shippable Base Console (No Compositor)", 0xFF38BDF8U)
-        log.PushLiteral("Grammar: <noun> <verb> [target] [key:value ...] | where | sort | select | take", 0xFF94A3B8U)
-        log.PushLiteral("Nouns: system  service  task  device  volume  file  cap  pkg  net  install", 0xFF94A3B8U)
-        log.PushLiteral(
-            "Install optional desktop or foreign runtime packages into /pkgs using: pkg install",
-            0xFF94A3B8U
-        )
-        log.PushLiteral("", 0xFFE2E8F0U)
+        log.PushLiteral("Basalt OS Base Console (type 'system status' or 'pkg list')", 0xFF94A3B8U)
+        if bootInfoBase != 0UL && SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U {
+            log.PushLiteral(
+                "Notice: No hardware IOMMU active (RAMDisk mode, enable VT-d or AMD-Vi for PCIe I/O)",
+                0xFFFBBF24U
+            )
+        }
 
         if _hasGop {
-            RenderAndBlit(exec, log, bootInfoBase)
+            RenderAndBlit(exec, log)
         }
 
         SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
@@ -282,7 +281,7 @@ public shared class ConsoleProgram {
                 }
                 if dirty {
                     if _hasGop {
-                        RenderAndBlit(exec, log, bootInfoBase)
+                        RenderAndBlit(exec, log)
                     }
                     if _uartEchoActive {
                         FlushUartLogAndPrompt(ctx, exec, log)
@@ -331,7 +330,7 @@ public shared class ConsoleProgram {
             }
             if dirty {
                 if _hasGop {
-                    RenderAndBlit(exec, log, bootInfoBase)
+                    RenderAndBlit(exec, log)
                 }
                 if _uartEchoActive {
                     FlushUartLogAndPrompt(ctx, exec, log)
@@ -557,6 +556,7 @@ public shared class ConsoleProgram {
             _inputLen = 0
             _caret = 0
             _histCursor = -1
+            _scrollUp = 0
             dirty = true
             return
         }
@@ -628,6 +628,7 @@ public shared class ConsoleProgram {
                     i = i + 1
                 }
                 _caret = _inputLen
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -642,6 +643,7 @@ public shared class ConsoleProgram {
                 }
                 _inputLen = _inputLen - 1
                 _caret = _caret - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -655,6 +657,7 @@ public shared class ConsoleProgram {
                     i = i + 1
                 }
                 _inputLen = _inputLen - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -663,6 +666,7 @@ public shared class ConsoleProgram {
         if code == InputNetworkProtocol.KeyLeft {
             if _caret > 0 {
                 _caret = _caret - 1
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -670,17 +674,20 @@ public shared class ConsoleProgram {
         if code == InputNetworkProtocol.KeyRight {
             if _caret < _inputLen {
                 _caret = _caret + 1
+                _scrollUp = 0
                 dirty = true
             }
             return
         }
         if code == InputNetworkProtocol.KeyHome {
             _caret = 0
+            _scrollUp = 0
             dirty = true
             return
         }
         if code == InputNetworkProtocol.KeyEnd {
             _caret = _inputLen
+            _scrollUp = 0
             dirty = true
             return
         }
@@ -712,6 +719,7 @@ public shared class ConsoleProgram {
                 if _histCursor + 1 < avail {
                     _histCursor = _histCursor + 1
                     LoadHistoryOffset(_histCursor)
+                    _scrollUp = 0
                     dirty = true
                 }
             }
@@ -721,11 +729,13 @@ public shared class ConsoleProgram {
             if _histCursor > 0 {
                 _histCursor = _histCursor - 1
                 LoadHistoryOffset(_histCursor)
+                _scrollUp = 0
                 dirty = true
             } else if _histCursor == 0 {
                 _histCursor = -1
                 _inputLen = 0
                 _caret = 0
+                _scrollUp = 0
                 dirty = true
             }
             return
@@ -741,6 +751,7 @@ public shared class ConsoleProgram {
             _inputLen = _inputLen + 1
             _caret = _caret + 1
             _histCursor = -1
+            _scrollUp = 0
             dirty = true
         }
     }
@@ -784,18 +795,17 @@ public shared class ConsoleProgram {
         _caret = cLen
     }
 
-    /// Renders the header bar, scrollable log, and prompt into the shadow VMO and blits to the UEFI GOP framebuffer.
-    /// @param exec Active command executor supplying cwd and telemetry.
+    /// Renders the minimal `BASALT` header, scrollable log, and inline prompt immediately following output into the shadow VMO and blits to the UEFI GOP framebuffer.
+    /// @param exec Active command executor supplying cwd and prompt identity.
     /// @param log Console output line log.
-    /// @param bootInfoBase Mapped read-only BasaltBootInfo v1 address, or 0.
-    private func RenderAndBlit(exec CommandExecutor, log ConsoleLineLog, bootInfoBase uint64) void {
+    private func RenderAndBlit(exec CommandExecutor, log ConsoleLineLog) void {
         if _editor.IsOpen {
             _editor.RenderGop(ShadowFbBase, _fbW, _fbH, _scale)
             BlitShadowToGop()
             return
         }
 
-        let headerH = 34U * _scale
+        let headerH = 28U * _scale
         let padX = 12U * _scale
         let lineH = 20U * _scale
         let glyphW = DesktopFont.GlyphWidth * _scale
@@ -804,6 +814,37 @@ public shared class ConsoleProgram {
             maxCols
         } else {
             16
+        }
+
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, _fbH, 0xFF090F1AU)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, headerH, 0xFF0B1120U)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, headerH - _scale, _fbW, _scale, 0xFF334155U)
+
+        var hLen int32 = 0
+        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "BASALT")
+        let _ = DesktopFont.DrawBuf(
+            ShadowFbBase,
+            _fbW,
+            _fbH,
+            padX,
+            6U * _scale,
+            _hdrTmp,
+            0,
+            hLen,
+            _scale,
+            0xFF38BDF8U,
+            safeCols
+        )
+
+        let bodyTop = headerH + (8U * _scale)
+        let bodyH = if _fbH > bodyTop + (8U * _scale) {
+            _fbH - bodyTop - (8U * _scale)
+        } else {
+            lineH
+        }
+        var visLines = int32(bodyH / lineH)
+        if visLines < 1 {
+            visLines = 1
         }
 
         var prefixLen int32 = 0
@@ -817,82 +858,37 @@ public shared class ConsoleProgram {
         if promptRows > 4 {
             promptRows = 4
         }
-        let promptH = (16U * _scale) + (uint32(promptRows) * lineH)
-
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, _fbH, 0xFF090F1AU)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, headerH, 0xFF111827U)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, headerH - _scale, _fbW, _scale, 0xFF334155U)
-
-        var hLen int32 = 0
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "BASALT OS BASE")
-        if bootInfoBase != 0UL {
-            let cpus = SipAbi.ReadU32(bootInfoBase + 0x38UL)
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  CPUs: ")
-            TextBuf.AppendU64(_hdrTmp, ref hLen, 160, uint64(cpus))
-        }
-        if exec.CachedTotalFrames > 0UL {
-            let usedFrames = if exec.CachedTotalFrames >= exec.CachedFreeFrames {
-                exec.CachedTotalFrames - exec.CachedFreeFrames
-            } else {
-                0UL
-            }
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  Mem: ")
-            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, usedFrames * 4096UL)
-            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, " / ")
-            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, exec.CachedTotalFrames * 4096UL)
-        }
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  ")
-        TextBuf.AppendSlice(_hdrTmp, ref hLen, 160, exec.CurrentUser, 0, exec.CurrentUserLen)
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, " [")
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, KeyboardLayouts.GetName(exec.ActiveKeymap))
-        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "]")
-        let _ = DesktopFont.DrawBuf(
-            ShadowFbBase,
-            _fbW,
-            _fbH,
-            padX,
-            9U * _scale,
-            _hdrTmp,
-            0,
-            hLen,
-            _scale,
-            0xFF38BDF8U,
-            safeCols
-        )
-
-        let promptY = if _fbH > promptH {
-            _fbH - promptH
-        } else {
-            headerH
-        }
-        let logTop = headerH + (8U * _scale)
-        let logAreaH = if promptY > logTop + (4U * _scale) {
-            promptY - logTop - (4U * _scale)
-        } else {
-            lineH
-        }
-        let visLines = int32(logAreaH / lineH)
 
         let total = log.Count()
-        var endLine = total - _scrollUp
-        if endLine < 0 {
-            endLine = 0
-        }
-        var startLine = endLine - visLines
-        if startLine < 0 {
-            startLine = 0
-        }
-
         let oldestAbs = if log.TotalLines > ConsoleLineLog.MaxLines {
             log.TotalLines - ConsoleLineLog.MaxLines
         } else {
             0
         }
+
+        var endLine = total - _scrollUp
+        if endLine < 0 {
+            endLine = 0
+        }
+        let maxLogRows = if _scrollUp == 0 {
+            if visLines > promptRows {
+                visLines - promptRows
+            } else {
+                0
+            }
+        } else {
+            visLines
+        }
+        var startLine = endLine - maxLogRows
+        if startLine < 0 {
+            startLine = 0
+        }
+
         var row int32 = 0
         var idx = startLine
-        while idx < endLine && row < visLines {
+        while idx < endLine && row < maxLogRows {
             let slot = (oldestAbs + idx) % ConsoleLineLog.MaxLines
-            let py = logTop + (uint32(row) * lineH)
+            let py = bodyTop + (uint32(row) * lineH)
             let _ = DesktopFont.DrawBuf(
                 ShadowFbBase,
                 _fbW,
@@ -910,15 +906,17 @@ public shared class ConsoleProgram {
             row = row + 1
         }
 
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, promptH, 0xFF111827U)
-        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, _scale, 0xFF334155U)
+        if _scrollUp > 0 {
+            BlitShadowToGop()
+            return
+        }
 
         var fullLen = prefixLen
         TextBuf.AppendSlice(_promptTmp, ref fullLen, 640, _inputBuf, 0, _inputLen)
         let inputEndPos = fullLen
         TextBuf.AppendSlice(_promptTmp, ref fullLen, 640, _sugTmp, 0, sLen)
 
-        let promptBaseY = promptY + (8U * _scale)
+        let promptBaseY = bodyTop + (uint32(row) * lineH)
         var pRow int32 = 0
         while pRow < promptRows {
             let rowStart = pRow * safeCols

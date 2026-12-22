@@ -79,10 +79,39 @@ namespace Basalt.ImageBuilder
             IReadOnlyList<StagedFile> bootFiles,
             IReadOnlyList<StagedFile> basaltFiles)
         {
-            uint totalSectors = (uint)GptDiskFormatter.EspSectorCount;
-            uint sectorsPerFat = ComputeSectorsPerFat(totalSectors);
+            using var fs = new FileStream(diskImagePath, FileMode.Open, FileAccess.Write, FileShare.None);
+            WriteEspPartitionAt(
+                fs,
+                (long)(GptDiskFormatter.EspStartLba * BytesPerSector),
+                (uint)GptDiskFormatter.EspSectorCount,
+                SectorsPerCluster,
+                (uint)GptDiskFormatter.EspStartLba,
+                bootFiles,
+                basaltFiles);
+            fs.Flush(flushToDisk: false);
+        }
+
+        /// <summary>Formats a FAT32 EFI System Partition at <paramref name="partBase"/> inside an already-open stream and writes /EFI/BOOT and /EFI/BASALT files.</summary>
+        /// <param name="fs">Open writable destination stream.</param>
+        /// <param name="partBase">Byte offset of the first FAT32 sector within <paramref name="fs"/>.</param>
+        /// <param name="totalSectors">Total 512-byte sector count of the partition.</param>
+        /// <param name="sectorsPerCluster">FAT32 sectors per cluster.</param>
+        /// <param name="hiddenSectors">Hidden sector count written into the BPB (partition starting LBA).</param>
+        /// <param name="bootFiles">Files to write under /EFI/BOOT.</param>
+        /// <param name="basaltFiles">Files to write under /EFI/BASALT.</param>
+        internal static void WriteEspPartitionAt(
+            FileStream fs,
+            long partBase,
+            uint totalSectors,
+            uint sectorsPerCluster,
+            uint hiddenSectors,
+            IReadOnlyList<StagedFile> bootFiles,
+            IReadOnlyList<StagedFile> basaltFiles)
+        {
+            uint bytesPerCluster = BytesPerSector * sectorsPerCluster;
+            uint sectorsPerFat = ComputeSectorsPerFat(totalSectors, sectorsPerCluster);
             uint dataStartSector = ReservedSectorCount + (FatCount * sectorsPerFat);
-            uint clusterCount = (totalSectors - dataStartSector) / SectorsPerCluster;
+            uint clusterCount = (totalSectors - dataStartSector) / sectorsPerCluster;
             if (clusterCount < 65525u)
             {
                 throw new InvalidOperationException($"FAT32 requires >= 65525 clusters, got {clusterCount}");
@@ -101,7 +130,7 @@ namespace Basalt.ImageBuilder
                 {
                     return 0u;
                 }
-                uint count = (uint)((payload.Length + (int)BytesPerCluster - 1) / (int)BytesPerCluster);
+                uint count = (uint)((payload.Length + (int)bytesPerCluster - 1) / (int)bytesPerCluster);
                 if (nextCluster + count > clusterCount + 2u)
                 {
                     throw new InvalidOperationException("FAT32 ESP partition out of data clusters");
@@ -111,9 +140,9 @@ namespace Basalt.ImageBuilder
                 {
                     uint cl = first + i;
                     fat[cl] = (i + 1u < count) ? (cl + 1u) : FatEoc;
-                    byte[] block = new byte[BytesPerCluster];
-                    int srcOff = (int)(i * BytesPerCluster);
-                    int copyLen = Math.Min((int)BytesPerCluster, payload.Length - srcOff);
+                    byte[] block = new byte[bytesPerCluster];
+                    int srcOff = (int)(i * bytesPerCluster);
+                    int copyLen = Math.Min((int)bytesPerCluster, payload.Length - srcOff);
                     Buffer.BlockCopy(payload, srcOff, block, 0, copyLen);
                     clusterPayloads[cl] = block;
                 }
@@ -167,19 +196,16 @@ namespace Basalt.ImageBuilder
                 AppendDirectoryEntry(basaltEntries, basaltFiles[i].FileName, AttrArchive, firstCl, (uint)content.Length, basaltShortNames);
             }
 
-            WriteDirectoryClusters(rootCluster, rootEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount);
-            WriteDirectoryClusters(efiCluster, efiEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount);
-            WriteDirectoryClusters(bootCluster, bootEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount);
-            WriteDirectoryClusters(basaltCluster, basaltEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount);
+            WriteDirectoryClusters(rootCluster, rootEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount, bytesPerCluster);
+            WriteDirectoryClusters(efiCluster, efiEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount, bytesPerCluster);
+            WriteDirectoryClusters(bootCluster, bootEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount, bytesPerCluster);
+            WriteDirectoryClusters(basaltCluster, basaltEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount, bytesPerCluster);
 
             uint allocatedClusters = nextCluster - RootCluster;
             uint freeClusters = clusterCount - allocatedClusters;
-            byte[] bootSector = BuildBootSector(totalSectors, sectorsPerFat);
+            byte[] bootSector = BuildBootSector(totalSectors, sectorsPerFat, sectorsPerCluster, hiddenSectors);
             byte[] fsInfoSector = BuildFsInfoSector(freeClusters, nextCluster);
             byte[] fatBytes = BuildFatBytes(fat, sectorsPerFat);
-
-            long partBase = (long)(GptDiskFormatter.EspStartLba * BytesPerSector);
-            using var fs = new FileStream(diskImagePath, FileMode.Open, FileAccess.Write, FileShare.None);
 
             WriteAt(fs, partBase + (0L * BytesPerSector), bootSector);
             WriteAt(fs, partBase + (1L * BytesPerSector), fsInfoSector);
@@ -194,23 +220,22 @@ namespace Basalt.ImageBuilder
             long dataBase = partBase + ((long)dataStartSector * BytesPerSector);
             foreach (KeyValuePair<uint, byte[]> kv in clusterPayloads)
             {
-                long offset = dataBase + ((long)(kv.Key - RootCluster) * BytesPerCluster);
+                long offset = dataBase + ((long)(kv.Key - RootCluster) * bytesPerCluster);
                 WriteAt(fs, offset, kv.Value);
             }
-
-            fs.Flush(flushToDisk: false);
         }
 
         /// <summary>Computes the FAT32 FAT size in sectors via fixed-point iteration.</summary>
         /// <param name="totalSectors">Total sector count of the partition.</param>
+        /// <param name="sectorsPerCluster">FAT32 sectors per cluster.</param>
         /// <returns>Exact sector count of each FAT table.</returns>
-        private static uint ComputeSectorsPerFat(uint totalSectors)
+        private static uint ComputeSectorsPerFat(uint totalSectors, uint sectorsPerCluster)
         {
             uint fatSize = 0u;
             for (int iter = 0; iter < 8; iter++)
             {
                 uint dataSectors = totalSectors - ReservedSectorCount - (FatCount * fatSize);
-                uint clusters = dataSectors / SectorsPerCluster;
+                uint clusters = dataSectors / sectorsPerCluster;
                 uint bytesNeeded = (clusters + 2u) * 4u;
                 uint nextFatSize = (bytesNeeded + BytesPerSector - 1u) / BytesPerSector;
                 if (nextFatSize == fatSize)
@@ -229,21 +254,23 @@ namespace Basalt.ImageBuilder
         /// <param name="clusterPayloads">Cluster payload map.</param>
         /// <param name="nextCluster">Next free cluster cursor.</param>
         /// <param name="clusterCount">Total addressable data cluster count.</param>
+        /// <param name="bytesPerCluster">Byte length of one FAT32 cluster.</param>
         private static void WriteDirectoryClusters(
             uint firstCluster,
             byte[] dirBytes,
             uint[] fat,
             Dictionary<uint, byte[]> clusterPayloads,
             ref uint nextCluster,
-            uint clusterCount)
+            uint clusterCount,
+            uint bytesPerCluster)
         {
-            int chunks = Math.Max(1, (dirBytes.Length + (int)BytesPerCluster - 1) / (int)BytesPerCluster);
+            int chunks = Math.Max(1, (dirBytes.Length + (int)bytesPerCluster - 1) / (int)bytesPerCluster);
             uint current = firstCluster;
             for (int i = 0; i < chunks; i++)
             {
-                byte[] block = new byte[BytesPerCluster];
-                int srcOff = i * (int)BytesPerCluster;
-                int copyLen = Math.Min((int)BytesPerCluster, Math.Max(0, dirBytes.Length - srcOff));
+                byte[] block = new byte[bytesPerCluster];
+                int srcOff = i * (int)bytesPerCluster;
+                int copyLen = Math.Min((int)bytesPerCluster, Math.Max(0, dirBytes.Length - srcOff));
                 if (copyLen > 0)
                 {
                     Buffer.BlockCopy(dirBytes, srcOff, block, 0, copyLen);
@@ -506,8 +533,10 @@ namespace Basalt.ImageBuilder
         /// <summary>Constructs the 512-byte FAT32 Volume Boot Record with BPB and EBPB fields.</summary>
         /// <param name="totalSectors">Total partition sector count.</param>
         /// <param name="sectorsPerFat">Sector count per FAT copy.</param>
+        /// <param name="sectorsPerCluster">FAT32 sectors per cluster.</param>
+        /// <param name="hiddenSectors">Partition starting LBA written to BPB hidden sectors.</param>
         /// <returns>The 512-byte boot sector.</returns>
-        private static byte[] BuildBootSector(uint totalSectors, uint sectorsPerFat)
+        private static byte[] BuildBootSector(uint totalSectors, uint sectorsPerFat, uint sectorsPerCluster, uint hiddenSectors)
         {
             byte[] sec = new byte[BytesPerSector];
             sec[0] = 0xEB;
@@ -515,7 +544,7 @@ namespace Basalt.ImageBuilder
             sec[2] = 0x90;
             Encoding.ASCII.GetBytes("BASALT  ").CopyTo(sec, 3);
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(11, 2), (ushort)BytesPerSector);
-            sec[13] = (byte)SectorsPerCluster;
+            sec[13] = (byte)sectorsPerCluster;
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(14, 2), (ushort)ReservedSectorCount);
             sec[16] = (byte)FatCount;
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(17, 2), 0);
@@ -524,7 +553,7 @@ namespace Basalt.ImageBuilder
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(22, 2), 0);
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(24, 2), 32);
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(26, 2), 64);
-            BinaryPrimitives.WriteUInt32LittleEndian(sec.AsSpan(28, 4), (uint)GptDiskFormatter.EspStartLba);
+            BinaryPrimitives.WriteUInt32LittleEndian(sec.AsSpan(28, 4), hiddenSectors);
             BinaryPrimitives.WriteUInt32LittleEndian(sec.AsSpan(32, 4), totalSectors);
             BinaryPrimitives.WriteUInt32LittleEndian(sec.AsSpan(36, 4), sectorsPerFat);
             BinaryPrimitives.WriteUInt16LittleEndian(sec.AsSpan(40, 2), 0);

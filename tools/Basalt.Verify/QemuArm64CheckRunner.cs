@@ -449,6 +449,7 @@ namespace Basalt.Verify
             RunArm64BaseSataAhciCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64UsbInstallerCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseHwCheckReadOnlyCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+            RunArm64BaseIsoCdromCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw);
 
             if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
             {
@@ -497,6 +498,82 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
                 Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS headless (gop=0) ok (images=7, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Boots ARM64 artifacts/basalt-arm64-base.iso strictly as a read-only optical CD-ROM via virtio-scsi behind SMMUv3 and verifies [PASS] BOOT_READY.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        private static void RunArm64BaseIsoCdromCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base.iso");
+            if (!File.Exists(baseIso))
+            {
+                throw new InvalidOperationException($"Missing ARM64 hybrid UEFI ISO image: {baseIso}");
+            }
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-iso-cdrom.log");
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+
+            var args = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "virt,gic-version=3,its=on,iommu=smmuv3",
+                "-cpu", "max",
+                "-smp", "4",
+                "-m", "512M"
+            };
+            if (isPflashRaw)
+            {
+                args.AddRange(["-drive", $"if=pflash,format=raw,readonly=on,file={firmwarePath}"]);
+            }
+            else
+            {
+                args.AddRange(["-bios", firmwarePath]);
+            }
+            args.AddRange([
+                "-device", "virtio-scsi-pci,id=scsi0",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=1",
+                "-serial", $"file:{serialLog}"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) for Shippable Base OS hybrid ISO CD-ROM boot...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(5000);
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonArm64EarlyBootEvents(events, "arm64-base-iso-cdrom");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS ISO CD-ROM expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS hybrid ISO CD-ROM ok (images=7, delta=0)");
             }
             finally
             {
