@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1080 640" width="1080" height="640" role="img" aria-labelledby="title desc">
+  <title id="title">How Basalt reads a file</title>
+  <desc id="desc">The application requests a file through a directory handle. The filesystem asks a storage driver for blocks. The kernel checks rights and maps shared buffers. The IOMMU restricts where the device can write.</desc>
+  <defs>
+    <linearGradient id="stone" x2="0.8" y2="1">
+      <stop stop-color="#2b3038"/><stop offset="1" stop-color="#101216"/>
+    </linearGradient>
+    <linearGradient id="silver" x2="0.2" y2="1">
+      <stop stop-color="#faf9f5"/><stop offset="1" stop-color="#a0aebc"/>
+    </linearGradient>
+    <linearGradient id="slate" x2="0.2" y2="1">
+      <stop stop-color="#8292a5"/><stop offset="1" stop-color="#354353"/>
+    </linearGradient>
+    <linearGradient id="copper" x2="0.8" y2="1">
+      <stop stop-color="#ffdc9f"/><stop offset="0.55" stop-color="#ff9d55"/><stop offset="1" stop-color="#df5428"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fa7337" stop-opacity=".56"/><stop offset="1" stop-color="#ff6e30" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.1" fill="#8995a0" opacity=".22"/>
+    </pattern>
+    <path id="face" d="M-176 0 0-64 176 0 0 64Z"/>
+    <path id="left" d="M-176 0 0 64V84L-176 20Z"/>
+    <path id="right" d="M176 0 0 64V84L176 20Z"/>
+    <g id="tile">
+      <use xlink:href="#left" fill="#475462"/>
+      <use xlink:href="#right" fill="#1d2631"/>
+      <use xlink:href="#face" stroke="#bfccda" stroke-width="2.5"/>
+    </g>
+    <g id="contacts" fill="#edab70">
+      <rect width="6" height="9"/><rect x="10" width="6" height="9"/><rect x="20" width="6" height="9"/><rect x="30" width="6" height="9"/><rect x="40" width="6" height="9"/><rect x="50" width="6" height="9"/>
+    </g>
+    <g id="lead" stroke="currentColor">
+      <path d="M0 0H62l20-20h36" fill="none" stroke-width="2"/>
+      <circle r="5" fill="currentColor"/><circle cx="118" cy="-20" r="4" fill="currentColor"/>
+    </g>
+  </defs>
+  <rect width="1080" height="640" rx="24" fill="#13161b"/>
+  <rect width="480" height="640" rx="24" fill="url(#stone)"/>
+  <rect width="480" height="640" rx="24" fill="url(#grid)"/>
+  <g transform="translate(240 0)" stroke-linejoin="round">
+    <path d="M-176 155V536M176 155V536M0 188V577" stroke="#82909e" stroke-dasharray="5 7" stroke-width="1.5"/>
+    <g transform="translate(0 529) scale(1 .83)">
+      <use xlink:href="#left" fill="#303a47" stroke="#657483"/>
+      <use xlink:href="#right" fill="#141b23" stroke="#657483"/>
+      <use xlink:href="#face" fill="url(#stone)" stroke="#a0aebb" stroke-width="2"/>
+      <g transform="matrix(1 .364 -1 .364 0 0)">
+        <path d="M-86-57H-44L-30-43V-28M-86-39H-55L-40-24M-86-21H-58L-37 0M-86 40H-49L-23 14M86-40H53L32-19M86-20H59L39 0M86 21H60L39 0M86 40H53L32 19M-16 85V39M0 85V39M16 85V39M-16-85V-39M0-85V-39M16-85V-39" fill="none" stroke="#9baabd" stroke-width="2"/>
+        <rect x="-44" y="-44" width="88" height="88" rx="8" fill="#151a20" stroke="#acb8c3" stroke-width="2"/>
+        <rect x="-33" y="-33" width="66" height="66" rx="4" fill="url(#slate)" stroke="#b1bcca" stroke-width="2"/>
+        <path d="M-68 51H-35V69H-68ZM35-69H68V-51H35Z" fill="#0f1217" stroke="#8794a0" stroke-width="2"/>
+      </g>
+      <use xlink:href="#contacts" transform="translate(-157 13) skewY(20)"/>
+      <use xlink:href="#contacts" transform="translate(-78 42) skewY(20)"/>
+    </g>
+    <ellipse cx="0" cy="416" rx="240" ry="105" fill="url(#glow)"/>
+    <g transform="translate(0 400) scale(1 .83)">
+      <use xlink:href="#left" fill="#b1411b" stroke="#ff9560"/>
+      <use xlink:href="#right" fill="#812d18" stroke="#ff9560"/>
+      <use xlink:href="#face" fill="url(#copper)" stroke="#ffddaa" stroke-width="2"/>
+      <use xlink:href="#face" transform="scale(.88)" fill="none" stroke="#ffedae" stroke-width="1.5"/>
+      <g transform="matrix(1 .364 -1 .364 0 0)">
+        <path fill="#702713" d="M0-51Q23-36 45-36V-5Q45 32 0 56Q-45 32-45-5V-36Q-23-36 0-51Z"/>
+        <path stroke="#ffc37d" stroke-width="10" fill="none" d="M-23-2-6 15 24-15"/>
+      </g>
+    </g>
+    <g transform="translate(0 272) scale(1 .83)">
+      <use xlink:href="#tile" transform="translate(0 -34) scale(.47 .47)" fill="url(#slate)"/>
+      <use xlink:href="#tile" transform="translate(-93 0) scale(.47 .47)" fill="url(#silver)"/>
+      <use xlink:href="#tile" transform="translate(93 0) scale(.47 .47)" fill="url(#silver)"/>
+      <use xlink:href="#tile" transform="translate(0 34) scale(.47 .47)" fill="url(#slate)"/>
+      <g fill="#344151">
+        <path transform="matrix(1 .364 -1 .364 -93 0)" d="M-23-18H-6L0-12H23V17H-23Z"/>
+        <g transform="matrix(1 .364 -1 .364 93 0)">
+          <rect x="-22" y="-19" width="44" height="38" rx="6"/>
+          <path stroke="#bcc9d5" stroke-width="4" d="M-15 9H15M-15-9H15M-15 0H15"/>
+        </g>
+      </g>
+    </g>
+    <g transform="translate(0 143) scale(1 .83)">
+      <use xlink:href="#left" fill="#7b8998"/>
+      <use xlink:href="#right" fill="#434f5d"/>
+      <use xlink:href="#face" fill="url(#silver)" stroke="#f5f7fa" stroke-width="2"/>
+      <g transform="matrix(1 .364 -1 .364 0 0)">
+        <path fill="#273340" d="M-52-37H52V37H-52Z"/>
+        <path stroke="#eaeff2" stroke-width="7" fill="none" d="M-33-19-13 0-33 19M-3 17H27"/>
+      </g>
+    </g>
+    <g color="#8593a3">
+      <use xlink:href="#lead" x="177" y="143"/>
+      <use xlink:href="#lead" x="177" y="272"/>
+      <use xlink:href="#lead" x="177" y="400" color="#ffa262"/>
+      <use xlink:href="#lead" x="177" y="529"/>
+    </g>
+  </g>
+  <g transform="translate(38 26) scale(.052)">
+    <g transform="translate(0 724) scale(1 -1)" fill="#fff" fill-rule="evenodd">
+    <path transform="translate(0 0)" d="M0 0V704H290C432 704 501 640 501 521C501 449 467 398 411 373C488 349 527 293 527 202C527 72 450 0 300 0ZM140 590V420H278C336 420 360 447 360 506C360 565 335 590 277 590ZM140 312V114H290C357 114 386 143 386 213C386 282 357 312 290 312Z"/>
+    <path transform="translate(576 0)" d="M370 484H506V0H370V57C337 14 289 -10 226 -10C76 -10 0 78 0 242C0 406 76 494 226 494C289 494 337 470 370 427ZM258 369C176 369 139 329 139 242C139 155 176 115 258 115C339 115 377 155 377 242C377 329 339 369 258 369Z"/>
+    <path transform="translate(1107 0)" d="M226 -12Q184 -12 144 -1Q104 10 70.5 30Q37 50 13 78L93 159Q118 132 150.5 117.5Q183 103 223 103Q254 103 270 112Q286 121 286 138Q286 158 268.5 168Q251 178 223.5 186Q196 194 165.5 203Q135 212 107 228Q79 244 61.5 271.5Q44 299 44 343Q44 390 67.5 424Q91 458 133 477Q175 496 233 496Q293 496 343 475Q393 454 424 412L344 331Q322 357 294 369Q266 381 235 381Q207 381 192 372.5Q177 364 177 349Q177 331 194.5 321.5Q212 312 239.5 304.5Q267 297 297.5 287.5Q328 278 355.5 261Q383 244 400.5 216Q418 188 418 143Q418 72 366 30Q314 -12 226 -12Z"/>
+    <path transform="translate(1581 0)" d="M370 484H506V0H370V57C337 14 289 -10 226 -10C76 -10 0 78 0 242C0 406 76 494 226 494C289 494 337 470 370 427ZM258 369C176 369 139 329 139 242C139 155 176 115 258 115C339 115 377 155 377 242C377 329 339 369 258 369Z"/>
+    <path transform="translate(2171 0)" d="M0 0V660L137 724V0Z"/>
+    <path transform="translate(2346 0)" d="M0 365V484H112V620L249 684V484H361V365H249V0H112V365Z"/>
+  </g>
+  </g>
+  <g font-family="Arial, sans-serif" fill="#f5f6f7">
+    <text x="561" y="58" font-size="17" letter-spacing="3" font-weight="bold" fill="#ffad71">READING A FILE</text>
+    <g font-size="30" font-weight="bold">
+      <text x="561" y="133">Application</text>
+      <text x="561" y="262">User-space services</text>
+      <text x="561" y="390" fill="#ffad71">Microkernel</text>
+      <text x="561" y="519">Hardware</text>
+    </g>
+    <g font-size="23" fill="#c8d0db">
+      <text x="561" y="169">The shell asks to open a file through</text>
+      <text x="561" y="199">a handle to a directory.</text>
+      <text x="561" y="298">The filesystem asks a storage driver</text>
+      <text x="561" y="328">to read the blocks it needs.</text>
+      <text x="561" y="426">The kernel checks access rights and</text>
+      <text x="561" y="456">maps shared buffers into memory.</text>
+      <text x="561" y="555">The IOMMU restricts the device to</text>
+      <text x="561" y="585">memory set aside for the transfer.</text>
+    </g>
+  </g>
+</svg>

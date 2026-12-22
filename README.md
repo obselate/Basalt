@@ -1,28 +1,44 @@
-# Basalt
+<h1 align="center">
+  <img src="assets/basalt.svg" width="72" height="72" alt="">
+  <br>
+  Basalt
+</h1>
 
-Basalt is a microkernel operating system for x86_64 and ARM64. It boots through UEFI to a text console. The kernel is written in C# and the system services in G#. Both compile to native code with .NET 11 NativeAOT.
+<p align="center">
+  A microkernel operating system for x86_64 and ARM64
+</p>
+
+<p align="center">
+  <strong><a href="docs/try-basalt.md">Try Basalt in QEMU</a></strong>
+  ·
+  <a href="docs/release-status.md">Tested platforms</a>
+  ·
+  <a href="docs/README.md">Documentation</a>
+</p>
+
+Basalt boots through UEFI to a text console. The kernel is written in C# and the seven system services in [G#](https://github.com/davidobando/gsharp). Both compile to native code with .NET 11 NativeAOT.
 
 > [!WARNING]
-> **Pre-release.** Try Basalt in a disposable VM. The images use development keys. Keep them off physical disks and production networks, and leave your firmware keys unchanged.
+> **Pre-release.** The default images use development keys. Run them in a disposable VM with no physical disks or production networks attached. Leave your firmware keys unchanged.
 
-[Build and run in QEMU](docs/verification.md) · [Tested platforms](docs/release-status.md) · [Documentation](docs/README.md)
+## Development status
 
-## What works today
+| Area | What works today | Still in development |
+| --- | --- | --- |
+| Boot and console | **QEMU** boots x86_64 and ARM64 to a shell with file, service and package commands. | More firmware and hardware testing |
+| Storage and devices | **QEMU** tests cover NVMe, SATA, USB input, wired networking and installation on a virtual disk. | Device coverage on physical machines |
+| Other platforms | **Limited testing** confirmed a working VirtualBox session and a boot on one Intel Surface Pro 9. | VirtualBox device checks and physical AMD and ARM64 testing |
+| Updates | **Local server** tests cover OS upgrades on both architectures. Unconfirmed boots roll back automatically. | Public package and update servers, release certificates and recovery tests |
+| Signing | **Implemented** with external keys. Release builds reject development keys. | Production key provisioning |
 
-The Base OS boots in QEMU on both architectures. Tests cover persistent files on NVMe and SATA, USB input, wired networking and installation on a virtual disk. VirtualBox has also worked in limited testing.
+See the [v1.0 roadmap](docs/roadmap.md) for the remaining release work.
 
-The [seven system services](docs/architecture.md#system-services) run outside the kernel. An application uses handles to access resources, so a service can give it access to a single directory or a shared memory buffer.
+## How Basalt works
 
-## Still in development
+![An application requests a file. User-space services fetch the data while the kernel checks access and the IOMMU restricts device memory.](docs/images/basalt-architecture.svg)
 
-Production signing, public updates and recovery after interrupted upgrades are [open work for v1.0](docs/roadmap.md). Optional packages, including the graphical desktop, are experimental and excluded from the Base OS image.
+[Follow a file read](docs/architecture.md#reading-a-file) or [see what each service does](docs/architecture.md#system-services).
 
-## Check the source tree
+## Building and testing
 
-On Linux x64 with Bash, Python 3 and the [.NET SDK](global.json), run the inventory check from the repository root.
-
-```sh
-bash scripts/verify.sh catalog
-```
-
-This checks the [Base OS inventory](docs/base-os-catalog.json) against the source. The [full build](docs/verification.md#build-both-images-and-run-the-suite) also runs 25 host test suites, checks documentation across 39 assemblies and boots the images in QEMU.
+The [build and test guide](docs/verification.md) covers the [Base OS inventory](docs/base-os-catalog.json), 25 host test suites, documentation checks across 39 assemblies and live QEMU tests on both architectures.
