@@ -215,6 +215,10 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("version", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             n = MatchLiteralPrefix("audit", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n

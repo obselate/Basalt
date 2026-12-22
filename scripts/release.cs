@@ -92,11 +92,14 @@ static partial class ReleaseScript
         EnsureCleanWorktree(repoRoot, opts.AllowDirty);
 
         string unsignedDir = Path.Combine(outRoot, $"unsigned-v{version}");
+        string shortCommit = CaptureGitOutput(repoRoot, ["rev-parse", "--short=12", "HEAD"]);
         RunChecked(
             "dotnet",
             ["run", "--project", "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj", "-c", "Release", "--",
              "--arch", arch, "--base-only", "--unsigned-only",
              "--release-anchors-dir", fullAnchorsDir,
+             "--os-version", version,
+             "--os-commit", shortCommit,
              "--out-dir", unsignedDir],
             repoRoot);
 
@@ -134,6 +137,7 @@ static partial class ReleaseScript
         }
 
         string commitSha = CaptureGitOutput(repoRoot, ["rev-parse", "HEAD"]);
+        string shortCommit = CaptureGitOutput(repoRoot, ["rev-parse", "--short=12", "HEAD"]);
         string buildTmpDir = Path.Combine(outRoot, $"build-tmp-v{version}");
         string releaseDir = Path.Combine(outRoot, $"release-v{version}");
 
@@ -150,6 +154,8 @@ static partial class ReleaseScript
                 ["run", "--project", "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj", "-c", "Release", "--",
                  "--arch", arch, "--base-only", "--release-signing",
                  "--release-keys-dir", keysDir,
+                 "--os-version", version,
+                 "--os-commit", shortCommit,
                  "--out-dir", buildTmpDir],
                 repoRoot);
 

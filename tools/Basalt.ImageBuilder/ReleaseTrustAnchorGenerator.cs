@@ -338,6 +338,32 @@ namespace Basalt.ImageBuilder
             }
         }
 
+        /// <summary>Emits a generated `BaseBuildInfo.g.gs` file stamping validated version and commit literals into `Basalt.BaseInternal`.</summary>
+        /// <param name="outDir">Intermediate generated-source output directory.</param>
+        /// <param name="osVersion">Validated Base OS release version string.</param>
+        /// <param name="osCommit">Validated short build commit identifier.</param>
+        /// <returns>Absolute path to the generated `BaseBuildInfo.g.gs` file.</returns>
+        internal static string WriteGeneratedBuildInfoSource(string outDir, string osVersion, string osCommit)
+        {
+            Directory.CreateDirectory(outDir);
+            string gsPath = Path.Combine(outDir, "BaseBuildInfo.g.gs");
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("package Basalt.Sip.Common");
+            sb.AppendLine();
+            sb.AppendLine("/// Provides the build-time Base OS release version and commit identity stamped into Base OS images.");
+            sb.AppendLine("public shared class BaseBuildInfo {");
+            sb.AppendLine("    /// Returns the Base OS release version string (1..32 ASCII semver characters).");
+            sb.AppendLine("    /// @returns ASCII release version literal.");
+            sb.Append("    public func GetOsVersion() string -> \"").Append(osVersion).AppendLine("\"");
+            sb.AppendLine();
+            sb.AppendLine("    /// Returns the short build commit identifier, or dev when unspecified.");
+            sb.AppendLine("    /// @returns ASCII commit identifier literal.");
+            sb.Append("    public func GetOsCommit() string -> \"").Append(osCommit).AppendLine("\"");
+            sb.AppendLine("}");
+            File.WriteAllText(gsPath, sb.ToString(), new UTF8Encoding(false));
+            return gsPath;
+        }
+
         /// <summary>Computes the lowercase hexadecimal SHA-256 digest of <paramref name="data"/>.</summary>
         /// <param name="data">Input bytes.</param>
         /// <returns>64-character lowercase hex digest.</returns>

@@ -25,6 +25,8 @@ namespace Basalt.ImageBuilder
         /// <param name="keygenReleaseKeysDir">Optional external directory path where a new release key set and public anchors are generated.</param>
         /// <param name="releaseAnchorsDir">Optional directory path holding public-only release anchors (`db.modulus.bin` and `tier1-root.anchor.bin`).</param>
         /// <param name="customArtifactsDir">Optional alternate artifacts output root directory.</param>
+        /// <param name="osVersion">Optional Base OS release version stamped into BOOT.CFG, OTA manifests, and BaseBuildInfo.</param>
+        /// <param name="osCommit">Optional short build commit identifier stamped into BaseBuildInfo.</param>
         internal ImageBuilderOptions(
             string bootCfgText,
             bool repackCfgOnly,
@@ -40,7 +42,9 @@ namespace Basalt.ImageBuilder
             bool unsignedOnly = false,
             string? keygenReleaseKeysDir = null,
             string? releaseAnchorsDir = null,
-            string? customArtifactsDir = null)
+            string? customArtifactsDir = null,
+            string? osVersion = null,
+            string? osCommit = null)
         {
             BootCfgText = bootCfgText;
             RepackCfgOnly = repackCfgOnly;
@@ -57,6 +61,8 @@ namespace Basalt.ImageBuilder
             KeygenReleaseKeysDir = keygenReleaseKeysDir;
             ReleaseAnchorsDir = releaseAnchorsDir;
             CustomArtifactsDir = customArtifactsDir;
+            OsVersion = osVersion;
+            OsCommit = osCommit;
         }
 
         /// <summary>Gets the ASCII configuration text placed in \EFI\BASALT\BOOT.CFG.</summary>
@@ -104,6 +110,12 @@ namespace Basalt.ImageBuilder
         /// <summary>Gets an optional alternate artifacts output directory path.</summary>
         internal string? CustomArtifactsDir { get; }
 
+        /// <summary>Gets an optional Base OS release version stamped into BOOT.CFG, OTA manifests, and BaseBuildInfo.</summary>
+        internal string? OsVersion { get; }
+
+        /// <summary>Gets an optional short build commit identifier stamped into BaseBuildInfo.</summary>
+        internal string? OsCommit { get; }
+
         /// <summary>Parses command-line arguments into an <see cref="ImageBuilderOptions"/> instance.</summary>
         /// <param name="args">Command-line argument vector.</param>
         /// <param name="options">Receives the parsed options when parsing succeeds.</param>
@@ -126,6 +138,8 @@ namespace Basalt.ImageBuilder
             string? keygenReleaseKeysDir = null;
             string? releaseAnchorsDir = null;
             string? customArtifactsDir = null;
+            string? osVersion = null;
+            string? osCommit = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -196,6 +210,14 @@ namespace Basalt.ImageBuilder
                 {
                     customArtifactsDir = args[++i];
                 }
+                else if (args[i] == "--os-version" && i + 1 < args.Length)
+                {
+                    osVersion = args[++i];
+                }
+                else if (args[i] == "--os-commit" && i + 1 < args.Length)
+                {
+                    osCommit = args[++i];
+                }
                 else
                 {
                     options = null;
@@ -230,6 +252,18 @@ namespace Basalt.ImageBuilder
             {
                 releaseKeysDir = Environment.GetEnvironmentVariable("BASALT_RELEASE_KEYS_DIR");
             }
+            if (osVersion != null && !IsValidOsVersion(osVersion))
+            {
+                options = null;
+                error = $"Invalid --os-version value: {osVersion} (expected 1..32 ASCII digits, letters, dots, or hyphens)";
+                return false;
+            }
+            if (osCommit != null && !IsValidOsCommit(osCommit))
+            {
+                options = null;
+                error = $"Invalid --os-commit value: {osCommit} (expected 1..40 ASCII digits, letters, dots, underscores, or hyphens)";
+                return false;
+            }
             if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
             {
                 options = null;
@@ -255,8 +289,61 @@ namespace Basalt.ImageBuilder
                 unsignedOnly,
                 keygenReleaseKeysDir,
                 releaseAnchorsDir,
-                customArtifactsDir);
+                customArtifactsDir,
+                osVersion,
+                osCommit);
             error = null;
+            return true;
+        }
+
+        /// <summary>Validates that an OS version literal contains 1..32 ASCII digits, letters, dots, or hyphens.</summary>
+        /// <param name="value">Candidate version string.</param>
+        /// <returns>True when syntactically valid for BOOT.CFG manifests and BaseBuildInfo.</returns>
+        private static bool IsValidOsVersion(string value)
+        {
+            if (value.Length == 0 || value.Length > 32)
+            {
+                return false;
+            }
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          c == '.' ||
+                          c == '-';
+                if (!ok)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Validates that an OS commit literal contains 1..40 ASCII digits, letters, dots, underscores, or hyphens.</summary>
+        /// <param name="value">Candidate commit identifier string.</param>
+        /// <returns>True when syntactically valid for BaseBuildInfo.</returns>
+        private static bool IsValidOsCommit(string value)
+        {
+            if (value.Length == 0 || value.Length > 40)
+            {
+                return false;
+            }
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          c == '.' ||
+                          c == '_' ||
+                          c == '-';
+                if (!ok)
+                {
+                    return false;
+                }
+            }
             return true;
         }
     }

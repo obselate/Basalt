@@ -30,6 +30,8 @@ namespace Basalt.ImageBuilder
             string arm64ObjDir = Path.Combine(artifactsDir, "obj", "arm64");
             string efiBootDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT");
             string efiBasaltDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
+            string baseOsVersion = options.OsVersion ?? BootSetManifestBuilder.DefaultBaseOsVersion;
+            string otaVersion = options.OsVersion ?? "1.0.1";
 
             bool isRepro = options.CustomOutArm64Efi != null;
             string bootEfi = options.CustomOutArm64Efi ?? Path.Combine(efiBootDir, "BOOTAA64.EFI");
@@ -105,7 +107,8 @@ namespace Basalt.ImageBuilder
                     xhciExe,
                     netExe,
                     consoleExe,
-                    ImageBuilderOptions.DefaultBootCfg);
+                    ImageBuilderOptions.DefaultBootCfg,
+                    baseOsVersion);
                 string otaDir = Path.Combine(artifactsDir, "pkgs", "bundles");
                 Directory.CreateDirectory(otaDir);
                 BpkgBundleBuilder.BuildOtaReleaseBundle(
@@ -118,7 +121,8 @@ namespace Basalt.ImageBuilder
                     xhciExe,
                     netExe,
                     consoleExe,
-                    Path.Combine(otaDir, "basalt-base-ota-arm64.bpkg"));
+                    Path.Combine(otaDir, "basalt-base-ota-arm64.bpkg"),
+                    otaVersion);
                 return true;
             }
 
@@ -160,7 +164,7 @@ namespace Basalt.ImageBuilder
 
             if (options.RepackCfgOnly && options.BaseOnly)
             {
-                return RepackBaseOsBootCfg(artifactsDir, options.BootCfgText);
+                return RepackBaseOsBootCfg(artifactsDir, options.BootCfgText, baseOsVersion);
             }
 
             if (!File.Exists(bootEfi) ||
@@ -210,7 +214,8 @@ namespace Basalt.ImageBuilder
                     xhciExe,
                     netExe,
                     consoleExe,
-                    ImageBuilderOptions.DefaultBootCfg);
+                    ImageBuilderOptions.DefaultBootCfg,
+                    baseOsVersion);
             }
 
             return true;
@@ -812,6 +817,7 @@ namespace Basalt.ImageBuilder
         /// <param name="netExe">Compiled ARM64 NET.EXE path.</param>
         /// <param name="consoleExe">Compiled ARM64 CONSOLE.EXE path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
+        /// <param name="baseOsVersion">Base OS release version stamped into BOOT.CFG manifests.</param>
         private static void StageAndPackBaseOs(
             string artifactsDir,
             string bootEfi,
@@ -822,7 +828,8 @@ namespace Basalt.ImageBuilder
             string xhciExe,
             string netExe,
             string consoleExe,
-            string bootCfgText)
+            string bootCfgText,
+            string baseOsVersion)
         {
             string baseRoot = Path.Combine(artifactsDir, "efi-arm64-base");
             string baseBootDir = Path.Combine(baseRoot, "EFI", "BOOT");
@@ -855,7 +862,7 @@ namespace Basalt.ImageBuilder
             string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: true,
                 bootCfgText,
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
@@ -864,7 +871,7 @@ namespace Basalt.ImageBuilder
             string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: true,
                 "root=SUPERVISOR profile=hwcheck auto_halt=1",
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.arm64.CFG"), hwcheckBootCfg, Encoding.ASCII);
@@ -904,8 +911,9 @@ namespace Basalt.ImageBuilder
         /// <summary>Repacks BOOT.CFG inside artifacts/basalt-arm64-base-esp.img using already-staged ARM64 Shippable Base OS binaries.</summary>
         /// <param name="artifactsDir">Root artifacts output directory.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
+        /// <param name="baseOsVersion">Base OS release version stamped into BOOT.CFG manifests.</param>
         /// <returns>True when repacking succeeded.</returns>
-        private static bool RepackBaseOsBootCfg(string artifactsDir, string bootCfgText)
+        private static bool RepackBaseOsBootCfg(string artifactsDir, string bootCfgText, string baseOsVersion)
         {
             string baseRoot = Path.Combine(artifactsDir, "efi-arm64-base");
             string stagedBootEfi = Path.Combine(baseRoot, "EFI", "BOOT", "BOOTAA64.EFI");
@@ -935,7 +943,7 @@ namespace Basalt.ImageBuilder
             string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: true,
                 bootCfgText,
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
@@ -944,7 +952,7 @@ namespace Basalt.ImageBuilder
             string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: true,
                 "root=SUPERVISOR profile=hwcheck auto_halt=1",
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.arm64.CFG"), hwcheckBootCfg, Encoding.ASCII);

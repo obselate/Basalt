@@ -40,16 +40,27 @@ namespace Basalt.ImageBuilder
                 : Path.Combine(repoRoot, "artifacts");
             string? kernelAnchorCs = null;
             string? baseInternalAnchorGs = null;
+            string? baseInternalBuildInfoGs = null;
+            string baseOsVersion = options.OsVersion ?? BootSetManifestBuilder.DefaultBaseOsVersion;
+            string otaVersion = options.OsVersion ?? "1.0.1";
 
             try
             {
+                string generatedDir = Path.Combine(artifactsDir, "obj", "release-anchors");
                 ReleaseSigningProvider.ConfigureActiveSigning(options, repoRoot);
                 ReleaseSigningProvider.ResolveBuildTrustAnchors(
                     options,
                     repoRoot,
-                    Path.Combine(artifactsDir, "obj", "release-anchors"),
+                    generatedDir,
                     out kernelAnchorCs,
                     out baseInternalAnchorGs);
+                if (options.OsVersion != null || options.OsCommit != null)
+                {
+                    baseInternalBuildInfoGs = ReleaseTrustAnchorGenerator.WriteGeneratedBuildInfoSource(
+                        generatedDir,
+                        baseOsVersion,
+                        options.OsCommit ?? "dev");
+                }
             }
             catch (Exception ex)
             {
@@ -58,12 +69,13 @@ namespace Basalt.ImageBuilder
             }
 
             string? baseInternalDllOverride = null;
-            if (!options.RepackCfgOnly && baseInternalAnchorGs != null)
+            if (!options.RepackCfgOnly && (baseInternalAnchorGs != null || baseInternalBuildInfoGs != null))
             {
                 baseInternalDllOverride = BuildManagedBaseInternal(
                     repoRoot,
                     Path.Combine(artifactsDir, "obj"),
                     baseInternalAnchorGs,
+                    baseInternalBuildInfoGs,
                     RunProcess);
             }
 
@@ -242,7 +254,7 @@ namespace Basalt.ImageBuilder
                 else
                 {
                     AuthenticodePeSigner.EmitSecureBootArtifacts(Path.Combine(artifactsDir, "secboot"));
-                    StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
+                    StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe, baseOsVersion);
                     string otaDir = Path.Combine(artifactsDir, "pkgs", "bundles");
                     Directory.CreateDirectory(otaDir);
                     BpkgBundleBuilder.BuildOtaReleaseBundle(
@@ -255,7 +267,8 @@ namespace Basalt.ImageBuilder
                         xhciExe,
                         netExe,
                         consoleExe,
-                        Path.Combine(otaDir, "basalt-base-ota-x64.bpkg"));
+                        Path.Combine(otaDir, "basalt-base-ota-x64.bpkg"),
+                        otaVersion);
                 }
                 if (options.TargetArch == "all")
                 {
@@ -346,7 +359,7 @@ namespace Basalt.ImageBuilder
             {
                 AuthenticodePeSigner.EmitSecureBootArtifacts(Path.Combine(artifactsDir, "secboot"));
                 SecBootEnrollerBuilder.Build(repoRoot, objDir, RunProcess);
-                StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
+                StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe, baseOsVersion);
                 StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
                 if (options.TargetArch == "all")
                 {
@@ -400,7 +413,8 @@ namespace Basalt.ImageBuilder
                             xhciExe,
                             netExe,
                             consoleExe,
-                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"));
+                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"),
+                            otaVersion);
                         string arm64BootEfi = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
                         string arm64BaseDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
                         if (File.Exists(arm64BootEfi))
@@ -415,7 +429,8 @@ namespace Basalt.ImageBuilder
                                 Path.Combine(arm64BaseDir, "XHCI.EXE"),
                                 Path.Combine(arm64BaseDir, "NET.EXE"),
                                 Path.Combine(arm64BaseDir, "CONSOLE.EXE"),
-                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"));
+                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"),
+                                otaVersion);
                         }
                     }
                 }
@@ -640,16 +655,18 @@ namespace Basalt.ImageBuilder
                 : Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "Release", "net11.0");
         }
 
-        /// <summary>Builds `Basalt.BaseInternal` using an injected `BaseTrustAnchors.g.gs` inside isolated output directories so dev build outputs remain untouched.</summary>
+        /// <summary>Builds `Basalt.BaseInternal` using optional injected trust-anchor and build-info sources inside isolated output directories so dev build outputs remain untouched.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="objRoot">Object directory hosting isolated managed build artifacts.</param>
-        /// <param name="baseInternalAnchorGs">Path to generated `BaseTrustAnchors.g.gs`.</param>
+        /// <param name="baseInternalAnchorGs">Optional path to generated `BaseTrustAnchors.g.gs`.</param>
+        /// <param name="baseInternalBuildInfoGs">Optional path to generated `BaseBuildInfo.g.gs`.</param>
         /// <param name="runProcess">Process runner callback.</param>
         /// <returns>Absolute path to the compiled `Basalt.BaseInternal.dll`.</returns>
         private static string BuildManagedBaseInternal(
             string repoRoot,
             string objRoot,
-            string baseInternalAnchorGs,
+            string? baseInternalAnchorGs,
+            string? baseInternalBuildInfoGs,
             Action<string, string[], string> runProcess)
         {
             string proj = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "Basalt.BaseInternal.gsproj");
@@ -657,16 +674,25 @@ namespace Basalt.ImageBuilder
             string customBin = Path.Combine(objRoot, "bin-baseinternal") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(customObj);
             Directory.CreateDirectory(customBin);
-            runProcess("dotnet", [
+            System.Collections.Generic.List<string> args =
+            [
                 "build", proj,
                 "-c", "Release",
-                $"-p:BasaltTrustAnchorFile={baseInternalAnchorGs}",
                 $"-p:BasaltCustomObjDir={customObj}",
                 $"-p:BasaltCustomBinDir={customBin}",
                 "--no-incremental",
                 "-warnaserror",
                 "-nologo"
-            ], repoRoot);
+            ];
+            if (baseInternalAnchorGs != null)
+            {
+                args.Add($"-p:BasaltTrustAnchorFile={baseInternalAnchorGs}");
+            }
+            if (baseInternalBuildInfoGs != null)
+            {
+                args.Add($"-p:BasaltBuildInfoFile={baseInternalBuildInfoGs}");
+            }
+            runProcess("dotnet", args.ToArray(), repoRoot);
             return Path.Combine(customBin, "net11.0", "Basalt.BaseInternal.dll");
         }
 
@@ -941,6 +967,7 @@ namespace Basalt.ImageBuilder
         /// <param name="xhciExe">Compiled XHCI.EXE path.</param>
         /// <param name="netExe">Compiled NET.EXE path.</param>
         /// <param name="consoleExe">Compiled CONSOLE.EXE path.</param>
+        /// <param name="baseOsVersion">Base OS release version stamped into BOOT.CFG manifests.</param>
         private static void StageAndPackBaseOs(
             string artifactsDir,
             string bootEfi,
@@ -950,7 +977,8 @@ namespace Basalt.ImageBuilder
             string fsExe,
             string xhciExe,
             string netExe,
-            string consoleExe)
+            string consoleExe,
+            string baseOsVersion)
         {
             string baseRoot = Path.Combine(artifactsDir, "efi-base");
             string baseBootDir = Path.Combine(baseRoot, "EFI", "BOOT");
@@ -983,7 +1011,7 @@ namespace Basalt.ImageBuilder
             string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: false,
                 "root=SUPERVISOR profile=default auto_halt=0",
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
@@ -992,7 +1020,7 @@ namespace Basalt.ImageBuilder
             string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
                 isArm64: false,
                 "root=SUPERVISOR profile=hwcheck auto_halt=1",
-                BootSetManifestBuilder.DefaultBaseOsVersion,
+                baseOsVersion,
                 stagedBootEfi,
                 baseBasaltDir);
             File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.x64.CFG"), hwcheckBootCfg, Encoding.ASCII);

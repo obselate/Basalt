@@ -582,6 +582,7 @@ namespace Basalt.ImageBuilder
         /// <param name="netPath">Authenticode-signed NET.EXE path.</param>
         /// <param name="consolePath">Authenticode-signed CONSOLE.EXE path.</param>
         /// <param name="outBundlePath">Destination OTA `.bpkg` path.</param>
+        /// <param name="otaVersion">Release version stamped into the OTA BOOT.CFG manifest and bundle metadata.</param>
         internal static void BuildOtaReleaseBundle(
             bool isArm64,
             string bootEfiPath,
@@ -592,7 +593,8 @@ namespace Basalt.ImageBuilder
             string xhciPath,
             string netPath,
             string consolePath,
-            string outBundlePath)
+            string outBundlePath,
+            string otaVersion = "1.0.1")
         {
             string dir = Path.GetDirectoryName(outBundlePath) ?? string.Empty;
             if (!string.IsNullOrEmpty(dir))
@@ -614,10 +616,10 @@ namespace Basalt.ImageBuilder
             string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfg(
                 isArm64,
                 "root=SUPERVISOR profile=default auto_halt=0",
-                "1.0.1",
+                otaVersion,
                 kernelBytes,
                 [ahciBytes, consoleBytes, fsBytes, netBytes, nvmeBytes, supBytes, xhciBytes]);
-            string manifest = $"{{\"id\":\"basalt.base-os\",\"version\":\"1.0.1\",\"kind\":\"app\",\"auto_start\":false,{entryField},\"capabilities\":[\"storage.app\"]}}";
+            string manifest = $"{{\"id\":\"basalt.base-os\",\"version\":\"{otaVersion}\",\"kind\":\"app\",\"auto_start\":false,{entryField},\"capabilities\":[\"storage.app\"]}}";
             byte[] otaBytes = BuildSignedBundle(
                 [
                     new BpkgFileEntry($"esp/{kernName}", kernelBytes, 1),

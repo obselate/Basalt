@@ -803,7 +803,9 @@ public class CommandExecutor {
             let tOff = st.TokOffs[st.TargetTok]
             let tLen = st.TokLens[st.TargetTok]
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "system") {
-                result.SetText("system [status] | audit | memory | cpus | compat | keymap | user | log | reboot | halt")
+                result.SetText(
+                    "system [status] | version | audit | memory | cpus | compat | keymap | user | log | reboot | halt"
+                )
                 return
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "service") {
@@ -857,7 +859,7 @@ public class CommandExecutor {
         let _ = result.AddColumn("noun", false)
         let _ = result.AddColumn("default", false)
         let _ = result.AddColumn("verbs", false)
-        AddHelpRow(result, "system", "status", "audit memory cpus compat keymap user log reboot halt")
+        AddHelpRow(result, "system", "status", "version audit memory cpus compat keymap user log reboot halt")
         AddHelpRow(result, "service", "list", "inspect start stop restart")
         AddHelpRow(result, "task", "list", "run inspect stop")
         AddHelpRow(result, "device", "list", "inspect")
@@ -924,6 +926,8 @@ public class CommandExecutor {
             } else {
                 0U
             }
+            AddKvLiteral(result, "os_version", BaseBuildInfo.GetOsVersion())
+            AddKvLiteral(result, "os_commit", BaseBuildInfo.GetOsCommit())
             AddKvU64(result, "cpus_online", cpus)
             AddKvU64(result, "tsc_mhz", TscHz / 1000000UL)
             AddKvLiteral(
@@ -989,6 +993,17 @@ public class CommandExecutor {
                 let entFlags = uint32(t1 & 0xFFFFFFFFUL)
                 AddKvLiteral(result, "entropy_sources", FormatEntropySources(entFlags))
             }
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "version") {
+            result.Reset(ConsoleTable.KindKeyValue)
+            let _ = result.AddColumn("key", false)
+            let _ = result.AddColumn("value", false)
+            AddKvLiteral(result, "os", "Basalt OS")
+            AddKvLiteral(result, "version", BaseBuildInfo.GetOsVersion())
+            AddKvLiteral(result, "commit", BaseBuildInfo.GetOsCommit())
+            AddKvLiteral(result, "arch", ResolveRuntimeArch())
             return
         }
 
@@ -1411,7 +1426,7 @@ public class CommandExecutor {
         }
 
         result.SetError(
-            "Unknown system verb. Try: status, audit, memory, cpus, compat, keymap, user, log, reboot, halt"
+            "Unknown system verb. Try: status, version, audit, memory, cpus, compat, keymap, user, log, reboot, halt"
         )
     }
 
@@ -4308,6 +4323,44 @@ public class CommandExecutor {
             return "Serial Bus"
         }
         return "PCIe Device"
+    }
+
+    /// Queries Supervisor for the active kernel architecture without retaining any VMO handle.
+    /// @returns Architecture label (`x86_64`, `arm64`, or `unknown`).
+    private func ResolveRuntimeArch() string {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            Ctx.DirEp,
+            Ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpGetBootImageVmo,
+            0U,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return "unknown"
+        }
+        var imgVmo uint64 = 0UL
+        let gotHandle = SipServiceProtocol.RecvHandleBlocking(Ctx.DirEp, out imgVmo)
+        if gotHandle && imgVmo != 0UL {
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+        }
+        if r2 == 2UL {
+            return "arm64"
+        }
+        return "x86_64"
     }
 
     /// Appends a literal key-value pair row to <paramref name="tbl"/>.

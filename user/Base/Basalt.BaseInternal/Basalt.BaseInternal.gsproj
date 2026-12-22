@@ -23,6 +23,10 @@
     <Compile Remove="BaseTrustAnchors.gs" />
     <Compile Include="$(BasaltTrustAnchorFile)" Link="BaseTrustAnchors.gs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(BasaltBuildInfoFile)' != ''">
+    <Compile Remove="BaseBuildInfo.gs" />
+    <Compile Include="$(BasaltBuildInfoFile)" Link="BaseBuildInfo.gs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
     <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
