@@ -450,6 +450,7 @@ namespace Basalt.ImageBuilder
                 "--noinlinetls",
                 "--noscan",
                 "--nativelib",
+                "--warnaserror",
                 "-O",
                 "-o", kernelObj
             ], repoRoot);

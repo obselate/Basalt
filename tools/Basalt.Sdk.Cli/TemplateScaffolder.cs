@@ -296,7 +296,7 @@ namespace Basalt.Sdk.Cli
                 "        1\n" +
                 "    else\n" +
                 "        let sum = [ 1; 2; 3; 4; 5 ] |> List.map (fun x -> x * 2) |> List.sum\n" +
-                "        Console.WriteLine($\"hello from basalt fsharp sum={sum}\")\n" +
+                "        Console.WriteLine(String.Concat(\"hello from basalt fsharp sum=\", sum.ToString()))\n" +
                 "        app.Exit(0)\n" +
                 "        app.Dispose()\n" +
                 "        0\n";

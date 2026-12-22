@@ -2,6 +2,7 @@ open System
 open System.Text
 open Basalt.Sdk
 
+[<NoEquality; NoComparison>]
 type Step =
     | Add of int
     | Scale of int
@@ -20,7 +21,7 @@ let main _argv =
         let steps = [ Add 5; Scale 4; Add 22 ]
         let result = steps |> List.fold apply 0
         GC.Collect()
-        let line = $"FULLBCL_FS result={result} argc={app.ArgCount}"
+        let line = String.Concat("FULLBCL_FS result=", result.ToString(), " argc=", app.ArgCount.ToString())
         Console.WriteLine(line)
         if not (isNull app.AppFs) then
             let bytes = Encoding.UTF8.GetBytes(line + "\n")

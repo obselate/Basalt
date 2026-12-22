@@ -697,9 +697,9 @@
       "title": "Accurate console IOMMU status",
       "area": "Console",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "CONSOLE.EXE",
-      "currentState": "On the x64 ISO without an IOMMU, system status prints active while the kernel reports active=0 and kind=none. The console startup notice uses the correct active flag.",
+      "currentState": "Console startup notice, system status, and flight recorder check the active flag before naming Intel VT-d, AMD-Vi, ARM SMMUv3, disabled, or unknown, and ISO boot tests assert exact alignment with kernel telemetry.",
       "requirement": "Report the active flag and backend consistently. Compare system status with kernel telemetry for disabled, VT-d, AMD-Vi and SMMUv3 configurations.",
       "files": [
         "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",

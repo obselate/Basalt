@@ -312,8 +312,10 @@ namespace Basalt.Verify
             [
                 Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "ImageBuilderProgram.cs"),
                 Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "SipImageCompiler.cs"),
-                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "Arm64ImageCompiler.cs")
+                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "Arm64ImageCompiler.cs"),
+                Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "NativeSipBuilder.cs")
             ];
+            string[] bannedIlcFlags = ["--nowarn", "--notrimwarn", "--noaotwarn", "--nowarnaserr"];
             foreach (string bf in builderFiles)
             {
                 string text = File.ReadAllText(bf);
@@ -322,6 +324,10 @@ namespace Basalt.Verify
                 {
                     errors.Add($"[VER-01] {rel}: dotnet build must pass -warnaserror");
                 }
+                if (!text.Contains("--warnaserror", StringComparison.Ordinal))
+                {
+                    errors.Add($"[VER-01] {rel}: ilc must pass --warnaserror");
+                }
                 if (!text.Contains("-Werror", StringComparison.Ordinal))
                 {
                     errors.Add($"[VER-01] {rel}: clang assembler must pass -Werror");
@@ -329,6 +335,13 @@ namespace Basalt.Verify
                 if (!text.Contains("/WX", StringComparison.Ordinal))
                 {
                     errors.Add($"[VER-01] {rel}: lld-link must pass /WX");
+                }
+                foreach (string banned in bannedIlcFlags)
+                {
+                    if (text.Contains(banned, StringComparison.Ordinal))
+                    {
+                        errors.Add($"[VER-01] {rel}: ilc warning suppression flag '{banned}' is prohibited");
+                    }
                 }
             }
         }

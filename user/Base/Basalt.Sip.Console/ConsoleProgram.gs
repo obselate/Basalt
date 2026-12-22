@@ -236,15 +236,28 @@ public shared class ConsoleProgram {
         let cmdResult = ConsoleTable()
 
         log.PushLiteral("Basalt OS Base Console (type 'system status' or 'pkg list')", 0xFF94A3B8U)
-        if bootInfoBase != 0UL && SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U {
+        let iommuDisabled = bootInfoBase == 0UL || SipAbi.ReadU8(bootInfoBase + 0x1CUL) == 0U
+        if iommuDisabled {
             log.PushLiteral(
-                "Notice: No hardware IOMMU active (RAMDisk mode, enable VT-d or AMD-Vi for PCIe I/O)",
+                "Notice: IOMMU disabled (RAMDisk mode, enable VT-d, AMD-Vi, or SMMUv3 for PCIe I/O)",
                 0xFFFBBF24U
             )
         }
 
         if _hasGop {
             RenderAndBlit(exec, log)
+        }
+
+        if iommuDisabled {
+            var nLen int32 = 0
+            TextBuf.AppendLiteral(
+                _uartTxBuf,
+                ref nLen,
+                640,
+                "Notice: IOMMU disabled (RAMDisk mode, enable VT-d, AMD-Vi, or SMMUv3 for PCIe I/O)"
+            )
+            TextBuf.AppendByte(_uartTxBuf, ref nLen, 640, 10U)
+            SendUartTxSlice(ctx, _uartTxBuf, nLen)
         }
 
         SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)

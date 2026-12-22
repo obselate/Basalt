@@ -525,9 +525,13 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Missing ARM64 hybrid UEFI ISO image: {baseIso}");
             }
             string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-iso-cdrom.log");
-            if (File.Exists(serialLog))
+            string serialSock = Path.Combine(repoRoot, "artifacts", "ser-arm64-base-iso-cdrom.sock");
+            foreach (string p in new[] { serialLog, serialSock })
             {
-                File.Delete(serialLog);
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
             }
 
             var args = new List<string>
@@ -553,35 +557,131 @@ namespace Basalt.Verify
                 "-device", "virtio-scsi-pci,id=scsi0",
                 "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
                 "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=1",
-                "-serial", $"file:{serialLog}"
+                "-chardev", $"socket,id=ser0,path={serialSock},server=on,wait=off,logfile={serialLog}",
+                "-serial", "chardev:ser0"
             ]);
 
             Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) for Shippable Base OS hybrid ISO CD-ROM boot...");
-            using Process proc = StartQemu(qemuPath, args, repoRoot);
-            try
+            using (Process proc = StartQemu(qemuPath, args, repoRoot))
             {
-                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
-                proc.Kill(entireProcessTree: true);
-                proc.WaitForExit(5000);
+                try
+                {
+                    WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                    QemuCheckRunner.SendSerialCommandLines(serialSock, ["system status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(30000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("ARM64 Base OS ISO CD-ROM did not halt cleanly after `system halt`");
+                    }
+                    proc.WaitForExit();
+                    string serialOutput = File.ReadAllText(serialLog);
+                    if (proc.ExitCode != 0 || !serialOutput.Contains(PassExitMarker, StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(serialOutput);
+                        throw new InvalidOperationException($"ARM64 Base OS ISO CD-ROM expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                    }
+                    List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                    AssertCommonArm64EarlyBootEvents(events, "arm64-base-iso-cdrom");
+                    TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                    if (handoff.GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException($"ARM64 Base OS ISO CD-ROM expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                    QemuCheckRunner.AssertIsoIommuConsoleOutput(serialOutput, events, "arm64-base-iso-cdrom", expectedActive: 1, expectedEventKind: "smmuv3", expectedConsoleValue: "ARM SMMUv3", assertNoPcieServices: false);
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(serialSock))
+                    {
+                        File.Delete(serialSock);
+                    }
+                }
+            }
 
-                string serialOutput = File.ReadAllText(serialLog);
-                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
-                AssertCommonArm64EarlyBootEvents(events, "arm64-base-iso-cdrom");
-                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
-                if (handoff.GetUInt64("images_verified") != 7)
-                {
-                    throw new InvalidOperationException($"ARM64 Base OS ISO CD-ROM expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
-                }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS hybrid ISO CD-ROM ok (images=7, delta=0)");
-            }
-            finally
+            string serialLogNoIommu = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-iso-noiommu.log");
+            string serialSockNoIommu = Path.Combine(repoRoot, "artifacts", "ser-arm64-base-iso-noiommu.sock");
+            foreach (string p in new[] { serialLogNoIommu, serialSockNoIommu })
             {
-                if (!proc.HasExited)
+                if (File.Exists(p))
                 {
-                    proc.Kill(entireProcessTree: true);
+                    File.Delete(p);
                 }
             }
+
+            var noIommuArgs = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "virt,gic-version=3,its=on",
+                "-cpu", "max",
+                "-smp", "4",
+                "-m", "512M"
+            };
+            if (isPflashRaw)
+            {
+                noIommuArgs.AddRange(["-drive", $"if=pflash,format=raw,readonly=on,file={firmwarePath}"]);
+            }
+            else
+            {
+                noIommuArgs.AddRange(["-bios", firmwarePath]);
+            }
+            noIommuArgs.AddRange([
+                "-device", "virtio-scsi-pci,id=scsi0",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=1",
+                "-chardev", $"socket,id=ser0,path={serialSockNoIommu},server=on,wait=off,logfile={serialLogNoIommu}",
+                "-serial", "chardev:ser0"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+noiommu) for Shippable Base OS hybrid ISO CD-ROM boot...");
+            using (Process proc = StartQemu(qemuPath, noIommuArgs, repoRoot))
+            {
+                try
+                {
+                    WaitForSerialMarker(proc, serialLogNoIommu, "[PASS] BOOT_READY", 90000);
+                    QemuCheckRunner.SendSerialCommandLines(serialSockNoIommu, ["system status", "service list", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(30000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("ARM64 Base OS ISO noiommu did not halt cleanly after `system halt`");
+                    }
+                    proc.WaitForExit();
+                    string serialOutput = File.ReadAllText(serialLogNoIommu);
+                    if (proc.ExitCode != 0 || !serialOutput.Contains(PassExitMarker, StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(serialOutput);
+                        throw new InvalidOperationException($"ARM64 Base OS ISO noiommu expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                    }
+                    List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                    AssertCommonArm64EarlyBootEvents(events, "arm64-base-iso-noiommu");
+                    TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                    if (handoff.GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException($"ARM64 Base OS ISO noiommu expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                    QemuCheckRunner.AssertIsoIommuConsoleOutput(serialOutput, events, "arm64-base-iso-noiommu", expectedActive: 0, expectedEventKind: "none", expectedConsoleValue: "disabled", assertNoPcieServices: true);
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(serialSockNoIommu))
+                    {
+                        File.Delete(serialSockNoIommu);
+                    }
+                }
+            }
+            Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS hybrid ISO CD-ROM ok (SMMUv3+noiommu, images=7, delta=0)");
         }
 
         /// <summary>Boots ARM64 Shippable Base OS with NVMe, Intel e1000e behind SMMUv3, xHCI USB keyboard, and QMP, fetches an HTTPS TLS 1.3 payload and writes a file to BasaltFS, syncs, halts cleanly, and verifies on-disk persistence.</summary>

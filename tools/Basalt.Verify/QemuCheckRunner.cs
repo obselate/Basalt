@@ -1399,10 +1399,11 @@ namespace Basalt.Verify
             string csBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-cs-1.0.0.bpkg");
             string fsBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-fs-1.0.0.bpkg");
 
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", csSample, "--arch", "both", "--out", csStage], repoRoot);
+            RunSdkBuildAssertZeroWarnings(sdkCliDll, csSample, csStage, "FullBclCSharpApp", repoRoot);
             ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", csSample, "--stage", csStage, "--out", csBpkg, "--official-test-key"], repoRoot);
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", fsSample, "--arch", "both", "--out", fsStage], repoRoot);
+            RunSdkBuildAssertZeroWarnings(sdkCliDll, fsSample, fsStage, "FullBclFSharpApp", repoRoot);
             ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", fsSample, "--stage", fsStage, "--out", fsBpkg, "--official-test-key"], repoRoot);
+            VerifyIlcWarningFailureRegression(repoRoot, sdkCliDll);
 
             PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "x64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0x8664);
             PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "arm64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0xAA64);
@@ -1540,6 +1541,158 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Full-BCL F# app did not persist expected 'FULLBCL_FS result=42' result to /apps/basalt.sample-bcl-fs/result.txt");
             }
             Console.WriteLine("[VERIFY] QEMU Full-BCL C# (GC+LINQ+Basalt.Sdk) and F# (FSharp.Core+GC+Basalt.Sdk) live Ring-3 execution ok (images_verified=7, exit=33)");
+        }
+
+        /// <summary>Invokes `Basalt.Sdk.Cli build` for both architectures, streams combined output, and fails on non-zero exit or any compiler, MSBuild, trim, or AOT warning.</summary>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        /// <param name="sampleDir">Sample project directory containing `basalt.pkg.json`.</param>
+        /// <param name="stageDir">Output staging directory.</param>
+        /// <param name="label">Display label for error diagnostics.</param>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunSdkBuildAssertZeroWarnings(string sdkCliDll, string sampleDir, string stageDir, string label, string repoRoot)
+        {
+            var (exitCode, output) = RunSdkBuildCapture(sdkCliDll, sampleDir, "both", stageDir, repoRoot);
+            if (!string.IsNullOrEmpty(output))
+            {
+                Console.Out.Write(output);
+            }
+            if (exitCode != 0)
+            {
+                throw new InvalidOperationException($"{label} build failed with exit code {exitCode}");
+            }
+            string[] warningMarkers = ["warning IL", "warning CS", "warning FS", "warning MSB", "Trim analysis warning", "AOT analysis warning"];
+            foreach (string line in output.Split('\n'))
+            {
+                foreach (string marker in warningMarkers)
+                {
+                    if (line.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"{label} build emitted prohibited warning: {line.Trim()}");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Confirms that a deliberate NativeAOT IL2026 warning inside a temporary Full-BCL fixture fails `Basalt.Sdk.Cli build` and preserves the diagnostic in output.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        private static void VerifyIlcWarningFailureRegression(string repoRoot, string sdkCliDll)
+        {
+            string fixtureDir = Path.Combine(repoRoot, "artifacts", "pkgs", "warn-regression-fixture");
+            string stageDir = Path.Combine(repoRoot, "artifacts", "pkgs", "warn-regression-stage");
+            if (Directory.Exists(fixtureDir))
+            {
+                Directory.Delete(fixtureDir, recursive: true);
+            }
+            if (Directory.Exists(stageDir))
+            {
+                Directory.Delete(stageDir, recursive: true);
+            }
+            Directory.CreateDirectory(fixtureDir);
+            try
+            {
+                string targetsImport = Path.Combine(repoRoot, "user", "Sdk", "Build", "Basalt.Sdk.targets");
+                string propsImport = Path.Combine(repoRoot, "user", "Sdk", "Build", "Basalt.Sdk.props");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "basalt.pkg.json"),
+                    "{\n" +
+                    "  \"id\": \"basalt.warn-regression\",\n" +
+                    "  \"version\": \"1.0.0\",\n" +
+                    "  \"kind\": \"app\",\n" +
+                    "  \"profile\": \"full-bcl\",\n" +
+                    "  \"serviceTag\": \"APP.WRN\",\n" +
+                    "  \"project\": \"WarnFixture.csproj\",\n" +
+                    "  \"outputExe\": \"WARNFIX.EXE\"\n" +
+                    "}\n");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "WarnFixture.csproj"),
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+                    $"  <Import Project=\"{propsImport}\" />\n" +
+                    "  <PropertyGroup>\n" +
+                    "    <OutputType>Exe</OutputType>\n" +
+                    "    <BasaltProfile>full-bcl</BasaltProfile>\n" +
+                    "    <AssemblyName>WarnFixture</AssemblyName>\n" +
+                    "    <Nullable>disable</Nullable>\n" +
+                    "    <ImplicitUsings>disable</ImplicitUsings>\n" +
+                    "  </PropertyGroup>\n" +
+                    $"  <Import Project=\"{targetsImport}\" />\n" +
+                    "</Project>\n");
+                File.WriteAllText(
+                    Path.Combine(fixtureDir, "Program.cs"),
+                    "using System.Diagnostics.CodeAnalysis;\n" +
+                    "namespace WarnFixture\n" +
+                    "{\n" +
+                    "    /// <summary>Deliberate IL2026 warning regression fixture.</summary>\n" +
+                    "    public static class Program\n" +
+                    "    {\n" +
+                    "        /// <summary>Invokes a trim-unsafe member so NativeAOT emits IL2026.</summary>\n" +
+                    "        /// <returns>Zero on success.</returns>\n" +
+                    "        public static int Main()\n" +
+                    "        {\n" +
+                    "            TriggerTrimWarning();\n" +
+                    "            return 0;\n" +
+                    "        }\n" +
+                    "        /// <summary>Marked with RequiresUnreferencedCode to trigger IL2026 under ilc.</summary>\n" +
+                    "        [RequiresUnreferencedCode(\"Intentional Basalt warning regression\")]\n" +
+                    "        private static void TriggerTrimWarning()\n" +
+                    "        {\n" +
+                    "        }\n" +
+                    "    }\n" +
+                    "}\n");
+
+                var (exitCode, output) = RunSdkBuildCapture(sdkCliDll, fixtureDir, "x64", stageDir, repoRoot);
+                if (exitCode == 0)
+                {
+                    throw new InvalidOperationException("IL2026 warning regression fixture unexpectedly succeeded instead of failing under ilc --warnaserror");
+                }
+                if (!output.Contains("IL2026", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"IL2026 warning regression fixture failed (exit={exitCode}) but omitted IL2026 diagnostic: {output}");
+                }
+                Console.WriteLine("[VERIFY] NativeAOT --warnaserror regression check ok (IL2026 failed build and preserved diagnostic)");
+            }
+            finally
+            {
+                if (Directory.Exists(fixtureDir))
+                {
+                    Directory.Delete(fixtureDir, recursive: true);
+                }
+                if (Directory.Exists(stageDir))
+                {
+                    Directory.Delete(stageDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Executes `Basalt.Sdk.Cli build` and captures combined stdout and stderr without throwing on non-zero exit.</summary>
+        /// <param name="sdkCliDll">Path to compiled `Basalt.Sdk.Cli.dll`.</param>
+        /// <param name="projectDir">Directory containing `basalt.pkg.json`.</param>
+        /// <param name="arch">Target architecture (`x64`, `arm64`, or `both`).</param>
+        /// <param name="outDir">Output staging directory.</param>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <returns>Exit code and combined stdout/stderr text.</returns>
+        private static (int ExitCode, string Output) RunSdkBuildCapture(string sdkCliDll, string projectDir, string arch, string outDir, string repoRoot)
+        {
+            var psi = new ProcessStartInfo("dotnet")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(sdkCliDll);
+            psi.ArgumentList.Add("build");
+            psi.ArgumentList.Add(projectDir);
+            psi.ArgumentList.Add("--arch");
+            psi.ArgumentList.Add(arch);
+            psi.ArgumentList.Add("--out");
+            psi.ArgumentList.Add(outDir);
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet Basalt.Sdk.Cli build");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            string combined = string.IsNullOrEmpty(stderr) ? stdout : stdout + "\n" + stderr;
+            return (proc.ExitCode, combined);
         }
 
         /// <summary>Builds dual-arch `basalt.sample-desktop-app-1.0.0.bpkg`, installs `basalt.desktop-1.0.0.bpkg` (`GPU.VK` + `UI.COMP` + `UI.SHELL`) and the sample GUI app over TLS 1.3 HTTPS onto Shippable Base OS, exercises live USB HID routing into `UI.COMP`/`UI.SHELL`, runs the sample GUI app before and after cold reboot, and verifies persisted output and clean teardown.</summary>
@@ -1834,7 +1987,7 @@ namespace Basalt.Verify
         /// <param name="serialSockPath">Unix-domain socket path exposed by QEMU `-chardev socket,id=ser0,...`.</param>
         /// <param name="lines">Console command lines to transmit.</param>
         /// <param name="interCommandDelayMs">Delay in milliseconds after each newline before transmitting the next command.</param>
-        private static void SendSerialCommandLines(string serialSockPath, string[] lines, int interCommandDelayMs = 900)
+        internal static void SendSerialCommandLines(string serialSockPath, string[] lines, int interCommandDelayMs = 900)
         {
             using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             var sw = Stopwatch.StartNew();
@@ -3537,6 +3690,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("base-iso-cdrom expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(cdEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertIsoIommuConsoleOutput(cdSerial, cdEvents, "base-iso-cdrom", expectedActive: 1, expectedEventKind: "vtd", expectedConsoleValue: "Intel VT-d", assertNoPcieServices: false);
 
             string serialLogNoIommu = Path.Combine(repoRoot, "artifacts", "serial-base-iso-noiommu.log");
             string serialSockNoIommu = Path.Combine(repoRoot, "artifacts", "ser-base-iso-noiommu.sock");
@@ -3592,7 +3746,7 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(proc, serialLogNoIommu, "[PASS] BOOT_READY", 25000);
-                    SendSerialCommandLines(serialSockNoIommu, ["system status", "system halt"], interCommandDelayMs: 600);
+                    SendSerialCommandLines(serialSockNoIommu, ["system status", "service list", "system halt"], interCommandDelayMs: 600);
                     if (!proc.WaitForExit(20000))
                     {
                         proc.Kill(entireProcessTree: true);
@@ -3618,14 +3772,178 @@ namespace Basalt.Verify
                 }
             }
 
-            List<TelemetryEvent> niEvents = TelemetryParser.Parse(File.ReadAllText(serialLogNoIommu));
+            string niSerial = File.ReadAllText(serialLogNoIommu);
+            List<TelemetryEvent> niEvents = TelemetryParser.Parse(niSerial);
             AssertCommonEarlyBootEvents(niEvents, "base-iso-noiommu");
             if (TelemetryParser.RequirePass(niEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
             {
                 throw new InvalidOperationException("base-iso-noiommu expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(niEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS hybrid ISO ok (CD-ROM+VT-d, GPT+noiommu, images=7, exit=33, delta=0)");
+            AssertIsoIommuConsoleOutput(niSerial, niEvents, "base-iso-noiommu", expectedActive: 0, expectedEventKind: "none", expectedConsoleValue: "disabled", assertNoPcieServices: true);
+            if (!niSerial.Contains("volume_backend   RAMDisk", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("base-iso-noiommu expected volume_backend RAMDisk");
+            }
+
+            string serialLogAmdVi = Path.Combine(repoRoot, "artifacts", "serial-base-iso-amdvi.log");
+            string serialSockAmdVi = Path.Combine(repoRoot, "artifacts", "ser-base-iso-amdvi.sock");
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            foreach (string p in new[] { serialLogAmdVi, serialSockAmdVi })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            var psiAmdVi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] argsAmdVi =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "ide-cd,drive=cd0,bootindex=1",
+                "-device", "amd-iommu,intremap=on,dma-remap=on,xtsup=on",
+                "-chardev", $"socket,id=ser0,path={serialSockAmdVi},server=on,wait=off,logfile={serialLogAmdVi}",
+                "-serial", "chardev:ser0",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in argsAmdVi)
+            {
+                psiAmdVi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS hybrid ISO CD-ROM + AMD-Vi boot...");
+            using (Process proc = Process.Start(psiAmdVi) ?? throw new InvalidOperationException("Failed to start QEMU for base-iso-amdvi"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLogAmdVi, "[PASS] BOOT_READY", 25000);
+                    SendSerialCommandLines(serialSockAmdVi, ["system status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("base-iso-amdvi did not halt cleanly");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLogAmdVi));
+                        throw new InvalidOperationException($"base-iso-amdvi expected exit 33, got {proc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(serialSockAmdVi))
+                    {
+                        File.Delete(serialSockAmdVi);
+                    }
+                }
+            }
+
+            string amdViSerial = File.ReadAllText(serialLogAmdVi);
+            List<TelemetryEvent> amdViEvents = TelemetryParser.Parse(amdViSerial);
+            AssertCommonEarlyBootEvents(amdViEvents, "base-iso-amdvi");
+            if (TelemetryParser.RequirePass(amdViEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("base-iso-amdvi expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(amdViEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertIsoIommuConsoleOutput(amdViSerial, amdViEvents, "base-iso-amdvi", expectedActive: 1, expectedEventKind: "amdvi", expectedConsoleValue: "AMD-Vi", assertNoPcieServices: false);
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS hybrid ISO ok (CD-ROM+VT-d, CD-ROM+AMD-Vi, GPT+noiommu, images=7, exit=33, delta=0)");
+        }
+
+        /// <summary>Asserts that kernel IOMMU telemetry, console startup notice, `system status`, and optional `service list` output agree.</summary>
+        /// <param name="serialOutput">Captured serial log text.</param>
+        /// <param name="events">Parsed telemetry events from <paramref name="serialOutput"/>.</param>
+        /// <param name="label">Check label for error diagnostics.</param>
+        /// <param name="expectedActive">Expected kernel IOMMU active flag (0 or 1).</param>
+        /// <param name="expectedEventKind">Expected kernel IOMMU kind string (`none`, `vtd`, `amdvi`, or `smmuv3`).</param>
+        /// <param name="expectedConsoleValue">Expected `iommu` row value from `system status`.</param>
+        /// <param name="assertNoPcieServices">True to assert that `service list` exposes no PCIe driver services.</param>
+        internal static void AssertIsoIommuConsoleOutput(
+            string serialOutput,
+            List<TelemetryEvent> events,
+            string label,
+            ulong expectedActive,
+            string expectedEventKind,
+            string expectedConsoleValue,
+            bool assertNoPcieServices)
+        {
+            TelemetryEvent iommuEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            ulong actualActive = iommuEv.GetUInt64("active");
+            string actualKind = iommuEv.GetString("kind");
+            if (actualActive != expectedActive || !string.Equals(actualKind, expectedEventKind, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"{label}: expected kernel iommu active={expectedActive} kind={expectedEventKind}, got active={actualActive} kind={actualKind}");
+            }
+
+            const string DisabledNotice = "Notice: IOMMU disabled";
+            bool sawNotice = serialOutput.Contains(DisabledNotice, StringComparison.Ordinal);
+            if (expectedActive == 0 && !sawNotice)
+            {
+                throw new InvalidOperationException($"{label}: expected disabled IOMMU startup notice on console output");
+            }
+            if (expectedActive != 0 && sawNotice)
+            {
+                throw new InvalidOperationException($"{label}: unexpected disabled IOMMU startup notice when IOMMU is active");
+            }
+
+            string? iommuRowValue = null;
+            foreach (string rawLine in serialOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                string trimmed = rawLine.Trim();
+                if (!trimmed.StartsWith("iommu", StringComparison.Ordinal) || trimmed.Length <= 5 || !char.IsWhiteSpace(trimmed[5]))
+                {
+                    continue;
+                }
+                iommuRowValue = trimmed.Substring(5).Trim();
+                break;
+            }
+            if (!string.Equals(iommuRowValue, expectedConsoleValue, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"{label}: expected `system status` iommu row '{expectedConsoleValue}', got '{iommuRowValue ?? "<missing>"}'");
+            }
+
+            if (assertNoPcieServices)
+            {
+                string[] forbiddenServices = ["BLK.AHCI", "HID.IN", "NET.IP", "BLK.USB", "NET.USB"];
+                foreach (string svc in forbiddenServices)
+                {
+                    if (serialOutput.Contains(svc, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException($"{label}: unexpected PCIe service '{svc}' started with IOMMU disabled");
+                    }
+                }
+            }
         }
 
         /// <summary>Validates ISO-9660 PVD, El Torito EFI boot catalog checksum, and primary/backup GPT signatures on a hybrid ISO image.</summary>

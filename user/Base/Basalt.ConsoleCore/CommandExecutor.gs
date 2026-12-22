@@ -914,6 +914,11 @@ public class CommandExecutor {
             } else {
                 1UL
             }
+            let iommuActive = if BootInfoBase != 0UL {
+                SipAbi.ReadU8(BootInfoBase + 0x1CUL)
+            } else {
+                0U
+            }
             let iommuKind = if BootInfoBase != 0UL {
                 SipAbi.ReadU8(BootInfoBase + 0x1DUL)
             } else {
@@ -924,12 +929,16 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "iommu",
-                if iommuKind == 1U {
+                if iommuActive == 0U {
+                    "disabled"
+                } else if iommuKind == 1U {
                     "Intel VT-d"
                 } else if iommuKind == 2U {
                     "AMD-Vi"
+                } else if iommuKind == 3U {
+                    "ARM SMMUv3"
                 } else {
-                    "active"
+                    "unknown"
                 }
             )
             AddKvBytes(result, "memory_total", CachedTotalFrames * 4096UL)
@@ -1204,8 +1213,10 @@ public class CommandExecutor {
                         "amd-vi"
                     } else if iommuBackend == 3UL {
                         "arm-smmuv3"
-                    } else {
+                    } else if iommuBackend == 0UL {
                         "none"
+                    } else {
+                        "unknown"
                     }
                 )
                 AddKvU64(result, "pcie_devices", pcieDevs)
