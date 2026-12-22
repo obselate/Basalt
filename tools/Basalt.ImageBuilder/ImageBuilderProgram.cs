@@ -715,7 +715,22 @@ namespace Basalt.ImageBuilder
             File.Copy(xhciExe, stagedXhci, overwrite: true);
             File.Copy(netExe, stagedNet, overwrite: true);
             File.Copy(consoleExe, stagedConsole, overwrite: true);
-            File.WriteAllText(stagedBootCfg, "root=SUPERVISOR profile=default auto_halt=0\n", Encoding.ASCII);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: false,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
+            string objDir = Path.Combine(artifactsDir, "obj");
+            Directory.CreateDirectory(objDir);
+            string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: false,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.x64.CFG"), hwcheckBootCfg, Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-base-esp.img");
             Fat32PartitionWriter.StagedFile[] bootFiles = [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)];

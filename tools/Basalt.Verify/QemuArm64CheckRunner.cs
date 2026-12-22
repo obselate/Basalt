@@ -450,6 +450,7 @@ namespace Basalt.Verify
             RunArm64UsbInstallerCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseHwCheckReadOnlyCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseIsoCdromCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw);
+            RunArm64BootSetRejectionCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
 
             if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
             {
@@ -682,6 +683,93 @@ namespace Basalt.Verify
                 }
             }
             Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS hybrid ISO CD-ROM ok (SMMUv3+noiommu, images=7, delta=0)");
+        }
+
+        /// <summary>Verifies ARM64 pre-execution boot-set authentication rejects a missing Base SIP and a tampered Base SIP before root_handoff.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64BootSetRejectionCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string missingEsp = Path.Combine(repoRoot, "artifacts", "basalt-arm64-bootset-missing.img");
+            string tamperEsp = Path.Combine(repoRoot, "artifacts", "basalt-arm64-bootset-tampered.img");
+            string missingLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-bootset-missing.log");
+            string tamperLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-bootset-tampered.log");
+            File.Copy(baseEsp, missingEsp, overwrite: true);
+            File.Copy(baseEsp, tamperEsp, overwrite: true);
+            DualBootInstallerDiskHelper.DeleteEspFile(missingEsp, 2048UL, "EFI/BASALT/NET.EXE");
+            DualBootInstallerDiskHelper.TamperEspFileByte(tamperEsp, 2048UL, "EFI/BASALT/CONSOLE.EXE");
+            foreach (string p in new[] { missingLog, tamperLog })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            foreach ((string label, string espPath, string logPath) in new[]
+            {
+                ("missing NET.EXE", missingEsp, missingLog),
+                ("tampered CONSOLE.EXE", tamperEsp, tamperLog)
+            })
+            {
+                List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, espPath, logPath, enableSmmuV3: true);
+                using Process proc = StartQemu(qemuPath, args, repoRoot);
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    string output = string.Empty;
+                    while (sw.ElapsedMilliseconds < 20000)
+                    {
+                        if (File.Exists(logPath))
+                        {
+                            using var sr = new StreamReader(new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                            output = sr.ReadToEnd();
+                            if (output.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal))
+                            {
+                                break;
+                            }
+                        }
+                        if (proc.HasExited)
+                        {
+                            break;
+                        }
+                        Thread.Sleep(200);
+                    }
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(3000);
+                    }
+                    if (File.Exists(logPath))
+                    {
+                        using var sr = new StreamReader(new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                        output = sr.ReadToEnd();
+                    }
+                    if (!output.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                        output.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                        output.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(output);
+                        throw new InvalidOperationException($"ARM64 pre-execution boot-set auth failed to reject {label} before root_handoff");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+            }
+            Console.WriteLine("[VERIFY] QEMU ARM64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE halted before Supervisor)");
         }
 
         /// <summary>Boots ARM64 Shippable Base OS with NVMe, Intel e1000e behind SMMUv3, xHCI USB keyboard, and QMP, fetches an HTTPS TLS 1.3 payload and writes a file to BasaltFS, syncs, halts cleanly, and verifies on-disk persistence.</summary>
@@ -1094,7 +1182,7 @@ namespace Basalt.Verify
             DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(
                 baseEsp,
                 hwEsp,
-                "root=SUPERVISOR profile=hwcheck auto_halt=1\n",
+                File.ReadAllText(Path.Combine(repoRoot, "artifacts", "obj", "BOOT.hwcheck.arm64.CFG")),
                 out byte[] espShaBefore);
             DualBootInstallerDiskHelper.BuildCanaryRawDisk(nvmeImg, 64, out byte[] nvmeShaBefore);
             if (File.Exists(serialLog))

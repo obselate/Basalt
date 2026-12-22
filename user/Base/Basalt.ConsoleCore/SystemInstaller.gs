@@ -293,7 +293,7 @@ public shared class InstallCommandHandler {
             ok = WriteVerifiedBaseImagesToEsp(exec, prov, basaltCl, bootCl, archKind)
         }
         if ok {
-            ok = WriteDefaultBootConfig(prov, basaltCl)
+            ok = WriteDefaultBootConfig(exec, prov, basaltCl)
         }
         if ok {
             ok = WriteNvramRequestFile(prov, basaltCl, archKind)
@@ -417,7 +417,7 @@ public shared class InstallCommandHandler {
             ok = WriteVerifiedBaseImagesToEsp(exec, prov, basaltCl, bootCl, archKind)
         }
         if ok {
-            ok = WriteDefaultBootConfig(prov, basaltCl)
+            ok = WriteDefaultBootConfig(exec, prov, basaltCl)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -620,6 +620,20 @@ public shared class InstallCommandHandler {
                 ok = prov.WriteOrReplaceFile(bootCl, fname, imgAddr, imgLen32)
             }
             i = i + 1
+        }
+        let cfgPathBuf = [16]uint8{}
+        var cfgPathLen int32 = 0
+        TextBuf.AppendLiteral(cfgPathBuf, ref cfgPathLen, 16, "esp/BOOT.CFG")
+        let cfgIdx = BpkgArchiveAndManifest.FindEntryByPath(OtaBundleMapBase, _otaParsed.FileCount, cfgPathBuf, cfgPathLen)
+        if ok && cfgIdx >= 0 {
+            let cfgRec = OtaBundleMapBase + BpkgProtocol.HeaderBytes + (uint64(cfgIdx) * BpkgProtocol.DirEntryBytes)
+            let cfgOff = SipAbi.ReadU64(cfgRec + 0x00UL)
+            let cfgLen = SipAbi.ReadU64(cfgRec + 0x08UL)
+            if cfgLen > 0UL && cfgLen <= 4096UL {
+                ok = prov.WriteOrReplaceFile(basaltCl, "BOOT.CFG", OtaBundleMapBase + cfgOff, uint32(cfgLen))
+            } else {
+                ok = false
+            }
         }
         if ok {
             ok = prov.FlushDisk()
@@ -965,36 +979,33 @@ public shared class InstallCommandHandler {
         return true
     }
 
-    /// Writes the default Shippable Base OS `\EFI\BASALT\BOOT.CFG` file to the target ESP.
+    /// Writes the active slot's authenticated signed `\EFI\BASALT\BOOT.CFG` file to the target ESP.
+    /// @param exec Owning CommandExecutor used to request the authenticated `BOOT.CFG` VMO from Supervisor.
     /// @param prov Mounted FAT32 ESP provisioner.
     /// @param basaltCl Starting cluster of `\EFI\BASALT`.
-    /// @returns True when BOOT.CFG was written cleanly.
-    private func WriteDefaultBootConfig(prov Fat32EspProvisioner, basaltCl uint32) bool {
-        let cfg = "root=SUPERVISOR profile=boot seed=0x123456789ABCDEF0\n"
-        var vmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out vmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            vmo,
-            BootImageMapBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L {
-            if vmo != 0UL {
-                let _ = SipAbi.CapRevoke(vmo, 1UL)
+    /// @returns True when the signed BOOT.CFG was written cleanly.
+    private func WriteDefaultBootConfig(exec CommandExecutor, prov Fat32EspProvisioner, basaltCl uint32) bool {
+        var cfgVmo uint64 = 0UL
+        var cfgBytes uint64 = 0UL
+        var cfgFlags uint64 = 0UL
+        var cfgArch uint64 = 0UL
+        if !FetchBootImageVmo(exec, 0x00474643544F4F42UL, out cfgVmo, out cfgBytes, out cfgFlags, out cfgArch) ||
+            cfgVmo == 0UL ||
+            cfgBytes == 0UL ||
+            cfgBytes > 4096UL {
+            if cfgVmo != 0UL {
+                let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
             }
             return false
         }
-        var i int32 = 0
-        while i < cfg.Length {
-            SipAbi.WriteU8(BootImageMapBase + uint64(i), uint8(cfg[i]))
-            i = i + 1
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
+            return false
         }
-        let ok = prov.WriteOrReplaceFile(basaltCl, "BOOT.CFG", BootImageMapBase, uint32(cfg.Length))
-        let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        let ok = prov.WriteOrReplaceFile(basaltCl, "BOOT.CFG", BootImageMapBase, uint32(cfgBytes))
+        let _ = SipAbi.VmoUnmap(0UL, cfgVmo, BootImageMapBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(cfgVmo, 1UL)
         return ok
     }
 

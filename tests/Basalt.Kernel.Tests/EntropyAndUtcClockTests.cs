@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Basalt.ImageBuilder;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Uefi;
 
@@ -187,7 +188,192 @@ namespace Basalt.Kernel.Tests
             UefiEntropyAndTime.CapturePreExitBootServices(&st, 0x3000UL);
             Assert((UefiEntropyAndTime.EntropySourceFlags & UefiEntropyAndTime.EntropySourceUefiRng) == 0u, "All-0xFF EFI_RNG output must be rejected");
 
+            UefiEntropyAndTime.MixHardwareEntropy(0u, null, 0, 0x4444UL);
+            Assert(UefiEntropyAndTime.EntropySourceFlags == 0u, "No hardware entropy must keep EntropySourceFlags == 0");
+            Assert(UefiEntropyAndTime.SeedWord0 == 0UL && UefiEntropyAndTime.SeedWord7 == 0UL, "No hardware entropy must not synthesize seed words from cycle counter");
+
             UefiEntropyAndTime.Reset();
+            TestBootSetAuthenticatorContracts();
+        }
+
+        /// <summary>Verifies <see cref="BootSetAuthenticator"/> accepts valid x64 and ARM64 signed boot sets and rejects every tamper, omission, arch mismatch, policy violation, and extra-SIP case.</summary>
+        private static void TestBootSetAuthenticatorContracts()
+        {
+            ulong[] tags =
+            [
+                0x0000_0000_4943_4841UL,
+                0x0045_4C4F_534E_4F43UL,
+                0x0000_0000_0000_5346UL,
+                0x0000_0000_0054_454EUL,
+                0x0000_0000_454D_564EUL,
+                0x5349_5652_4550_5553UL,
+                0x0000_0000_4943_4858UL
+            ];
+
+            VerifyBootSetForArch(isArm64: false, expectedMachine: 0x8664u, tags);
+            VerifyBootSetForArch(isArm64: true, expectedMachine: 0xAA64u, tags);
+        }
+
+        /// <summary>Runs valid and adversarial <see cref="BootSetAuthenticator"/> cases for one target architecture.</summary>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="expectedMachine">PE32+ machine code (`0x8664` or `0xAA64`).</param>
+        /// <param name="tags">Canonical 7 Base OS SIP tags.</param>
+        private static void VerifyBootSetForArch(bool isArm64, uint expectedMachine, ulong[] tags)
+        {
+            byte[] kernel = MakeMinimalPe32Plus(expectedMachine, 0x10);
+            byte[][] sips = new byte[7][];
+            for (int i = 0; i < 7; i++)
+            {
+                sips[i] = MakeMinimalPe32Plus(expectedMachine, (byte)(0x20 + i));
+            }
+            string signedCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.0",
+                kernel,
+                sips);
+            byte[] cfgBytes = System.Text.Encoding.ASCII.GetBytes(signedCfg);
+
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Valid signed boot set must authenticate");
+
+            byte[] badCfg = (byte[])cfgBytes.Clone();
+            badCfg[20] ^= 0x01;
+            Assert(InvokeBootSetAuth(badCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Modified BOOT.CFG must fail signature");
+
+            byte[] unsignedCfg = System.Text.Encoding.ASCII.GetBytes("root=SUPERVISOR profile=default auto_halt=0\n");
+            Assert(InvokeBootSetAuth(unsignedCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Unsigned BOOT.CFG must fail");
+
+            Assert(InvokeBootSetAuth(cfgBytes, true, expectedMachine, kernel, tags, sips) == BootSetAuthResult.LoadOptionsViolation, "Disallowed LoadOptions must fail");
+
+            uint wrongMachine = isArm64 ? 0x8664u : 0xAA64u;
+            Assert(InvokeBootSetAuth(cfgBytes, false, wrongMachine, kernel, tags, sips) == BootSetAuthResult.ArchMismatch, "Wrong architecture must fail");
+
+            byte[] badKernel = (byte[])kernel.Clone();
+            badKernel[200] ^= 0x01;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, badKernel, tags, sips) == BootSetAuthResult.KernelMismatch, "Modified kernel must fail");
+
+            for (int i = 0; i < 7; i++)
+            {
+                byte[] orig = sips[i];
+                byte[] tampered = (byte[])orig.Clone();
+                tampered[200] ^= 0x01;
+                sips[i] = tampered;
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.SipDigestMismatch, "Tampered SIP must fail");
+                sips[i] = orig;
+
+                byte[][] missingSips = new byte[6][];
+                ulong[] missingTags = new ulong[6];
+                int dst = 0;
+                for (int j = 0; j < 7; j++)
+                {
+                    if (j == i)
+                    {
+                        continue;
+                    }
+                    missingSips[dst] = sips[j];
+                    missingTags[dst] = tags[j];
+                    dst++;
+                }
+                Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, missingTags, missingSips) == BootSetAuthResult.IncompleteOrExtraSips, "Missing SIP must fail");
+            }
+
+            byte[][] extraSips = new byte[8][];
+            ulong[] extraTags = new ulong[8];
+            for (int i = 0; i < 7; i++)
+            {
+                extraSips[i] = sips[i];
+                extraTags[i] = tags[i];
+            }
+            extraSips[7] = MakeMinimalPe32Plus(expectedMachine, 0x99);
+            extraTags[7] = 0x4B48434E52454BUL;
+            Assert(InvokeBootSetAuth(cfgBytes, false, expectedMachine, kernel, extraTags, extraSips) == BootSetAuthResult.IncompleteOrExtraSips, "Extra unauthorized image must fail");
+
+            byte[] hwcheckCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=hwcheck auto_halt=0", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(hwcheckCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Signed hwcheck policy must authenticate");
+
+            byte[] badPolicyCfg = System.Text.Encoding.ASCII.GetBytes(
+                BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=memory-caps auto_halt=1", "1.0.0", kernel, sips));
+            Assert(InvokeBootSetAuth(badPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "Disallowed Base OS policy must fail");
+        }
+
+        /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>
+        /// <param name="cfgBytes">ASCII `BOOT.CFG` bytes.</param>
+        /// <param name="loadOptsForbidden">Simulated LoadOptions policy violation flag.</param>
+        /// <param name="expectedMachine">Expected PE32+ machine code.</param>
+        /// <param name="kernelBytes">Kernel image bytes.</param>
+        /// <param name="tags">Staged SIP tags.</param>
+        /// <param name="sips">Staged SIP byte arrays.</param>
+        /// <returns>Authentication outcome.</returns>
+        private static BootSetAuthResult InvokeBootSetAuth(
+            byte[] cfgBytes,
+            bool loadOptsForbidden,
+            uint expectedMachine,
+            byte[] kernelBytes,
+            ulong[] tags,
+            byte[][] sips)
+        {
+            BootConfig parsed = BootOptions.CreateDefault();
+            fixed (byte* cfgPtr = cfgBytes)
+            fixed (byte* kernPtr = kernelBytes)
+            fixed (ulong* tagPtr = tags)
+            {
+                BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref parsed);
+                byte** dataPtrs = stackalloc byte*[sips.Length];
+                nuint* lens = stackalloc nuint[sips.Length];
+                System.Runtime.InteropServices.GCHandle[] pins = new System.Runtime.InteropServices.GCHandle[sips.Length];
+                try
+                {
+                    for (int i = 0; i < sips.Length; i++)
+                    {
+                        pins[i] = System.Runtime.InteropServices.GCHandle.Alloc(sips[i], System.Runtime.InteropServices.GCHandleType.Pinned);
+                        dataPtrs[i] = (byte*)pins[i].AddrOfPinnedObject();
+                        lens[i] = (nuint)sips[i].Length;
+                    }
+                    return BootSetAuthenticator.VerifyBootSet(
+                        cfgPtr,
+                        cfgBytes.Length,
+                        in parsed,
+                        loadOptsForbidden,
+                        expectedMachine,
+                        kernPtr,
+                        (nuint)kernelBytes.Length,
+                        (uint)sips.Length,
+                        tagPtr,
+                        dataPtrs,
+                        lens);
+                }
+                finally
+                {
+                    for (int i = 0; i < pins.Length; i++)
+                    {
+                        if (pins[i].IsAllocated)
+                        {
+                            pins[i].Free();
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>Builds a minimal 256-byte synthetic PE32+ header buffer for unit testing <see cref="BootSetAuthenticator"/>.</summary>
+        /// <param name="machine">COFF machine identifier (`0x8664` or `0xAA64`).</param>
+        /// <param name="salt">Payload byte making each test image digest distinct.</param>
+        /// <returns>256-byte synthetic PE32+ array.</returns>
+        private static byte[] MakeMinimalPe32Plus(uint machine, byte salt)
+        {
+            byte[] pe = new byte[256];
+            pe[0] = (byte)'M';
+            pe[1] = (byte)'Z';
+            pe[0x3C] = 0x80;
+            pe[0x80] = (byte)'P';
+            pe[0x81] = (byte)'E';
+            pe[0x84] = (byte)(machine & 0xFFu);
+            pe[0x85] = (byte)((machine >> 8) & 0xFFu);
+            pe[0x98] = 0x0B;
+            pe[0x99] = 0x02;
+            pe[200] = salt;
+            return pe;
         }
 
         /// <summary>Unmanaged UEFI RuntimeServices.GetTime mock callback.</summary>

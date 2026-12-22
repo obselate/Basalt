@@ -4416,7 +4416,7 @@ public class CommandExecutor {
         if hasUefi {
             return "uefi-rng"
         }
-        return "boot-fallback"
+        return "unavailable"
     }
 
     /// Queries BasaltFS v2 created and modified UTC timestamps for <paramref name="ino"/> and appends rows to <paramref name="tbl"/>.

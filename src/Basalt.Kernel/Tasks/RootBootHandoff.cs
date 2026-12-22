@@ -246,6 +246,16 @@ namespace Basalt.Kernel.Tasks
                 platformExt.BootEntropySeed[0] ^= freshHwSeed;
                 platformExt.EntropySourceFlags |= ArchHal.HardwareEntropyFlags;
             }
+            byte* bootCfgPtr = UefiSipImageReader.GetBootCfgPtr();
+            nuint bootCfgLen = UefiSipImageReader.StagedBootCfgBytes;
+            if (bootCfgPtr != null && bootCfgLen > 0 && bootCfgLen <= PageTables.Page4K &&
+                VmoStore.Create(rootTask, PageTables.Page4K, 0, out ulong cfgVmoHandle) == KernelStatus.Ok &&
+                VmoStore.WriteBytes(rootTask, cfgVmoHandle, 0UL, bootCfgPtr, (ulong)bootCfgLen) == KernelStatus.Ok &&
+                TaskManager.TryAttenuateHandleRights(rootTask, cfgVmoHandle, ObjectKind.Vmo, BootRoRights, out ulong cfgRoHandle))
+            {
+                platformExt.BootCfgVmoHandle = cfgRoHandle;
+                platformExt.BootCfgBytes = (ulong)bootCfgLen;
+            }
             ulong actualPlatformExtOffset = (((ulong)hdr.ImageTableOffset + ((ulong)hdr.ImageCount * (ulong)sizeof(BasaltBootImageEntry))) + 63UL) & ~63UL;
 
             if (VmoStore.WriteBytes(rootTask, bootInfoRootVmo, actualPlatformExtOffset, (byte*)&platformExt, (ulong)sizeof(BasaltBootPlatformExt)) != KernelStatus.Ok ||

@@ -155,6 +155,9 @@ public shared class PackageServiceHost {
     /// True when <see cref="_localDevPub"/> and <see cref="_localDevSeed"/> are loaded from `/system/keys/`.
     private var _localDevReady bool = false
 
+    /// Explicit RPC error code recorded by the most recent local developer key initialization attempt.
+    private var _localDevError int32 = 0
+
     /// Current SipHeap-backed installed package table capacity (starts at 16, grows dynamically up to 256).
     private var _pkgCap int32 = 16
 
@@ -312,6 +315,7 @@ public shared class PackageServiceHost {
         Ring3PeChildLauncher.SetExpectedMachine(_hostMachine)
         CloseFsClientSession()
         _localDevReady = false
+        _localDevError = 0
 
         if !EnsureTrackedVmo() {
             return
@@ -345,6 +349,7 @@ public shared class PackageServiceHost {
             _dynTrackedVmo = 0UL
         }
         _localDevReady = false
+        _localDevError = 0
     }
 
     /// Copies <paramref name="byteLen"/> bytes from untrusted caller VMO <paramref name="callerVmo"/> into a private Supervisor-owned read-only VMO mapped at <paramref name="dstMapBase"/>, closing <paramref name="callerVmo"/> immediately to eliminate TOCTOU double-fetch races.
@@ -637,7 +642,15 @@ public shared class PackageServiceHost {
         }
         EnsureSystemKeysOnFs()
         let idLen = ReadRingSlice(dirRingVaddr, name0, name1, _idTmp, 48)
-        if !_localDevReady || idLen < 7 || exeBytes < 128UL || exeBytes > 2097152UL {
+        if !_localDevReady {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            if _localDevError != 0 {
+                return _localDevError
+            }
+            return SipServiceProtocol.RpcErrKeyPersistFailed
+        }
+        if idLen < 7 || exeBytes < 128UL || exeBytes > 2097152UL {
             let _ = SipAbi.CapRevoke(exeVmo, 1UL)
             let _ = SipAbi.CapRevoke(outVmo, 1UL)
             return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -3378,13 +3391,87 @@ public shared class PackageServiceHost {
         return ok
     }
 
-    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and `/system/keys/local-dev.{seed,pub}` exist on BasaltFS v2.
+    /// Checks whether a local developer seed matches all-zero or a legacy deterministic boot-seed derivation.
+    /// @param seed Seed buffer of at least `BpkgProtocol.LocalDevSeedBytes` bytes.
+    /// @returns True when the seed must be replaced with a freshly generated hardware-entropy credential.
+    private func IsLegacyDeterministicDevSeed(seed[]uint8) bool {
+        var anyNonZero uint8 = 0U
+        var i int32 = 0
+        while i < BpkgProtocol.LocalDevSeedBytes {
+            anyNonZero = anyNonZero | seed[i]
+            i = i + 1
+        }
+        if anyNonZero == 0U {
+            return true
+        }
+        let seedInput = [32]uint8{}
+        let candidate = [89]uint8{}
+        let legacySeeds = [3]uint64{0xBADA550000000001UL, 0x123456789ABCDEF0UL, _seed}
+        var matched = false
+        var k int32 = 0
+        while k < 3 && !matched {
+            let legacySeed = legacySeeds[k]
+            BpkgProtocol.WriteU64Le(seedInput, 0, legacySeed ^ 0x424153414C544445UL)
+            BpkgProtocol.WriteU64Le(seedInput, 8, 0x564B455930303032UL)
+            BpkgProtocol.WriteU64Le(seedInput, 16, legacySeed + 0x9E3779B97F4A7C15UL)
+            BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534138UL)
+            Shake256AndCrypto.Shake256Once(
+                seedInput,
+                0,
+                32,
+                candidate,
+                0,
+                BpkgProtocol.LocalDevSeedBytes
+            )
+            if Shake256AndCrypto.ConstantTimeEquals(
+                seed,
+                0,
+                candidate,
+                0,
+                BpkgProtocol.LocalDevSeedBytes
+            ) {
+                matched = true
+            }
+            k = k + 1
+        }
+        Shake256AndCrypto.ZeroBytes(seedInput, 0, 32)
+        Shake256AndCrypto.ZeroBytes(candidate, 0, BpkgProtocol.LocalDevSeedBytes)
+        SipHeap.Release(seedInput)
+        SipHeap.Release(candidate)
+        return matched
+    }
+
+    /// Derives the Ed448 + ML-DSA-87 hybrid public key from <paramref name="seed"/> into <paramref name="outPub"/>.
+    /// @param seed 89-byte local developer seed.
+    /// @param outPub Destination 2,649-byte hybrid public key buffer.
+    private func DeriveLocalDevPublicKey(seed[]uint8, outPub[]uint8) void {
+        var i int32 = 0
+        while i < BpkgProtocol.Ed448KeyBytes {
+            _edSeedTmp[i] = seed[i]
+            i = i + 1
+        }
+        i = 0
+        while i < 32 {
+            _mlSeedTmp[i] = seed[BpkgProtocol.Ed448KeyBytes + i]
+            i = i + 1
+        }
+        Ed448.PublicFromSeed(_edSeedTmp, 0, outPub, 0)
+        MlDsa87.KeyGenFromSeed(_mlSeedTmp, 0, outPub, BpkgProtocol.Ed448KeyBytes)
+        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, BpkgProtocol.Ed448KeyBytes)
+        Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
+    }
+
+    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and unique hardware-entropy `/system/keys/local-dev.{seed,pub}` exist on BasaltFS v2.
     private func EnsureSystemKeysOnFs() void {
         if _fsClientEp == 0UL {
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrPeerClosed
             return
         }
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrKeyPersistFailed
             return
         }
 
@@ -3406,37 +3493,110 @@ public shared class PackageServiceHost {
             if FsReadSmallFileByInode(seedIno, _localDevSeed, BpkgProtocol.LocalDevSeedBytes, out sLen) &&
                 sLen == BpkgProtocol.LocalDevSeedBytes &&
                 FsReadSmallFileByInode(pubIno, _localDevPub, BpkgProtocol.HybridPubKeyBytes, out pLen) &&
-                pLen == BpkgProtocol.HybridPubKeyBytes {
-                _localDevReady = true
-                return
+                pLen == BpkgProtocol.HybridPubKeyBytes &&
+                !IsLegacyDeterministicDevSeed(_localDevSeed) {
+                let verifyPub = [2649]uint8{}
+                DeriveLocalDevPublicKey(_localDevSeed, verifyPub)
+                let pubMatches = Shake256AndCrypto.ConstantTimeEquals(
+                    verifyPub,
+                    0,
+                    _localDevPub,
+                    0,
+                    BpkgProtocol.HybridPubKeyBytes
+                )
+                Shake256AndCrypto.ZeroBytes(verifyPub, 0, BpkgProtocol.HybridPubKeyBytes)
+                SipHeap.Release(verifyPub)
+                if pubMatches {
+                    _localDevReady = true
+                    _localDevError = 0
+                    return
+                }
             }
         }
 
-        let seedInput = [32]uint8{}
-        BpkgProtocol.WriteU64Le(seedInput, 0, _seed ^ 0x424153414C544445UL)
-        BpkgProtocol.WriteU64Le(seedInput, 8, 0x564B455930303032UL)
-        BpkgProtocol.WriteU64Le(seedInput, 16, _seed + 0x9E3779B97F4A7C15UL)
-        BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534138UL)
-        Shake256AndCrypto.Shake256Once(seedInput, 0, 32, _localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
-        SipHeap.Release(seedInput)
+        if !HardwareCsprng.IsSeeded || HardwareCsprng.EntropyFlags == 0U {
+            Shake256AndCrypto.ZeroBytes(_localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
+            Shake256AndCrypto.ZeroBytes(_localDevPub, 0, BpkgProtocol.HybridPubKeyBytes)
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrNoEntropy
+            return
+        }
 
-        var i int32 = 0
-        while i < BpkgProtocol.Ed448KeyBytes {
-            _edSeedTmp[i] = _localDevSeed[i]
-            i = i + 1
+        let rngChunk0 = [32]uint8{}
+        let rngChunk1 = [32]uint8{}
+        let rngChunk2 = [32]uint8{}
+        let gotRng = HardwareCsprng.TryFillBytes32(0x4C4445564B455931UL, rngChunk0) &&
+            HardwareCsprng.TryFillBytes32(0x4C4445564B455932UL, rngChunk1) &&
+            HardwareCsprng.TryFillBytes32(0x4C4445564B455933UL, rngChunk2)
+        if !gotRng {
+            Shake256AndCrypto.ZeroBytes(rngChunk0, 0, 32)
+            Shake256AndCrypto.ZeroBytes(rngChunk1, 0, 32)
+            Shake256AndCrypto.ZeroBytes(rngChunk2, 0, 32)
+            SipHeap.Release(rngChunk0)
+            SipHeap.Release(rngChunk1)
+            SipHeap.Release(rngChunk2)
+            Shake256AndCrypto.ZeroBytes(_localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
+            Shake256AndCrypto.ZeroBytes(_localDevPub, 0, BpkgProtocol.HybridPubKeyBytes)
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrNoEntropy
+            return
         }
-        i = 0
-        while i < 32 {
-            _mlSeedTmp[i] = _localDevSeed[BpkgProtocol.Ed448KeyBytes + i]
-            i = i + 1
+
+        var idx int32 = 0
+        while idx < 32 {
+            _localDevSeed[idx] = rngChunk0[idx]
+            _localDevSeed[32 + idx] = rngChunk1[idx]
+            idx = idx + 1
         }
-        Ed448.PublicFromSeed(_edSeedTmp, 0, _localDevPub, 0)
-        MlDsa87.KeyGenFromSeed(_mlSeedTmp, 0, _localDevPub, BpkgProtocol.Ed448KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, BpkgProtocol.Ed448KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
-        let _ = FsWriteBytesFile(keysIno, "local-dev.seed", _localDevSeed, BpkgProtocol.LocalDevSeedBytes)
-        let _ = FsWriteBytesFile(keysIno, "local-dev.pub", _localDevPub, BpkgProtocol.HybridPubKeyBytes)
+        idx = 0
+        while idx < (BpkgProtocol.LocalDevSeedBytes - 64) {
+            _localDevSeed[64 + idx] = rngChunk2[idx]
+            idx = idx + 1
+        }
+        Shake256AndCrypto.ZeroBytes(rngChunk0, 0, 32)
+        Shake256AndCrypto.ZeroBytes(rngChunk1, 0, 32)
+        Shake256AndCrypto.ZeroBytes(rngChunk2, 0, 32)
+        SipHeap.Release(rngChunk0)
+        SipHeap.Release(rngChunk1)
+        SipHeap.Release(rngChunk2)
+
+        DeriveLocalDevPublicKey(_localDevSeed, _localDevPub)
+        let okSeed = FsWriteBytesFile(keysIno, "local-dev.seed", _localDevSeed, BpkgProtocol.LocalDevSeedBytes)
+        let okPub = okSeed && FsWriteBytesFile(keysIno, "local-dev.pub", _localDevPub, BpkgProtocol.HybridPubKeyBytes)
+        if !okPub {
+            Shake256AndCrypto.ZeroBytes(_localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
+            Shake256AndCrypto.ZeroBytes(_localDevPub, 0, BpkgProtocol.HybridPubKeyBytes)
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrKeyPersistFailed
+            return
+        }
+        SyncFsVolume()
+
+        let checkSeedIno = LookupChildLiteral(keysIno, "local-dev.seed")
+        let checkPubIno = LookupChildLiteral(keysIno, "local-dev.pub")
+        var checkSeedLen int32 = 0
+        var checkPubLen int32 = 0
+        let checkBuf = [2649]uint8{}
+        let readOk = checkSeedIno != 0U &&
+            checkPubIno != 0U &&
+            FsReadSmallFileByInode(checkSeedIno, checkBuf, BpkgProtocol.LocalDevSeedBytes, out checkSeedLen) &&
+            checkSeedLen == BpkgProtocol.LocalDevSeedBytes &&
+            Shake256AndCrypto.ConstantTimeEquals(checkBuf, 0, _localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes) &&
+            FsReadSmallFileByInode(checkPubIno, checkBuf, BpkgProtocol.HybridPubKeyBytes, out checkPubLen) &&
+            checkPubLen == BpkgProtocol.HybridPubKeyBytes &&
+            Shake256AndCrypto.ConstantTimeEquals(checkBuf, 0, _localDevPub, 0, BpkgProtocol.HybridPubKeyBytes)
+        Shake256AndCrypto.ZeroBytes(checkBuf, 0, BpkgProtocol.HybridPubKeyBytes)
+        SipHeap.Release(checkBuf)
+        if !readOk {
+            Shake256AndCrypto.ZeroBytes(_localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
+            Shake256AndCrypto.ZeroBytes(_localDevPub, 0, BpkgProtocol.HybridPubKeyBytes)
+            _localDevReady = false
+            _localDevError = SipServiceProtocol.RpcErrKeyPersistFailed
+            return
+        }
+
         _localDevReady = true
+        _localDevError = 0
     }
 
     /// Extracts all files from a validated `.bpkg` archive into a single clean `/pkgs/<id>/` folder and ensures `/apps/<id>/{config,data,cache}` exists.

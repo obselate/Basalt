@@ -182,9 +182,45 @@ namespace Basalt.Kernel
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
-            _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
+            UefiBootVariables.ReadSecureBootState(systemTable);
+            bool bootSetOk = UefiSipImageReader.StageAndAuthenticateBootSet(
+                imageHandle,
+                systemTable,
+                UefiBootVariables.SecureBootActive != 0,
+                out _bootConfig);
+            Telemetry.Begin("early_boot", "boot_set_auth", bootSetOk ? "pass" : "fail");
+            Telemetry.FieldDec("slot", UefiSipImageReader.ActiveBootSlot);
+            Telemetry.FieldDec("strict", UefiSipImageReader.BootSetStrictAuth ? 1UL : 0UL);
+            Telemetry.FieldDec("verified_sips", bootSetOk ? UefiSipImageReader.StagedCount : 0UL);
+            Telemetry.FieldDec("primary_err", (ulong)UefiSipImageReader.PrimaryAuthError);
+            Telemetry.FieldDec("recovery_err", (ulong)UefiSipImageReader.RecoveryAuthError);
+            Telemetry.End();
+            if (!bootSetOk)
+            {
+                FlightRecorder.RecordFault(
+                    0UL,
+                    FlightRecorder.PackTag4('A', 'U', 'T', 'H'),
+                    (ulong)UefiSipImageReader.PrimaryAuthError,
+                    (ulong)UefiSipImageReader.RecoveryAuthError,
+                    0UL);
+                UefiBootVariables.WritePreExitBootFlightLog(
+                    imageHandle,
+                    systemTable,
+                    readOnlyMode: false,
+                    "BOOT_SET_AUTH_FAIL",
+                    (ulong)UefiSipImageReader.PrimaryAuthError);
+                if (GopConsole.Initialize(systemTable))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary(
+                        "BOOT_SET_AUTH_FAIL",
+                        (ulong)UefiSipImageReader.PrimaryAuthError,
+                        (ulong)UefiSipImageReader.RecoveryAuthError);
+                }
+                KernelPlatform.HaltOrQemuExit(0x21);
+            }
+
             KernelPlatform.RebootOnHalt = _bootConfig.AutoHalt == 2;
-            UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
             UefiBootVariables.ProcessPreExitBootServices(imageHandle, systemTable, _bootConfig.HardwareCompat != 0);
             FlightRecorder.UpdatePlatformState(
                 UefiSipImageReader.ActiveBootSlot,

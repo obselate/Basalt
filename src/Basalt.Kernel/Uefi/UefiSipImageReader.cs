@@ -61,11 +61,33 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Exact file byte length of the staged kernel EFI binary.</summary>
         internal static nuint StagedKernelBytes;
 
+        /// <summary>4 KB-aligned physical address below 4 GB holding the active slot's raw `BOOT.CFG` bytes.</summary>
+        internal static ulong StagedBootCfgPhys;
+
+        /// <summary>Exact byte length of the active slot's raw `BOOT.CFG` file.</summary>
+        internal static nuint StagedBootCfgBytes;
+
+        /// <summary>True when strict pre-execution Base OS boot-set authentication was enforced.</summary>
+        internal static bool BootSetStrictAuth;
+
+        /// <summary>Authentication result recorded for the primary `\EFI\BASALT` slot.</summary>
+        internal static BootSetAuthResult PrimaryAuthError;
+
+        /// <summary>Authentication result recorded for the recovery `\EFI\BASALT.PREV` slot when consulted.</summary>
+        internal static BootSetAuthResult RecoveryAuthError;
+
         /// <summary>Returns a readable pointer to the staged kernel EFI binary in the active address space, or null if absent.</summary>
         /// <returns>Pointer to staged kernel EFI bytes, or null.</returns>
         internal static byte* GetKernelImagePtr()
         {
             return StagedKernelBytes > 0 ? ResolveDataPtr(StagedKernelPhys) : null;
+        }
+
+        /// <summary>Returns a readable pointer to the active slot's raw `BOOT.CFG` bytes in the active address space, or null if absent.</summary>
+        /// <returns>Pointer to staged `BOOT.CFG` bytes, or null.</returns>
+        internal static byte* GetBootCfgPtr()
+        {
+            return StagedBootCfgBytes > 0 ? ResolveDataPtr(StagedBootCfgPhys) : null;
         }
 
         /// <summary>Returns a pointer to the descriptor slot at zero-based <paramref name="index"/>.</summary>
@@ -183,69 +205,347 @@ namespace Basalt.Kernel.Uefi
             return 0;
         }
 
-        /// <summary>Enumerates \EFI\BASALT\ on the boot volume and stages every regular executable into EfiLoaderData pages before ExitBootServices.</summary>
+        /// <summary>Enumerates and authenticates the complete primary `\EFI\BASALT` boot set (falling back to authenticated `\EFI\BASALT.PREV` if primary fails) before ExitBootServices.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
-        internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
+        /// <param name="secureBootActive">True when UEFI firmware reports SecureBoot enabled.</param>
+        /// <param name="resolvedConfig">Receives the effective boot configuration from the authenticated slot.</param>
+        /// <returns>True when a slot passed all required checks and is staged for execution.</returns>
+        internal static bool StageAndAuthenticateBootSet(
+            void* imageHandle,
+            EfiSystemTable* systemTable,
+            bool secureBootActive,
+            out BootConfig resolvedConfig)
         {
+            resolvedConfig = BootOptions.CreateDefault();
             StagedCount = 0;
             ActiveBootSlot = 0;
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
+            StagedBootCfgPhys = 0UL;
+            StagedBootCfgBytes = 0;
+            BootSetStrictAuth = false;
+            PrimaryAuthError = BootSetAuthResult.MissingBootCfg;
+            RecoveryAuthError = BootSetAuthResult.Ok;
             _tablePhys = 0UL;
             _tablePages = 0UL;
             _tableCapacity = 0u;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
             {
-                return;
+                return false;
             }
 
             EfiGuid loadedGuid = EfiGuids.LoadedImageProtocol;
             void* loadedPtr = null;
             if (systemTable->BootServices->HandleProtocol(imageHandle, &loadedGuid, &loadedPtr) != 0 || loadedPtr == null)
             {
-                return;
+                return false;
             }
 
             EfiLoadedImageProtocol* loadedImage = (EfiLoadedImageProtocol*)loadedPtr;
             if (loadedImage->DeviceHandle == null)
             {
-                return;
+                return false;
+            }
+
+            BootConfig loadOptsCfg = BootOptions.CreateDefault();
+            bool hasLoadOptions = false;
+            if (loadedImage->LoadOptions != null && loadedImage->LoadOptionsSize >= 2)
+            {
+                int charCount = (int)(loadedImage->LoadOptionsSize / 2u);
+                hasLoadOptions = BootOptions.ParseUtf16((char*)loadedImage->LoadOptions, charCount, BootConfigSource.LoadOptions, ref loadOptsCfg);
             }
 
             EfiGuid sfsGuid = EfiGuids.SimpleFileSystemProtocol;
             void* sfsPtr = null;
             if (systemTable->BootServices->HandleProtocol(loadedImage->DeviceHandle, &sfsGuid, &sfsPtr) != 0 || sfsPtr == null)
             {
-                return;
+                return false;
             }
 
             EfiSimpleFileSystemProtocol* sfs = (EfiSimpleFileSystemProtocol*)sfsPtr;
             EfiFileProtocol* rootDir = null;
             if (sfs->OpenVolume(sfs, &rootDir) != 0 || rootDir == null)
             {
+                return false;
+            }
+
+            bool primaryOk = TryStageAndVerifySlot(
+                rootDir,
+                "\\EFI\\BASALT",
+                isRecovery: false,
+                secureBootActive,
+                hasLoadOptions,
+                in loadOptsCfg,
+                systemTable->BootServices,
+                out BootConfig primaryCfg,
+                out bool primaryStrict,
+                out BootSetAuthResult primaryErr);
+            PrimaryAuthError = primaryErr;
+            if (primaryOk)
+            {
+                ActiveBootSlot = 0;
+                BootSetStrictAuth = primaryStrict;
+                resolvedConfig = primaryCfg;
+                rootDir->Close(rootDir);
+                return true;
+            }
+
+            ReleaseSlotResourcesBeforeExitBootServices(systemTable->BootServices);
+            bool recoveryOk = TryStageAndVerifySlot(
+                rootDir,
+                "\\EFI\\BASALT.PREV",
+                isRecovery: true,
+                secureBootActive,
+                hasLoadOptions,
+                in loadOptsCfg,
+                systemTable->BootServices,
+                out BootConfig recoveryCfg,
+                out bool recoveryStrict,
+                out BootSetAuthResult recoveryErr);
+            RecoveryAuthError = recoveryErr;
+            if (recoveryOk)
+            {
+                ActiveBootSlot = 1;
+                BootSetStrictAuth = recoveryStrict;
+                resolvedConfig = recoveryCfg;
+                rootDir->Close(rootDir);
+                return true;
+            }
+
+            ReleaseSlotResourcesBeforeExitBootServices(systemTable->BootServices);
+            BootSetStrictAuth = primaryStrict || recoveryStrict;
+            rootDir->Close(rootDir);
+            return false;
+        }
+
+        /// <summary>Legacy wrapper staging the boot volume without caller-provided Secure Boot state.</summary>
+        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
+        {
+            _ = StageAndAuthenticateBootSet(imageHandle, systemTable, secureBootActive: false, out _);
+        }
+
+        /// <summary>Attempts to stage one boot slot directory, read its `BOOT.CFG`, stage its kernel, and verify the complete boot set when strict authentication applies.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="slotDirPath">Slot directory path (`\EFI\BASALT` or `\EFI\BASALT.PREV`).</param>
+        /// <param name="isRecovery">True for the recovery slot (`\EFI\BASALT.PREV`).</param>
+        /// <param name="secureBootActive">True when UEFI Secure Boot is enabled.</param>
+        /// <param name="hasLoadOptions">True when UEFI LoadOptions supplied recognized boot options.</param>
+        /// <param name="loadOptsCfg">Parsed UEFI LoadOptions configuration.</param>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        /// <param name="slotCfg">Receives the resolved configuration for this slot.</param>
+        /// <param name="strict">Receives true when strict Base OS manifest authentication applied.</param>
+        /// <param name="authErr">Receives the authentication status code.</param>
+        /// <returns>True when the slot is complete and authenticated.</returns>
+        private static bool TryStageAndVerifySlot(
+            EfiFileProtocol* rootDir,
+            string slotDirPath,
+            bool isRecovery,
+            bool secureBootActive,
+            bool hasLoadOptions,
+            in BootConfig loadOptsCfg,
+            EfiBootServices* bootServices,
+            out BootConfig slotCfg,
+            out bool strict,
+            out BootSetAuthResult authErr)
+        {
+            slotCfg = BootOptions.CreateDefault();
+            strict = false;
+            authErr = BootSetAuthResult.MissingBootCfg;
+
+            if (!StageDirectoryIntoTable(rootDir, slotDirPath, bootServices))
+            {
+                authErr = BootSetAuthResult.IncompleteOrExtraSips;
+                return false;
+            }
+
+            TryStageSlotBootCfg(rootDir, slotDirPath, bootServices);
+            StageKernelForSlot(rootDir, isRecovery, bootServices);
+
+            byte* cfgPtr = GetBootCfgPtr();
+            int cfgLen = (int)StagedBootCfgBytes;
+            if (cfgPtr != null && cfgLen > 0)
+            {
+                BootOptions.ParseAscii(cfgPtr, cfgLen, BootConfigSource.BootCfgFile, ref slotCfg);
+            }
+
+            strict = secureBootActive ||
+                     BootSetAuthenticator.HasManifestMarker(cfgPtr, cfgLen) ||
+                     IsBaseOnlySlot();
+            if (!strict)
+            {
+                if (hasLoadOptions)
+                {
+                    MergeLoadOptions(in loadOptsCfg, ref slotCfg);
+                }
+                if (GetLengthByTag(RootBootHandoff.ImageTagSupervisor) == 0 && slotCfg.RootImageTag == RootBootHandoff.ImageTagSupervisor)
+                {
+                    authErr = BootSetAuthResult.IncompleteOrExtraSips;
+                    return false;
+                }
+                authErr = BootSetAuthResult.Ok;
+                return true;
+            }
+
+            bool loadOptsForbidden = hasLoadOptions && HasForbiddenLoadOptionsOverride(in slotCfg, in loadOptsCfg);
+            if (StagedCount > BootSetAuthenticator.RequiredBaseSipCount)
+            {
+                authErr = BootSetAuthResult.IncompleteOrExtraSips;
+                return false;
+            }
+            ulong* tags = stackalloc ulong[BootSetAuthenticator.RequiredBaseSipCount];
+            byte** ptrs = stackalloc byte*[BootSetAuthenticator.RequiredBaseSipCount];
+            nuint* lens = stackalloc nuint[BootSetAuthenticator.RequiredBaseSipCount];
+            for (uint i = 0; i < StagedCount; i++)
+            {
+                StagedBootImage* slot = GetSlot(i);
+                tags[i] = slot->NameTag;
+                ptrs[i] = ResolveDataPtr(slot->PhysicalAddress);
+                lens[i] = slot->ByteLength;
+            }
+
+            authErr = BootSetAuthenticator.VerifyBootSet(
+                cfgPtr,
+                cfgLen,
+                in slotCfg,
+                loadOptsForbidden,
+                ArchHal.ExpectedPeMachine,
+                GetKernelImagePtr(),
+                StagedKernelBytes,
+                StagedCount,
+                tags,
+                ptrs,
+                lens);
+            if (authErr != BootSetAuthResult.Ok)
+            {
+                return false;
+            }
+            if (hasLoadOptions)
+            {
+                slotCfg.Seed = loadOptsCfg.Seed != BootOptions.DefaultSeed ? loadOptsCfg.Seed : slotCfg.Seed;
+                if (loadOptsCfg.ForceKpti != 0)
+                {
+                    slotCfg.ForceKpti = loadOptsCfg.ForceKpti;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Checks whether every staged image in the current slot is a canonical Base OS SIP tag.</summary>
+        /// <returns>True when the slot contains no verification harness or non-Base binaries.</returns>
+        private static bool IsBaseOnlySlot()
+        {
+            if (StagedCount == 0)
+            {
+                return true;
+            }
+            for (uint i = 0; i < StagedCount; i++)
+            {
+                StagedBootImage* slot = GetSlot(i);
+                if (slot == null || !BootSetAuthenticator.IsBaseSipTag(slot->NameTag))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Checks whether UEFI LoadOptions attempts to change any security-sensitive boot policy field.</summary>
+        /// <param name="signedCfg">Configuration parsed from the slot's signed `BOOT.CFG`.</param>
+        /// <param name="loadOptsCfg">Configuration parsed from UEFI LoadOptions.</param>
+        /// <returns>True when LoadOptions overrides `root`, `profile`, `auto_halt`, or `hwcompat`.</returns>
+        private static bool HasForbiddenLoadOptionsOverride(in BootConfig signedCfg, in BootConfig loadOptsCfg)
+        {
+            if (loadOptsCfg.RootImageTag != signedCfg.RootImageTag)
+            {
+                return true;
+            }
+            if (loadOptsCfg.Profile != signedCfg.Profile)
+            {
+                return true;
+            }
+            if (loadOptsCfg.AutoHaltExplicit != 0 && loadOptsCfg.AutoHalt != signedCfg.AutoHalt)
+            {
+                return true;
+            }
+            if (loadOptsCfg.HardwareCompat != signedCfg.HardwareCompat)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Applies non-strict UEFI LoadOptions fields on top of a verification ESP configuration.</summary>
+        /// <param name="loadOptsCfg">Parsed UEFI LoadOptions.</param>
+        /// <param name="target">Configuration updated in place.</param>
+        private static void MergeLoadOptions(in BootConfig loadOptsCfg, ref BootConfig target)
+        {
+            target = loadOptsCfg;
+        }
+
+        /// <summary>Reads `\EFI\BASALT\BOOT.CFG` or `\EFI\BASALT.PREV\BOOT.CFG` into one dedicated EfiLoaderData page.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="slotDirPath">Candidate slot directory path.</param>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        private static void TryStageSlotBootCfg(EfiFileProtocol* rootDir, string slotDirPath, EfiBootServices* bootServices)
+        {
+            EfiFileProtocol* slotDir = null;
+            ulong openDirSt;
+            fixed (char* dirPath = slotDirPath)
+            {
+                openDirSt = rootDir->Open(rootDir, &slotDir, dirPath, EfiFileModeRead, 0);
+            }
+            if (openDirSt != 0 || slotDir == null)
+            {
                 return;
             }
 
-            bool loadedPrimary = StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT", systemTable->BootServices);
-            if (!loadedPrimary || GetLengthByTag(RootBootHandoff.ImageTagSupervisor) == 0)
+            EfiFileProtocol* cfgFile = null;
+            ulong openCfgSt;
+            fixed (char* cfgName = "BOOT.CFG")
             {
-                ReleaseStagedBeforeExitBootServices(systemTable->BootServices);
-                if (StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT.PREV", systemTable->BootServices) &&
-                    GetLengthByTag(RootBootHandoff.ImageTagSupervisor) != 0)
-                {
-                    ActiveBootSlot = 1;
-                }
-                else
-                {
-                    ReleaseStagedBeforeExitBootServices(systemTable->BootServices);
-                    ActiveBootSlot = 0;
-                    StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT", systemTable->BootServices);
-                }
+                openCfgSt = slotDir->Open(slotDir, &cfgFile, cfgName, EfiFileModeRead, 0);
             }
-
-            StageRunningKernelBinary(rootDir, systemTable->BootServices);
-            rootDir->Close(rootDir);
+            if (openCfgSt == 0 && cfgFile != null)
+            {
+                ulong allocPhys = 0x0000_0000_FFFF_F000UL;
+                if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, 1, &allocPhys) == 0 && allocPhys != 0UL)
+                {
+                    byte* dst = (byte*)allocPhys;
+                    for (int i = 0; i < 4096; i++)
+                    {
+                        dst[i] = 0;
+                    }
+                    nuint totalRead = 0;
+                    while (totalRead < 4096)
+                    {
+                        nuint chunk = 4096 - totalRead;
+                        if (cfgFile->Read(cfgFile, &chunk, dst + totalRead) != 0)
+                        {
+                            totalRead = 0;
+                            break;
+                        }
+                        if (chunk == 0)
+                        {
+                            break;
+                        }
+                        totalRead += chunk;
+                    }
+                    if (totalRead > 0 && totalRead < 4096)
+                    {
+                        StagedBootCfgPhys = allocPhys;
+                        StagedBootCfgBytes = totalRead;
+                    }
+                    else
+                    {
+                        bootServices->FreePages(allocPhys, 1);
+                    }
+                }
+                cfgFile->Close(cfgFile);
+            }
+            slotDir->Close(slotDir);
         }
 
         /// <summary>Stages all regular executable files from <paramref name="dirPathLiteral"/> into the dynamic descriptor table.</summary>
@@ -329,9 +629,9 @@ namespace Basalt.Kernel.Uefi
             return StagedCount > 0;
         }
 
-        /// <summary>Frees all UEFI-allocated staging buffers prior to ExitBootServices when switching A/B boot slots.</summary>
+        /// <summary>Frees all UEFI-allocated staging buffers (SIPs, kernel, and `BOOT.CFG`) prior to ExitBootServices when switching A/B boot slots or rejecting a slot.</summary>
         /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
-        private static void ReleaseStagedBeforeExitBootServices(EfiBootServices* bootServices)
+        private static void ReleaseSlotResourcesBeforeExitBootServices(EfiBootServices* bootServices)
         {
             for (uint i = 0; i < StagedCount; i++)
             {
@@ -344,34 +644,40 @@ namespace Basalt.Kernel.Uefi
                 }
             }
             StagedCount = 0;
+            if (StagedKernelPhys != 0UL && StagedKernelBytes > 0)
+            {
+                ulong kPages = ((ulong)StagedKernelBytes + 4095UL) >> 12;
+                bootServices->FreePages(StagedKernelPhys, (nuint)kPages);
+            }
+            StagedKernelPhys = 0UL;
+            StagedKernelBytes = 0;
+            if (StagedBootCfgPhys != 0UL)
+            {
+                bootServices->FreePages(StagedBootCfgPhys, 1);
+            }
+            StagedBootCfgPhys = 0UL;
+            StagedBootCfgBytes = 0;
         }
 
-        /// <summary>Stages the running architecture's signed UEFI kernel image separately for read-only Ring-3 installer handoff.</summary>
+        /// <summary>Stages the target slot's signed UEFI kernel image for pre-execution verification and Ring-3 installer handoff.</summary>
         /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="isRecovery">True when staging the recovery `\EFI\BASALT.PREV` slot.</param>
         /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
-        private static void StageRunningKernelBinary(EfiFileProtocol* rootDir, EfiBootServices* bootServices)
+        private static void StageKernelForSlot(EfiFileProtocol* rootDir, bool isRecovery, EfiBootServices* bootServices)
         {
             bool isArm64 = ArchHal.ExpectedPeMachine == 0xAA64u;
-            string p0 = isArm64 ? "\\EFI\\BASALT\\BOOTAA64.EFI" : "\\EFI\\BASALT\\BOOTX64.EFI";
-            string p1 = isArm64 ? "\\EFI\\BOOT\\BOOTAA64.EFI" : "\\EFI\\BOOT\\BOOTX64.EFI";
-            string p2 = isArm64 ? "\\EFI\\BASALT.PREV\\BOOTAA64.EFI" : "\\EFI\\BASALT.PREV\\BOOTX64.EFI";
-            if (ActiveBootSlot != 0)
+            string pPrimary = isArm64 ? "\\EFI\\BASALT\\BOOTAA64.EFI" : "\\EFI\\BASALT\\BOOTX64.EFI";
+            string pFallbackBoot = isArm64 ? "\\EFI\\BOOT\\BOOTAA64.EFI" : "\\EFI\\BOOT\\BOOTX64.EFI";
+            string pRecovery = isArm64 ? "\\EFI\\BASALT.PREV\\BOOTAA64.EFI" : "\\EFI\\BASALT.PREV\\BOOTX64.EFI";
+            if (isRecovery)
             {
-                if (TryStageSingleKernelPath(rootDir, p2, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, p1, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, p0, bootServices))
-                {
-                    return;
-                }
+                _ = TryStageSingleKernelPath(rootDir, pRecovery, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, pFallbackBoot, bootServices);
             }
             else
             {
-                if (TryStageSingleKernelPath(rootDir, p0, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, p1, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, p2, bootServices))
-                {
-                    return;
-                }
+                _ = TryStageSingleKernelPath(rootDir, pPrimary, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, pFallbackBoot, bootServices);
             }
         }
 
@@ -472,6 +778,13 @@ namespace Basalt.Kernel.Uefi
             }
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
+            if (StagedBootCfgPhys != 0UL)
+            {
+                ulong cStart = StagedBootCfgPhys & ~(PhysicalAllocator.Page4K - 1UL);
+                PhysicalAllocator.MarkRangeFree(cStart, cStart + PhysicalAllocator.Page4K);
+            }
+            StagedBootCfgPhys = 0UL;
+            StagedBootCfgBytes = 0;
         }
 
         /// <summary>Sorts the dynamic staged-image descriptor table in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>

@@ -248,23 +248,15 @@ public shared class ConsoleProgram {
             RenderAndBlit(exec, log)
         }
 
-        if iommuDisabled {
-            var nLen int32 = 0
-            TextBuf.AppendLiteral(
-                _uartTxBuf,
-                ref nLen,
-                640,
-                "Notice: IOMMU disabled (RAMDisk mode, enable VT-d, AMD-Vi, or SMMUv3 for PCIe I/O)"
-            )
-            TextBuf.AppendByte(_uartTxBuf, ref nLen, 640, 10U)
-            SendUartTxSlice(ctx, _uartTxBuf, nLen)
-        }
-
         SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
-        _uartEmittedLines = log.TotalLines
+        _uartEmittedLines = if iommuDisabled {
+            1
+        } else {
+            log.TotalLines
+        }
         let pollTicks = if tscHz >= 1000UL {
             tscHz / 100UL
         } else {

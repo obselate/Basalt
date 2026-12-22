@@ -120,6 +120,15 @@ namespace Basalt.ImageBuilder
             return copy;
         }
 
+        /// <summary>Signs raw bytes using RSASSA-PKCS1-v1_5 with SHA-256 and the active DB signing key.</summary>
+        /// <param name="data">Exact payload bytes to sign.</param>
+        /// <returns>256-byte RSA-2048 signature.</returns>
+        public static byte[] SignSha256Pkcs1v15(byte[] data)
+        {
+            using RSA rsa = RSA.Create(DbKey);
+            return rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+
         /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature.</summary>
         /// <param name="pePath">Absolute path to the PE32+ image to sign.</param>
         public static void SignPeFileInPlace(string pePath)

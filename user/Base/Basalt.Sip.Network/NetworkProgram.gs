@@ -38,6 +38,9 @@ public shared class NetworkProgram {
     /// Calibrated hardware cycle frequency in Hertz captured from the control ring header.
     private var _tscHz uint64 = 2000000000UL
 
+    /// True when hardware entropy seeding from BasaltBootPlatformExt succeeded.
+    private var _entropyReady bool = false
+
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
     /// @param reserved Unused secondary entry argument.
@@ -63,7 +66,7 @@ public shared class NetworkProgram {
             2000000000UL
         }
         let platformExtVaddr = CtrlRingVaddr + SipServiceProtocol.PlatformExtCtrlRingOffset
-        let _ = HardwareCsprng.SeedFromPlatformExt(platformExtVaddr)
+        _entropyReady = HardwareCsprng.SeedFromPlatformExt(platformExtVaddr)
         UtcWallClock.InitializeFromPlatformExt(platformExtVaddr, _tscHz)
         let nicKind = uint32(SipAbi.ReadU64(CtrlRingVaddr + 0x30UL))
         let vidDid = SipAbi.ReadU64(CtrlRingVaddr + 0x38UL)
@@ -131,7 +134,9 @@ public shared class NetworkProgram {
             return
         }
         Ipv4Stack.Reset()
-        HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
+        if _entropyReady {
+            HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
+        }
 
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
@@ -779,6 +784,9 @@ public shared class NetworkProgram {
         var contentLen uint64 = 0UL
         var cipher uint16 = 0U
         var streamId uint64 = 0UL
+        if !_entropyReady || !HardwareCsprng.IsSeeded || HardwareCsprng.EntropyFlags == 0U {
+            return SipServiceProtocol.RpcErrNoEntropy
+        }
         let st = HttpsClient.OpenStream(
             slot,
             dstIp,

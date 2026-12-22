@@ -693,7 +693,22 @@ namespace Basalt.ImageBuilder
             File.Copy(xhciExe, stagedXhci, overwrite: true);
             File.Copy(netExe, stagedNet, overwrite: true);
             File.Copy(consoleExe, stagedConsole, overwrite: true);
-            File.WriteAllText(stagedBootCfg, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: true,
+                bootCfgText,
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
+            string objDir = Path.Combine(artifactsDir, "obj");
+            Directory.CreateDirectory(objDir);
+            string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: true,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.arm64.CFG"), hwcheckBootCfg, Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-arm64-base-esp.img");
             Fat32PartitionWriter.StagedFile[] bootFiles = [new Fat32PartitionWriter.StagedFile("BOOTAA64.EFI", stagedBootEfi)];
@@ -758,7 +773,22 @@ namespace Basalt.ImageBuilder
                 return false;
             }
 
-            File.WriteAllText(stagedBootCfg, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: true,
+                bootCfgText,
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(stagedBootCfg, signedBootCfg, Encoding.ASCII);
+            string objDir = Path.Combine(artifactsDir, "obj");
+            Directory.CreateDirectory(objDir);
+            string hwcheckBootCfg = BootSetManifestBuilder.BuildSignedBootCfgFromPaths(
+                isArm64: true,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1",
+                BootSetManifestBuilder.DefaultBaseOsVersion,
+                stagedBootEfi,
+                baseBasaltDir);
+            File.WriteAllText(Path.Combine(objDir, "BOOT.hwcheck.arm64.CFG"), hwcheckBootCfg, Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-arm64-base-esp.img");
             Fat32PartitionWriter.StagedFile[] bootFiles = [new Fat32PartitionWriter.StagedFile("BOOTAA64.EFI", stagedBootEfi)];

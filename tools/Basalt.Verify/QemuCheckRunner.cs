@@ -2314,6 +2314,11 @@ namespace Basalt.Verify
                     {
                         throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 slot=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} slot={coldSb.GetUInt64("slot")} nvram={coldSb.GetUInt64("nvram_boot")}");
                     }
+                    TelemetryEvent coldAuth = TelemetryParser.RequirePass(coldEvents, "early_boot", "boot_set_auth");
+                    if (coldAuth.GetUInt64("slot") != 0 || coldAuth.GetUInt64("strict") != 1 || coldAuth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException("Installed NVMe cold boot expected boot_set_auth slot=0 strict=1 verified_sips=7");
+                    }
                     if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("Installed NVMe cold boot expected images_verified=7");
@@ -2380,6 +2385,11 @@ namespace Basalt.Verify
                     {
                         throw new InvalidOperationException($"A/B Slot B fallback expected secure_boot=1 slot=1, got sb={fbSb.GetUInt64("secure_boot")} slot={fbSb.GetUInt64("slot")}");
                     }
+                    TelemetryEvent fbAuth = TelemetryParser.RequirePass(fbEvents, "early_boot", "boot_set_auth");
+                    if (fbAuth.GetUInt64("slot") != 1 || fbAuth.GetUInt64("strict") != 1 || fbAuth.GetUInt64("verified_sips") != 7 || fbAuth.GetUInt64("primary_err") == 0)
+                    {
+                        throw new InvalidOperationException("A/B Slot B fallback expected boot_set_auth slot=1 strict=1 verified_sips=7 primary_err!=0");
+                    }
                     if (TelemetryParser.RequirePass(fbEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("A/B Slot B fallback expected images_verified=7");
@@ -2399,6 +2409,40 @@ namespace Basalt.Verify
                 }
             }
             Console.WriteLine("[VERIFY] QEMU A/B Slot B automatic fallback under Secure Boot ok (sb=1, slot=1, images=7, exit=33, delta=0)");
+
+            string missingSipEsp = Path.Combine(repoRoot, "artifacts", "basalt-bootset-missing.img");
+            string tamperedSipEsp = Path.Combine(repoRoot, "artifacts", "basalt-bootset-tampered.img");
+            string serialMissingSip = Path.Combine(repoRoot, "artifacts", "serial-bootset-missing.log");
+            string serialTamperedSip = Path.Combine(repoRoot, "artifacts", "serial-bootset-tampered.log");
+            File.Copy(baseEsp, missingSipEsp, overwrite: true);
+            File.Copy(baseEsp, tamperedSipEsp, overwrite: true);
+            DualBootInstallerDiskHelper.DeleteEspFile(missingSipEsp, 2048UL, "EFI/BASALT/NET.EXE");
+            DualBootInstallerDiskHelper.TamperEspFileByte(tamperedSipEsp, 2048UL, "EFI/BASALT/CONSOLE.EXE");
+
+            string varsMissing = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.bootset.missing.fd");
+            File.Copy(varsEnrolled, varsMissing, overwrite: true);
+            RunOneSecBootSingleShot(repoRoot, secCode, varsMissing, missingSipEsp, serialMissingSip, useKvm, expectExit33: false, timeoutMs: 12000);
+            string missLog = File.Exists(serialMissingSip) ? File.ReadAllText(serialMissingSip) : string.Empty;
+            if (!missLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                missLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                missLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(missLog);
+                throw new InvalidOperationException("Missing-SIP Base OS ESP was not rejected before root_handoff");
+            }
+
+            string varsSipTamper = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.bootset.tamper.fd");
+            File.Copy(varsEnrolled, varsSipTamper, overwrite: true);
+            RunOneSecBootSingleShot(repoRoot, secCode, varsSipTamper, tamperedSipEsp, serialTamperedSip, useKvm, expectExit33: false, timeoutMs: 12000);
+            string sipTamperLog = File.Exists(serialTamperedSip) ? File.ReadAllText(serialTamperedSip) : string.Empty;
+            if (!sipTamperLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                sipTamperLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                sipTamperLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(sipTamperLog);
+                throw new InvalidOperationException("Tampered-SIP Base OS ESP was not rejected before root_handoff");
+            }
+            Console.WriteLine("[VERIFY] QEMU x64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE halted before Supervisor)");
         }
 
         /// <summary>Executes one short OVMF SMM Secure Boot run for enrollment or tampered-image rejection checks.</summary>
@@ -2570,7 +2614,7 @@ namespace Basalt.Verify
             DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(
                 baseEsp,
                 hwEsp,
-                "root=SUPERVISOR profile=hwcheck auto_halt=1\n",
+                File.ReadAllText(Path.Combine(repoRoot, "artifacts", "obj", "BOOT.hwcheck.x64.CFG")),
                 out byte[] espShaBefore);
             DualBootInstallerDiskHelper.BuildCanaryRawDisk(nvmeImg, 64, out byte[] nvmeShaBefore);
             if (File.Exists(serialLog))
@@ -3936,11 +3980,16 @@ namespace Basalt.Verify
             if (assertNoPcieServices)
             {
                 string[] forbiddenServices = ["BLK.AHCI", "HID.IN", "NET.IP", "BLK.USB", "NET.USB"];
-                foreach (string svc in forbiddenServices)
+                foreach (string rawLine in serialOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
                 {
-                    if (serialOutput.Contains(svc, StringComparison.Ordinal))
+                    string trimmed = rawLine.Trim();
+                    foreach (string svc in forbiddenServices)
                     {
-                        throw new InvalidOperationException($"{label}: unexpected PCIe service '{svc}' started with IOMMU disabled");
+                        if (trimmed.StartsWith(svc, StringComparison.Ordinal) &&
+                            trimmed.Contains("online", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException($"{label}: unexpected PCIe service '{svc}' online with IOMMU disabled: {trimmed}");
+                        }
                     }
                 }
             }

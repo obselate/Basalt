@@ -350,11 +350,20 @@ namespace Basalt.Verify
         /// <param name="diskPath">Installed 256 MB target disk image path.</param>
         internal static void DeleteSlotASupervisorOnEsp(string diskPath)
         {
+            DeleteEspFile(diskPath, TargetEspFirstLba, "EFI/BASALT/SUPERVISOR.EXE");
+        }
+
+        /// <summary>Marks the FAT32 directory entry (and preceding LFN slots) for <paramref name="relPath"/> as deleted.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="relPath">Slash-delimited uppercase path relative to the ESP root.</param>
+        internal static void DeleteEspFile(string diskPath, ulong espFirstLba, string relPath)
+        {
             using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            Fat32Context fat = OpenFat32Partition(fs, TargetEspFirstLba);
-            if (!TryFindPath(fs, fat, "EFI/BASALT/SUPERVISOR.EXE", out _, out _, out long entryBytePos, out int lfnSlotsBefore))
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            if (!TryFindPath(fs, fat, relPath, out _, out _, out long entryBytePos, out int lfnSlotsBefore))
             {
-                throw new InvalidOperationException("Cannot locate EFI/BASALT/SUPERVISOR.EXE to test A/B Slot B fallback");
+                throw new InvalidOperationException($"Cannot locate {relPath} on ESP to delete");
             }
             for (int k = lfnSlotsBefore; k >= 0; k--)
             {
@@ -365,27 +374,56 @@ namespace Basalt.Verify
             fs.Flush(flushToDisk: false);
         }
 
+        /// <summary>Flips one bit in the body of <paramref name="relPath"/> on the target FAT32 ESP to verify pre-execution tamper rejection.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="relPath">Slash-delimited uppercase path relative to the ESP root.</param>
+        internal static void TamperEspFileByte(string diskPath, ulong espFirstLba, string relPath)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            if (!TryFindPath(fs, fat, relPath, out uint firstCl, out uint fileSize, out _, out _))
+            {
+                throw new InvalidOperationException($"Cannot locate {relPath} on ESP to tamper");
+            }
+            if (fileSize < 512u)
+            {
+                throw new InvalidOperationException($"File {relPath} too small ({fileSize} bytes) for tamper test");
+            }
+            long bytePos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(firstCl - 2u) * fat.SecPerClus)) * 512UL) + 256L;
+            fs.Seek(bytePos, SeekOrigin.Begin);
+            int orig = fs.ReadByte();
+            fs.Seek(bytePos, SeekOrigin.Begin);
+            fs.WriteByte((byte)(orig ^ 0x01));
+            fs.Flush(flushToDisk: false);
+        }
+
         /// <summary>Copies <paramref name="baseEspPath"/>, overwrites \EFI\BASALT\BOOT.CFG with <paramref name="bootCfgText"/>, and computes the resulting ESP SHA-256 digest.</summary>
         /// <param name="baseEspPath">Source Base OS ESP disk image path.</param>
         /// <param name="dstEspPath">Destination ESP disk image path.</param>
-        /// <param name="bootCfgText">ASCII boot configuration text (at most 512 bytes).</param>
+        /// <param name="bootCfgText">ASCII boot configuration text (up to one FAT32 cluster).</param>
         /// <param name="espSha256">Receives the full-file SHA-256 digest of the generated ESP disk image.</param>
         internal static void BuildCustomBootCfgEsp(string baseEspPath, string dstEspPath, string bootCfgText, out byte[] espSha256)
         {
             byte[] cfgBytes = Encoding.ASCII.GetBytes(bootCfgText);
-            if (cfgBytes.Length == 0 || cfgBytes.Length > 512)
+            if (cfgBytes.Length == 0)
             {
-                throw new InvalidOperationException("Custom BOOT.CFG text must be 1..512 ASCII bytes");
+                throw new InvalidOperationException("Custom BOOT.CFG text must be non-empty ASCII");
             }
             File.Copy(baseEspPath, dstEspPath, overwrite: true);
             using (var fs = new FileStream(dstEspPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 Fat32Context fat = OpenFat32Partition(fs, 2048UL);
+                int clusterBytes = (int)(fat.SecPerClus * 512u);
+                if (cfgBytes.Length > clusterBytes)
+                {
+                    throw new InvalidOperationException($"Custom BOOT.CFG text ({cfgBytes.Length} bytes) exceeds FAT32 cluster size ({clusterBytes} bytes)");
+                }
                 if (!TryFindPath(fs, fat, "EFI/BASALT/BOOT.CFG", out uint firstCl, out _, out long entryBytePos, out _) || firstCl < 2u)
                 {
                     throw new InvalidOperationException("Failed to locate EFI/BASALT/BOOT.CFG inside Base OS ESP");
                 }
-                byte[] padded = new byte[512];
+                byte[] padded = new byte[clusterBytes];
                 Buffer.BlockCopy(cfgBytes, 0, padded, 0, cfgBytes.Length);
                 long dataPos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(firstCl - 2u) * fat.SecPerClus)) * 512UL);
                 WriteAt(fs, dataPos, padded);

@@ -1946,6 +1946,10 @@ public shared class PkgCommandHandler {
             result.SetError("Package rejected: Tier-1 timestamp rollback or expired release key")
         } else if rpcSt == BpkgProtocol.RpcErrPkgInvalidManifest {
             result.SetError("Package rejected: invalid manifest.json, unknown capability, or missing host binary")
+        } else if rpcSt == SipServiceProtocol.RpcErrNoEntropy {
+            result.SetError("Hardware entropy unavailable: key generation and TLS are disabled until recovery")
+        } else if rpcSt == SipServiceProtocol.RpcErrKeyPersistFailed {
+            result.SetError("Failed to persist local developer key to /system/keys")
         } else {
             result.SetError("Package operation failed")
         }

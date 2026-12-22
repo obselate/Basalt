@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiTypes.cs" Link="Kernel\UefiTypes.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiEntropyAndTime.cs" Link="Kernel\UefiEntropyAndTime.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Uefi\BootSetAuthenticator.cs" Link="Kernel\BootSetAuthenticator.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTypes.cs" Link="Kernel\CapabilityTypes.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTableOps.cs" Link="Kernel\CapabilityTableOps.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
@@ -48,6 +49,7 @@
     <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa87Signer.cs" Link="Tools\MlDsa87Signer.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\BootSetManifestBuilder.cs" Link="Tools\BootSetManifestBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\PackageManifestConfig.cs" Link="Tools\PackageManifestConfig.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\TemplateScaffolder.cs" Link="Tools\TemplateScaffolder.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\NativeSipBuilder.cs" Link="Tools\NativeSipBuilder.cs" />

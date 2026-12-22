@@ -278,9 +278,9 @@
       "title": "Hardware CSPRNG and Entropy Pool",
       "area": "Security & Time",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "BOOT*.EFI + NET.EXE + SUPERVISOR.EXE",
-      "currentState": "The kernel collects available firmware and CPU entropy for Ring 3. The SDK can also mark its generator seeded when the platform entropy handoff is absent.",
+      "currentState": "Ring 0 collects UEFI RNG and CPU hardware entropy with no synthetic fallback. HardwareCsprng fails closed on missing, invalid, or zero-entropy handoffs, TLS and local key creation require entropy, and each installation persists a unique key.",
       "requirement": "Require successful entropy initialization before key generation or TLS. Propagate unavailable entropy to callers and test missing and invalid handoffs on both architectures.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
@@ -298,7 +298,7 @@
         },
         {
           "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
-          "text": "HardwareCsprng.FillBytes32(domainTag, out32)"
+          "text": "HardwareCsprng.TryFillBytes32(domainTag, out32)"
         }
       ]
     },

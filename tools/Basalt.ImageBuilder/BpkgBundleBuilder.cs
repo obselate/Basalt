@@ -569,17 +569,32 @@ namespace Basalt.ImageBuilder
             string entryField = isArm64
                 ? "\"entry_arm64\":\"esp/BOOTAA64.EFI\""
                 : "\"entry_x64\":\"esp/BOOTX64.EFI\"";
+            byte[] kernelBytes = File.ReadAllBytes(bootEfiPath);
+            byte[] ahciBytes = File.ReadAllBytes(ahciPath);
+            byte[] consoleBytes = File.ReadAllBytes(consolePath);
+            byte[] fsBytes = File.ReadAllBytes(fsPath);
+            byte[] netBytes = File.ReadAllBytes(netPath);
+            byte[] nvmeBytes = File.ReadAllBytes(nvmePath);
+            byte[] supBytes = File.ReadAllBytes(supervisorPath);
+            byte[] xhciBytes = File.ReadAllBytes(xhciPath);
+            string signedBootCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.1",
+                kernelBytes,
+                [ahciBytes, consoleBytes, fsBytes, netBytes, nvmeBytes, supBytes, xhciBytes]);
             string manifest = $"{{\"id\":\"basalt.base-os\",\"version\":\"1.0.1\",\"kind\":\"app\",\"auto_start\":false,{entryField},\"capabilities\":[\"storage.app\"]}}";
             byte[] otaBytes = BuildSignedBundle(
                 [
-                    new BpkgFileEntry($"esp/{kernName}", File.ReadAllBytes(bootEfiPath), 1),
-                    new BpkgFileEntry("esp/SUPERVISOR.EXE", File.ReadAllBytes(supervisorPath), 1),
-                    new BpkgFileEntry("esp/NVME.EXE", File.ReadAllBytes(nvmePath), 1),
-                    new BpkgFileEntry("esp/AHCI.EXE", File.ReadAllBytes(ahciPath), 1),
-                    new BpkgFileEntry("esp/FS.EXE", File.ReadAllBytes(fsPath), 1),
-                    new BpkgFileEntry("esp/XHCI.EXE", File.ReadAllBytes(xhciPath), 1),
-                    new BpkgFileEntry("esp/NET.EXE", File.ReadAllBytes(netPath), 1),
-                    new BpkgFileEntry("esp/CONSOLE.EXE", File.ReadAllBytes(consolePath), 1),
+                    new BpkgFileEntry($"esp/{kernName}", kernelBytes, 1),
+                    new BpkgFileEntry("esp/BOOT.CFG", Encoding.ASCII.GetBytes(signedBootCfg), 0),
+                    new BpkgFileEntry("esp/SUPERVISOR.EXE", supBytes, 1),
+                    new BpkgFileEntry("esp/NVME.EXE", nvmeBytes, 1),
+                    new BpkgFileEntry("esp/AHCI.EXE", ahciBytes, 1),
+                    new BpkgFileEntry("esp/FS.EXE", fsBytes, 1),
+                    new BpkgFileEntry("esp/XHCI.EXE", xhciBytes, 1),
+                    new BpkgFileEntry("esp/NET.EXE", netBytes, 1),
+                    new BpkgFileEntry("esp/CONSOLE.EXE", consoleBytes, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(manifest), 0)
                 ],
                 TierOfficialRelease,
