@@ -159,7 +159,7 @@ namespace Basalt.Kernel.Tests
         /// <summary>Builds a minimal deterministic PE32+ executable with .text and .rdata sections for Authenticode testing.</summary>
         /// <param name="machine">PE COFF machine identifier.</param>
         /// <returns>Unsigned PE32+ image bytes.</returns>
-        private static byte[] BuildSyntheticPe32Plus(ushort machine)
+        internal static byte[] BuildSyntheticPe32Plus(ushort machine)
         {
             byte[] pe = new byte[0x3000];
             BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(0x00, 2), 0x5A4D);

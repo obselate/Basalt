@@ -22,6 +22,16 @@
     <IntermediateOutputPath>obj\arm64\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
     <OutputPath>bin\arm64\$(Configuration)\</OutputPath>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(BasaltCustomObjDir)' != ''">
+    <IntermediateOutputPath>$(BasaltCustomObjDir)</IntermediateOutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(BasaltCustomBinDir)' != ''">
+    <OutputPath>$(BasaltCustomBinDir)</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BasaltTrustAnchorFile)' != ''">
+    <Compile Remove="Uefi\BootTrustAnchor.cs" />
+    <Compile Include="$(BasaltTrustAnchorFile)" Link="Uefi\BootTrustAnchor.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(BasaltTargetArch)' == 'x64'">
     <Compile Remove="Arch\Arm64\**\*.cs" />
   </ItemGroup>

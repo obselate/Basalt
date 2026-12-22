@@ -1,6 +1,8 @@
+#nullable enable
 using System;
 using System.IO;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Basalt.ImageBuilder
 {
@@ -34,19 +36,28 @@ namespace Basalt.ImageBuilder
             ActivateExternalReleaseKeys(options.ReleaseKeysDir, repoRoot);
         }
 
+        /// <summary>Ensures a key or output directory path resides strictly outside <paramref name="repoRoot"/>.</summary>
+        /// <param name="path">Candidate external directory path.</param>
+        /// <param name="repoRoot">Absolute repository root directory path.</param>
+        internal static void AssertOutsideRepo(string path, string repoRoot)
+        {
+            string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullRepoRoot = Path.GetFullPath(repoRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string repoPrefix = fullRepoRoot + Path.DirectorySeparatorChar;
+            if (string.Equals(fullPath, fullRepoRoot, StringComparison.OrdinalIgnoreCase) ||
+                fullPath.StartsWith(repoPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Release signing keys must reside strictly outside the repository working tree");
+            }
+        }
+
         /// <summary>Validates and activates external production keys located strictly outside <paramref name="repoRoot"/>.</summary>
-        /// <param name="releaseKeysDir">External directory containing `db.key.pem`, `db.cert.der`, and Tier-1 hybrid seed files.</param>
+        /// <param name="releaseKeysDir">External directory containing `db.key.pem`, `db.cert.der`, Tier-1 hybrid seed files, and optional PK/KEK key pairs.</param>
         /// <param name="repoRoot">Absolute repository root directory path.</param>
         internal static void ActivateExternalReleaseKeys(string releaseKeysDir, string repoRoot)
         {
             string fullKeysDir = Path.GetFullPath(releaseKeysDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string fullRepoRoot = Path.GetFullPath(repoRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string repoPrefix = fullRepoRoot + Path.DirectorySeparatorChar;
-            if (string.Equals(fullKeysDir, fullRepoRoot, StringComparison.OrdinalIgnoreCase) ||
-                fullKeysDir.StartsWith(repoPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("Release signing keys must reside strictly outside the repository working tree");
-            }
+            AssertOutsideRepo(fullKeysDir, repoRoot);
             if (!Directory.Exists(fullKeysDir))
             {
                 throw new InvalidOperationException($"Release signing key directory does not exist: {fullKeysDir}");
@@ -66,23 +77,12 @@ namespace Basalt.ImageBuilder
             RequireFile(t1RelEdPath);
             RequireFile(t1RelMlPath);
 
-            using RSA rsa = RSA.Create();
-            rsa.ImportFromPem(File.ReadAllText(dbKeyPemPath));
-            if (rsa.KeySize != 2048)
-            {
-                throw new InvalidOperationException($"Release DB RSA key must be 2048 bits, got {rsa.KeySize}");
-            }
-            RSAParameters dbParams = rsa.ExportParameters(includePrivateParameters: true);
-            byte[] dbMod = NormalizeModulus256(dbParams.Modulus ?? throw new InvalidOperationException("Release DB RSA key missing modulus"));
-            if (dbMod.AsSpan().SequenceEqual(AuthenticodePeSigner.GetDevDbPublicModulus256()))
-            {
-                throw new InvalidOperationException("Release signing rejected development DB RSA key");
-            }
-            byte[] dbCertDer = File.ReadAllBytes(dbCertDerPath);
-            if (dbCertDer.Length < 128)
-            {
-                throw new InvalidOperationException("Release DB DER certificate is unexpectedly small");
-            }
+            RSAParameters dbParams = LoadAndVerifyRsa2048KeyAndCert(
+                dbKeyPemPath,
+                dbCertDerPath,
+                AuthenticodePeSigner.GetDevDbPublicModulus256(),
+                "DB",
+                out byte[] dbCertDer);
 
             byte[] t1RootEd = ReadExactBytes(t1RootEdPath, BpkgBundleBuilder.Ed448KeyBytes);
             byte[] t1RootMl = ReadExactBytes(t1RootMlPath, 32);
@@ -96,9 +96,142 @@ namespace Basalt.ImageBuilder
                 throw new InvalidOperationException("Release signing rejected development Tier-1 hybrid signing seeds");
             }
 
+            string pkKeyPemPath = Path.Combine(fullKeysDir, "pk.key.pem");
+            string pkCertDerPath = Path.Combine(fullKeysDir, "pk.cert.der");
+            string kekKeyPemPath = Path.Combine(fullKeysDir, "kek.key.pem");
+            string kekCertDerPath = Path.Combine(fullKeysDir, "kek.cert.der");
+            int pkKekPresent = (File.Exists(pkKeyPemPath) ? 1 : 0) +
+                               (File.Exists(pkCertDerPath) ? 1 : 0) +
+                               (File.Exists(kekKeyPemPath) ? 1 : 0) +
+                               (File.Exists(kekCertDerPath) ? 1 : 0);
+            if (pkKekPresent != 0 && pkKekPresent != 4)
+            {
+                throw new InvalidOperationException("Release PK/KEK override requires all four files: pk.key.pem, pk.cert.der, kek.key.pem, kek.cert.der");
+            }
+
             AuthenticodePeSigner.SetActiveDbSigningKey(dbParams, dbCertDer);
+            if (pkKekPresent == 4)
+            {
+                RSAParameters pkParams = LoadAndVerifyRsa2048KeyAndCert(
+                    pkKeyPemPath,
+                    pkCertDerPath,
+                    AuthenticodePeSigner.GetDevPkPublicModulus256(),
+                    "PK",
+                    out byte[] pkCertDer);
+                RSAParameters kekParams = LoadAndVerifyRsa2048KeyAndCert(
+                    kekKeyPemPath,
+                    kekCertDerPath,
+                    AuthenticodePeSigner.GetDevKekPublicModulus256(),
+                    "KEK",
+                    out byte[] kekCertDer);
+                AuthenticodePeSigner.SetActivePkKekKeys(pkParams, pkCertDer, kekParams, kekCertDer);
+            }
             BpkgBundleBuilder.SetActiveTier1Seeds(t1RootEd, t1RootMl, t1RelEd, t1RelMl);
             IsReleaseModeActive = true;
+        }
+
+        /// <summary>Resolves build-time generated trust-anchor C# and G# source paths for release or anchored unsigned builds.</summary>
+        /// <param name="options">Parsed image-builder options.</param>
+        /// <param name="repoRoot">Absolute path to the repository root.</param>
+        /// <param name="anchorGenDir">Output directory for generated anchor source files.</param>
+        /// <param name="kernelAnchorCs">Receives generated `BootTrustAnchor.g.cs` path, or null for development defaults.</param>
+        /// <param name="baseInternalAnchorGs">Receives generated `BaseTrustAnchors.g.gs` path, or null for development defaults.</param>
+        internal static void ResolveBuildTrustAnchors(
+            ImageBuilderOptions options,
+            string repoRoot,
+            string anchorGenDir,
+            out string? kernelAnchorCs,
+            out string? baseInternalAnchorGs)
+        {
+            _ = repoRoot;
+            if (options.ReleaseSigning)
+            {
+                byte[] dbModulus256 = AuthenticodePeSigner.GetDbPublicModulus256();
+                byte[] tier1Anchor64 = BpkgBundleBuilder.ComputeTier1RootAnchor();
+                if (!string.IsNullOrWhiteSpace(options.ReleaseAnchorsDir))
+                {
+                    ReleaseTrustAnchorGenerator.ValidateAndReadPublicAnchors(
+                        options.ReleaseAnchorsDir,
+                        out byte[] expDbMod,
+                        out byte[] expTier1Anchor);
+                    if (!dbModulus256.AsSpan().SequenceEqual(expDbMod) ||
+                        !tier1Anchor64.AsSpan().SequenceEqual(expTier1Anchor))
+                    {
+                        throw new InvalidOperationException("Provided --release-anchors-dir does not match active release signing keys");
+                    }
+                }
+                ReleaseTrustAnchorGenerator.WriteGeneratedAnchorSources(
+                    anchorGenDir,
+                    dbModulus256,
+                    tier1Anchor64,
+                    out kernelAnchorCs,
+                    out baseInternalAnchorGs);
+                return;
+            }
+
+            if (options.UnsignedOnly && !string.IsNullOrWhiteSpace(options.ReleaseAnchorsDir))
+            {
+                ReleaseTrustAnchorGenerator.ValidateAndReadPublicAnchors(
+                    options.ReleaseAnchorsDir,
+                    out byte[] dbModulus256,
+                    out byte[] tier1Anchor64);
+                ReleaseTrustAnchorGenerator.WriteGeneratedAnchorSources(
+                    anchorGenDir,
+                    dbModulus256,
+                    tier1Anchor64,
+                    out kernelAnchorCs,
+                    out baseInternalAnchorGs);
+                return;
+            }
+
+            kernelAnchorCs = null;
+            baseInternalAnchorGs = null;
+        }
+
+        /// <summary>Loads an external RSA-2048 private key and matching DER X.509 certificate, rejecting mismatched or development moduli.</summary>
+        /// <param name="keyPemPath">Path to PKCS#8 or PKCS#1 RSA private key PEM file.</param>
+        /// <param name="certDerPath">Path to DER-encoded X.509v3 certificate file.</param>
+        /// <param name="devModulus256">256-byte big-endian modulus of the corresponding development key to reject.</param>
+        /// <param name="label">Human-readable key role label (PK, KEK, or DB).</param>
+        /// <param name="certDer">Receives the raw DER certificate bytes.</param>
+        /// <returns>Validated RSA-2048 parameters including private fields.</returns>
+        private static RSAParameters LoadAndVerifyRsa2048KeyAndCert(
+            string keyPemPath,
+            string certDerPath,
+            byte[] devModulus256,
+            string label,
+            out byte[] certDer)
+        {
+            using RSA rsa = RSA.Create();
+            rsa.ImportFromPem(File.ReadAllText(keyPemPath));
+            if (rsa.KeySize != 2048)
+            {
+                throw new InvalidOperationException($"Release {label} RSA key must be 2048 bits, got {rsa.KeySize}");
+            }
+            RSAParameters keyParams = rsa.ExportParameters(includePrivateParameters: true);
+            byte[] keyMod = NormalizeModulus256(keyParams.Modulus ?? throw new InvalidOperationException($"Release {label} RSA key missing modulus"));
+            if (keyMod.AsSpan().SequenceEqual(devModulus256))
+            {
+                throw new InvalidOperationException($"Release signing rejected development {label} RSA key");
+            }
+            certDer = File.ReadAllBytes(certDerPath);
+            if (certDer.Length < 128)
+            {
+                throw new InvalidOperationException($"Release {label} DER certificate is unexpectedly small");
+            }
+            using X509Certificate2 cert = X509CertificateLoader.LoadCertificate(certDer);
+            using RSA? certRsa = cert.GetRSAPublicKey();
+            if (certRsa == null || certRsa.KeySize != 2048)
+            {
+                throw new InvalidOperationException($"Release {label} certificate must contain a 2048-bit RSA public key");
+            }
+            RSAParameters certPub = certRsa.ExportParameters(includePrivateParameters: false);
+            byte[] certMod = NormalizeModulus256(certPub.Modulus ?? throw new InvalidOperationException($"Release {label} certificate missing modulus"));
+            if (!certMod.AsSpan().SequenceEqual(keyMod))
+            {
+                throw new InvalidOperationException($"Release {label} certificate public key does not match private key");
+            }
+            return keyParams;
         }
 
         /// <summary>Restores deterministic development keys for verification harness and unit-test isolation.</summary>

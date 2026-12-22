@@ -267,8 +267,23 @@ public shared class ConsoleProgram {
             }
         }
 
+        let preHintLines = log.TotalLines
+        var hasBlankHint = false
+        if !iommuDisabled {
+            var blankHint = ""
+            if InstallCommandHandler.TryDetectBlankInstallTarget(exec, out blankHint) {
+                log.PushLiteral(blankHint, 0xFF38BDF8U)
+                hasBlankHint = true
+                if _hasGop {
+                    RenderAndBlit(exec, log)
+                }
+            }
+        }
+
         _uartEmittedLines = if iommuDisabled {
             1
+        } else if hasBlankHint {
+            preHintLines
         } else {
             log.TotalLines
         }

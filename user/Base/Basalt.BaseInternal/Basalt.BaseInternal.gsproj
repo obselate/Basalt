@@ -13,6 +13,16 @@
     <GsharpNoValuesRuntime>true</GsharpNoValuesRuntime>
     <GsharpRunSourceGenerators>false</GsharpRunSourceGenerators>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(BasaltCustomObjDir)' != ''">
+    <IntermediateOutputPath>$(BasaltCustomObjDir)</IntermediateOutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(BasaltCustomBinDir)' != ''">
+    <OutputPath>$(BasaltCustomBinDir)</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BasaltTrustAnchorFile)' != ''">
+    <Compile Remove="BaseTrustAnchors.gs" />
+    <Compile Include="$(BasaltTrustAnchorFile)" Link="BaseTrustAnchors.gs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
     <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />

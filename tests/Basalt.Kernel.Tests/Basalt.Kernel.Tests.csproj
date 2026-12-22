@@ -15,6 +15,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiTypes.cs" Link="Kernel\UefiTypes.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\UefiEntropyAndTime.cs" Link="Kernel\UefiEntropyAndTime.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\BootSetAuthenticator.cs" Link="Kernel\BootSetAuthenticator.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Uefi\BootTrustAnchor.cs" Link="Kernel\BootTrustAnchor.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Uefi\BasaltSlotState.cs" Link="Kernel\BasaltSlotState.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTypes.cs" Link="Kernel\CapabilityTypes.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTableOps.cs" Link="Kernel\CapabilityTableOps.cs" />
@@ -53,6 +54,7 @@
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BootSetManifestBuilder.cs" Link="Tools\BootSetManifestBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\ImageBuilderOptions.cs" Link="Tools\ImageBuilderOptions.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\ReleaseSigningProvider.cs" Link="Tools\ReleaseSigningProvider.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ReleaseTrustAnchorGenerator.cs" Link="Tools\ReleaseTrustAnchorGenerator.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\PackageManifestConfig.cs" Link="Tools\PackageManifestConfig.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\TemplateScaffolder.cs" Link="Tools\TemplateScaffolder.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\NativeSipBuilder.cs" Link="Tools\NativeSipBuilder.cs" />

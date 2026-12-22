@@ -76,6 +76,9 @@ public class Fat32EspProvisioner {
     /// True when the ESP was newly created and formatted during this provision run.
     public var FormattedFreshEsp bool
 
+    /// True when LBA 0 and LBA 1 are completely zeroed and the disk is at least 128 MB.
+    public var IsBlankDisk bool
+
     /// FAT32 BPB sectors per cluster.
     private var _secPerClus uint32
 
@@ -131,6 +134,7 @@ public class Fat32EspProvisioner {
         FreeGapSectors = 0UL
         HasValidGpt = false
         FormattedFreshEsp = false
+        IsBlankDisk = false
         _secPerClus = 1U
         _rsvdSecCnt = 32U
         _numFats = 2U
@@ -149,6 +153,7 @@ public class Fat32EspProvisioner {
     /// @returns True when raw disk LBA 0..33 was read cleanly.
     public func InspectDisk() bool {
         HasValidGpt = false
+        IsBlankDisk = false
         ForeignPartCount = 0U
         EspPartNumber = 0U
         EspFirstLba = 0UL
@@ -162,6 +167,14 @@ public class Fat32EspProvisioner {
         if !ReadRawSectors(0UL, 34UL, WorkBufOff) {
             return false
         }
+
+        var headNonZero uint64 = 0UL
+        var zOff uint64 = 0UL
+        while zOff < 1024UL {
+            headNonZero = headNonZero | SipAbi.ReadU64(DmaStagingBase + WorkBufOff + zOff)
+            zOff = zOff + 8UL
+        }
+        IsBlankDisk = headNonZero == 0UL && TotalSectors >= 262144UL
 
         let hdrBase = DmaStagingBase + WorkBufOff + 512UL
         if SipAbi.ReadU64(hdrBase + 0UL) != SipServiceProtocol.GptHeaderMagic {

@@ -176,9 +176,10 @@ namespace Basalt.Verify
         }
 
         /// <summary>Creates a 64 MB FAT32 ESP containing SECENROL.EFI as \EFI\BOOT\BOOTX64.EFI alongside DB.AUTH, KEK.AUTH, and PK.AUTH.</summary>
-        /// <param name="repoRoot">Repository root containing artifacts/obj/SECENROL.EFI and artifacts/secboot/*.auth.</param>
+        /// <param name="repoRoot">Repository root containing artifacts/obj/SECENROL.EFI and default artifacts/secboot/*.auth.</param>
         /// <param name="enrolEspPath">Destination 64 MB raw GPT disk path.</param>
-        internal static void BuildSecBootEnrollmentEsp(string repoRoot, string enrolEspPath)
+        /// <param name="secBootDir">Optional directory containing `db.auth`, `KEK.auth`, and `PK.auth` (defaults to artifacts/secboot).</param>
+        internal static void BuildSecBootEnrollmentEsp(string repoRoot, string enrolEspPath, string? secBootDir = null)
         {
             if (File.Exists(enrolEspPath))
             {
@@ -210,10 +211,13 @@ namespace Basalt.Verify
             WriteAt(fs, (long)((totalSec - 33UL) * 512UL), entries);
             WriteAt(fs, (long)((totalSec - 1UL) * 512UL), backupHdr);
 
+            string authDir = string.IsNullOrEmpty(secBootDir)
+                ? Path.Combine(repoRoot, "artifacts", "secboot")
+                : secBootDir;
             byte[] secEnrol = File.ReadAllBytes(Path.Combine(repoRoot, "artifacts", "obj", "SECENROL.EFI"));
-            byte[] dbAuth = File.ReadAllBytes(Path.Combine(repoRoot, "artifacts", "secboot", "db.auth"));
-            byte[] kekAuth = File.ReadAllBytes(Path.Combine(repoRoot, "artifacts", "secboot", "KEK.auth"));
-            byte[] pkAuth = File.ReadAllBytes(Path.Combine(repoRoot, "artifacts", "secboot", "PK.auth"));
+            byte[] dbAuth = File.ReadAllBytes(Path.Combine(authDir, "db.auth"));
+            byte[] kekAuth = File.ReadAllBytes(Path.Combine(authDir, "KEK.auth"));
+            byte[] pkAuth = File.ReadAllBytes(Path.Combine(authDir, "PK.auth"));
 
             FormatFat32PartitionWithFiles(
                 fs,
@@ -353,7 +357,13 @@ namespace Basalt.Verify
         /// <summary>Creates a test-only 64 MB superfloppy FAT32 disk image containing `TESTCA.DER` for isolated QEMU HTTPS tests.</summary>
         /// <param name="diskPath">Destination raw FAT32 disk image path.</param>
         /// <param name="caCertDer">DER-encoded test Root CA certificate bytes.</param>
-        internal static void BuildTestCaDisk(string diskPath, byte[] caCertDer)
+        internal static void BuildTestCaDisk(string diskPath, byte[] caCertDer) =>
+            BuildFat32FilesDisk(diskPath, [("TESTCA.DER", caCertDer)]);
+
+        /// <summary>Creates a 64 MB superfloppy FAT32 disk image containing the supplied root-level files.</summary>
+        /// <param name="diskPath">Destination raw FAT32 disk path.</param>
+        /// <param name="files">Ordered root-level 8.3 file names and contents.</param>
+        internal static void BuildFat32FilesDisk(string diskPath, (string Name, byte[] Data)[] files)
         {
             if (File.Exists(diskPath))
             {
@@ -362,7 +372,7 @@ namespace Basalt.Verify
             const uint totalSec = 131072u;
             using var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             fs.SetLength((long)totalSec * 512L);
-            FormatFat32PartitionWithFiles(fs, 0UL, totalSec, [("TESTCA.DER", caCertDer)]);
+            FormatFat32PartitionWithFiles(fs, 0UL, totalSec, files);
             fs.Flush(flushToDisk: false);
         }
 

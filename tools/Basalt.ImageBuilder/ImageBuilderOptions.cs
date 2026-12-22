@@ -22,6 +22,9 @@ namespace Basalt.ImageBuilder
         /// <param name="releaseSigning">True to enforce fail-closed external production signing keys.</param>
         /// <param name="releaseKeysDir">Path to an external directory outside the repository holding release signing keys.</param>
         /// <param name="unsignedOnly">True to emit deterministic unsigned PE32+ outputs for offline signing.</param>
+        /// <param name="keygenReleaseKeysDir">Optional external directory path where a new release key set and public anchors are generated.</param>
+        /// <param name="releaseAnchorsDir">Optional directory path holding public-only release anchors (`db.modulus.bin` and `tier1-root.anchor.bin`).</param>
+        /// <param name="customArtifactsDir">Optional alternate artifacts output root directory.</param>
         internal ImageBuilderOptions(
             string bootCfgText,
             bool repackCfgOnly,
@@ -34,7 +37,10 @@ namespace Basalt.ImageBuilder
             string? iwlwifiPnvmPath = null,
             bool releaseSigning = false,
             string? releaseKeysDir = null,
-            bool unsignedOnly = false)
+            bool unsignedOnly = false,
+            string? keygenReleaseKeysDir = null,
+            string? releaseAnchorsDir = null,
+            string? customArtifactsDir = null)
         {
             BootCfgText = bootCfgText;
             RepackCfgOnly = repackCfgOnly;
@@ -48,6 +54,9 @@ namespace Basalt.ImageBuilder
             ReleaseSigning = releaseSigning;
             ReleaseKeysDir = releaseKeysDir;
             UnsignedOnly = unsignedOnly;
+            KeygenReleaseKeysDir = keygenReleaseKeysDir;
+            ReleaseAnchorsDir = releaseAnchorsDir;
+            CustomArtifactsDir = customArtifactsDir;
         }
 
         /// <summary>Gets the ASCII configuration text placed in \EFI\BASALT\BOOT.CFG.</summary>
@@ -86,6 +95,15 @@ namespace Basalt.ImageBuilder
         /// <summary>Gets a value indicating whether PE32+ outputs are left deterministically unsigned for external offline signing.</summary>
         internal bool UnsignedOnly { get; }
 
+        /// <summary>Gets an optional external directory where fresh release keys and public anchors should be generated.</summary>
+        internal string? KeygenReleaseKeysDir { get; }
+
+        /// <summary>Gets an optional directory containing public-only release anchors (`db.modulus.bin` and `tier1-root.anchor.bin`).</summary>
+        internal string? ReleaseAnchorsDir { get; }
+
+        /// <summary>Gets an optional alternate artifacts output directory path.</summary>
+        internal string? CustomArtifactsDir { get; }
+
         /// <summary>Parses command-line arguments into an <see cref="ImageBuilderOptions"/> instance.</summary>
         /// <param name="args">Command-line argument vector.</param>
         /// <param name="options">Receives the parsed options when parsing succeeds.</param>
@@ -105,6 +123,9 @@ namespace Basalt.ImageBuilder
             bool releaseSigning = false;
             string? releaseKeysDir = null;
             bool unsignedOnly = false;
+            string? keygenReleaseKeysDir = null;
+            string? releaseAnchorsDir = null;
+            string? customArtifactsDir = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -163,6 +184,18 @@ namespace Basalt.ImageBuilder
                 {
                     unsignedOnly = true;
                 }
+                else if (args[i] == "--keygen-release-keys" && i + 1 < args.Length)
+                {
+                    keygenReleaseKeysDir = args[++i];
+                }
+                else if (args[i] == "--release-anchors-dir" && i + 1 < args.Length)
+                {
+                    releaseAnchorsDir = args[++i];
+                }
+                else if (args[i] == "--out-dir" && i + 1 < args.Length)
+                {
+                    customArtifactsDir = args[++i];
+                }
                 else
                 {
                     options = null;
@@ -171,10 +204,26 @@ namespace Basalt.ImageBuilder
                 }
             }
 
+            if (keygenReleaseKeysDir != null && (releaseSigning || unsignedOnly))
+            {
+                options = null;
+                error = "--keygen-release-keys cannot be combined with --release-signing or --unsigned-only";
+                return false;
+            }
             if (releaseSigning && unsignedOnly)
             {
                 options = null;
                 error = "--release-signing cannot be combined with --unsigned-only";
+                return false;
+            }
+            if ((releaseSigning || unsignedOnly) && string.IsNullOrWhiteSpace(releaseAnchorsDir))
+            {
+                releaseAnchorsDir = Environment.GetEnvironmentVariable("BASALT_RELEASE_ANCHORS_DIR");
+            }
+            if (!string.IsNullOrWhiteSpace(releaseAnchorsDir) && !releaseSigning && !unsignedOnly)
+            {
+                options = null;
+                error = "--release-anchors-dir requires --release-signing or --unsigned-only";
                 return false;
             }
             if (releaseSigning && string.IsNullOrWhiteSpace(releaseKeysDir))
@@ -203,7 +252,10 @@ namespace Basalt.ImageBuilder
                 iwlwifiPnvmPath,
                 releaseSigning,
                 releaseKeysDir,
-                unsignedOnly);
+                unsignedOnly,
+                keygenReleaseKeysDir,
+                releaseAnchorsDir,
+                customArtifactsDir);
             error = null;
             return true;
         }

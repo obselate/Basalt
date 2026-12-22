@@ -71,14 +71,34 @@ namespace Basalt.ImageBuilder
         /// <summary>Fixed UEFI EFI_VARIABLE_NON_VOLATILE | BS | RT | TIME_BASED_AUTHENTICATED_WRITE_ACCESS attribute mask.</summary>
         public const uint EfiAuthVariableAttributes = 0x00000027u;
 
-        /// <summary>Cached deterministic Platform Key (PK) RSA-2048 parameters.</summary>
-        private static readonly RSAParameters PkKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-PK-2026-v1");
+        /// <summary>Cached deterministic development Platform Key (PK) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters DevPkKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-PK-2026-v1");
 
-        /// <summary>Cached deterministic Key Exchange Key (KEK) RSA-2048 parameters.</summary>
-        private static readonly RSAParameters KekKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-KEK-2026-v1");
+        /// <summary>Cached deterministic development Key Exchange Key (KEK) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters DevKekKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-KEK-2026-v1");
 
         /// <summary>Cached deterministic development Release Signature Database (DB) RSA-2048 parameters.</summary>
         private static readonly RSAParameters DevDbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+
+        /// <summary>Cached deterministic development self-signed X.509v3 DER certificate for PK.</summary>
+        private static readonly byte[] DevPkCertDer = BuildX509CertDer(
+            "Basalt OS Platform Key 2026",
+            "Basalt OS Platform Key 2026",
+            0x20260001UL,
+            DevPkKey,
+            DevPkKey,
+            isCa: true,
+            codeSigning: false);
+
+        /// <summary>Cached deterministic development PK-signed X.509v3 DER certificate for KEK.</summary>
+        private static readonly byte[] DevKekCertDer = BuildX509CertDer(
+            "Basalt OS Platform Key 2026",
+            "Basalt OS KEK 2026",
+            0x20260002UL,
+            DevKekKey,
+            DevPkKey,
+            isCa: true,
+            codeSigning: false);
 
         /// <summary>Cached deterministic development self-signed X.509v3 DER certificate for DB signing.</summary>
         private static readonly byte[] DevDbCertDer = BuildX509CertDer(
@@ -90,8 +110,17 @@ namespace Basalt.ImageBuilder
             isCa: false,
             codeSigning: true);
 
+        /// <summary>Active PK RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        private static RSAParameters PkKey = DevPkKey;
+
+        /// <summary>Active KEK RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        private static RSAParameters KekKey = DevKekKey;
+
         /// <summary>Active DB RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
         private static RSAParameters DbKey = DevDbKey;
+
+        /// <summary>True when external release PK and KEK credentials have been explicitly loaded.</summary>
+        private static bool _hasCustomPkKek;
 
         /// <summary>Active DB X.509v3 DER certificate (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
         public static byte[] DbCertDer = DevDbCertDer;
@@ -99,25 +128,11 @@ namespace Basalt.ImageBuilder
         /// <summary>When true, <see cref="SignPeFileInPlace"/> leaves PE32+ outputs deterministically unsigned for external signing.</summary>
         private static bool _unsignedOnly;
 
-        /// <summary>Cached deterministic self-signed X.509v3 DER certificate for PK.</summary>
-        public static readonly byte[] PkCertDer = BuildX509CertDer(
-            "Basalt OS Platform Key 2026",
-            "Basalt OS Platform Key 2026",
-            0x20260001UL,
-            PkKey,
-            PkKey,
-            isCa: true,
-            codeSigning: false);
+        /// <summary>Active self-signed X.509v3 DER certificate for PK.</summary>
+        public static byte[] PkCertDer = DevPkCertDer;
 
-        /// <summary>Cached deterministic PK-signed X.509v3 DER certificate for KEK.</summary>
-        public static readonly byte[] KekCertDer = BuildX509CertDer(
-            "Basalt OS Platform Key 2026",
-            "Basalt OS KEK 2026",
-            0x20260002UL,
-            KekKey,
-            PkKey,
-            isCa: true,
-            codeSigning: false);
+        /// <summary>Active PK-signed X.509v3 DER certificate for KEK.</summary>
+        public static byte[] KekCertDer = DevKekCertDer;
 
         /// <summary>Replaces the active DB RSA-2048 signing key and DER certificate with validated external release credentials.</summary>
         /// <param name="dbKey">External 2048-bit RSA private key parameters.</param>
@@ -128,6 +143,20 @@ namespace Basalt.ImageBuilder
             DbCertDer = (byte[])dbCertDer.Clone();
         }
 
+        /// <summary>Replaces the active PK and KEK RSA-2048 signing keys and DER certificates with validated external release credentials.</summary>
+        /// <param name="pkKey">External 2048-bit RSA PK private key parameters.</param>
+        /// <param name="pkCertDer">Matching self-signed X.509v3 DER certificate for PK.</param>
+        /// <param name="kekKey">External 2048-bit RSA KEK private key parameters.</param>
+        /// <param name="kekCertDer">Matching PK-signed X.509v3 DER certificate for KEK.</param>
+        internal static void SetActivePkKekKeys(RSAParameters pkKey, byte[] pkCertDer, RSAParameters kekKey, byte[] kekCertDer)
+        {
+            PkKey = pkKey;
+            PkCertDer = (byte[])pkCertDer.Clone();
+            KekKey = kekKey;
+            KekCertDer = (byte[])kekCertDer.Clone();
+            _hasCustomPkKek = true;
+        }
+
         /// <summary>Enables or disables unsigned-only PE output mode.</summary>
         /// <param name="unsignedOnly">True to skip in-place Authenticode signing.</param>
         internal static void SetUnsignedOnly(bool unsignedOnly)
@@ -135,32 +164,83 @@ namespace Basalt.ImageBuilder
             _unsignedOnly = unsignedOnly;
         }
 
-        /// <summary>Restores the deterministic development DB key and certificate.</summary>
+        /// <summary>Restores the deterministic development PK, KEK, and DB keys and certificates.</summary>
         internal static void ResetToDevSigning()
         {
+            PkKey = DevPkKey;
+            PkCertDer = DevPkCertDer;
+            KekKey = DevKekKey;
+            KekCertDer = DevKekCertDer;
             DbKey = DevDbKey;
             DbCertDer = DevDbCertDer;
+            _hasCustomPkKek = false;
             _unsignedOnly = false;
         }
 
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the deterministic development PK key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDevPkPublicModulus256() => NormalizeModulus256(DevPkKey.Modulus ?? throw new InvalidOperationException("Missing development PK RSA modulus"));
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the deterministic development KEK key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDevKekPublicModulus256() => NormalizeModulus256(DevKekKey.Modulus ?? throw new InvalidOperationException("Missing development KEK RSA modulus"));
+
         /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the deterministic development DB key.</summary>
         /// <returns>256-byte big-endian modulus array.</returns>
-        public static byte[] GetDevDbPublicModulus256()
+        public static byte[] GetDevDbPublicModulus256() => NormalizeModulus256(DevDbKey.Modulus ?? throw new InvalidOperationException("Missing development DB RSA modulus"));
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the active Basalt OS DB key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDbPublicModulus256() => NormalizeModulus256(DbKey.Modulus ?? throw new InvalidOperationException("Missing DB RSA modulus"));
+
+        /// <summary>Normalizes a big-endian RSA modulus into a zero-left-padded 256-byte array.</summary>
+        /// <param name="src">Raw RSA modulus bytes.</param>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        private static byte[] NormalizeModulus256(byte[] src)
         {
+            if (src.Length > 256)
+            {
+                throw new InvalidOperationException("RSA modulus exceeds 256 bytes");
+            }
             byte[] copy = new byte[256];
-            byte[] src = DevDbKey.Modulus ?? throw new InvalidOperationException("Missing development DB RSA modulus");
             Buffer.BlockCopy(src, 0, copy, 256 - src.Length, src.Length);
             return copy;
         }
 
-        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the active Basalt OS DB key.</summary>
-        /// <returns>256-byte big-endian modulus array.</returns>
-        public static byte[] GetDbPublicModulus256()
+        /// <summary>Builds a DER-encoded X.509v3 certificate for external release key generation.</summary>
+        /// <param name="issuerCn">Issuer Common Name string.</param>
+        /// <param name="subjectCn">Subject Common Name string.</param>
+        /// <param name="serial">Positive 64-bit certificate serial number.</param>
+        /// <param name="subjectKey">Subject RSA-2048 public key parameters.</param>
+        /// <param name="issuerKey">Issuer RSA-2048 private key parameters.</param>
+        /// <param name="isCa">True to set basicConstraints CA=true and keyCertSign.</param>
+        /// <param name="codeSigning">True to include extendedKeyUsage codeSigning.</param>
+        /// <returns>DER-encoded X.509v3 certificate bytes.</returns>
+        internal static byte[] BuildReleaseX509CertDer(
+            string issuerCn,
+            string subjectCn,
+            ulong serial,
+            RSAParameters subjectKey,
+            RSAParameters issuerKey,
+            bool isCa,
+            bool codeSigning) => BuildX509CertDer(issuerCn, subjectCn, serial, subjectKey, issuerKey, isCa, codeSigning);
+
+        /// <summary>Extracts the raw DER-encoded `issuer` and `serialNumber` TLV values from an X.509v3 certificate.</summary>
+        /// <param name="certDer">DER-encoded X.509v3 certificate bytes.</param>
+        /// <param name="issuerDer">Receives the DER-encoded issuer `Name` sequence.</param>
+        /// <param name="serialDer">Receives the DER-encoded `CertificateSerialNumber` integer.</param>
+        private static void ExtractIssuerAndSerialDer(byte[] certDer, out byte[] issuerDer, out byte[] serialDer)
         {
-            byte[] copy = new byte[256];
-            byte[] src = DbKey.Modulus ?? throw new InvalidOperationException("Missing DB RSA modulus");
-            Buffer.BlockCopy(src, 0, copy, 256 - src.Length, src.Length);
-            return copy;
+            AsnReader outer = new AsnReader(certDer, AsnEncodingRules.DER);
+            AsnReader cert = outer.ReadSequence();
+            AsnReader tbs = cert.ReadSequence();
+            if (tbs.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+            {
+                tbs.ReadEncodedValue();
+            }
+            serialDer = tbs.ReadEncodedValue().ToArray();
+            tbs.ReadSequence();
+            issuerDer = tbs.ReadEncodedValue().ToArray();
         }
 
         /// <summary>Signs raw bytes using RSASSA-PKCS1-v1_5 with SHA-256 and the active DB signing key.</summary>
@@ -348,14 +428,12 @@ namespace Basalt.ImageBuilder
                 {
                     return false;
                 }
+                ExtractIssuerAndSerialDer(DbCertDer, out byte[] expectedIssuerDer, out byte[] expectedSerialDer);
                 AsnReader issuerAndSerial = si.ReadSequence();
-                AsnReader issuerDn = issuerAndSerial.ReadSequence();
-                AsnReader issuerRdn = issuerDn.ReadSetOf();
-                AsnReader issuerAtv = issuerRdn.ReadSequence();
-                if (issuerAtv.ReadObjectIdentifier() != OidCommonName ||
-                    issuerAtv.ReadCharacterString(UniversalTagNumber.UTF8String) != "Basalt OS Release DB 2026" ||
-                    issuerAtv.HasData || issuerRdn.HasData || issuerDn.HasData ||
-                    !issuerAndSerial.TryReadUInt64(out ulong serial) || serial != 0x20260003UL ||
+                ReadOnlyMemory<byte> actualIssuerDer = issuerAndSerial.ReadEncodedValue();
+                ReadOnlyMemory<byte> actualSerialDer = issuerAndSerial.ReadEncodedValue();
+                if (!actualIssuerDer.Span.SequenceEqual(expectedIssuerDer) ||
+                    !actualSerialDer.Span.SequenceEqual(expectedSerialDer) ||
                     issuerAndSerial.HasData)
                 {
                     return false;
@@ -563,7 +641,7 @@ namespace Basalt.ImageBuilder
             pos += 16;
             Buffer.BlockCopy(eslPayload, 0, toSign, pos, eslPayload.Length);
 
-            byte[] pkcs7 = BuildDetachedAuthVarPkcs7(toSign, signerKey, signerCertDer, signerIssuerCn, signerSerial);
+            byte[] pkcs7 = BuildDetachedAuthVarPkcs7(toSign, signerKey, signerCertDer);
             int winCertLen = 24 + pkcs7.Length;
             byte[] result = new byte[16 + winCertLen + eslPayload.Length];
             Buffer.BlockCopy(efiTime, 0, result, 0, 16);
@@ -576,25 +654,40 @@ namespace Basalt.ImageBuilder
             return result;
         }
 
-        /// <summary>Writes deterministic PK, KEK, and db certificates, ESL files, and .auth EFI_VARIABLE_AUTHENTICATION_2 files into <paramref name="secBootDir"/>.</summary>
+        /// <summary>Writes PK, KEK, and db certificates, ESL files, and .auth EFI_VARIABLE_AUTHENTICATION_2 files into <paramref name="secBootDir"/>.</summary>
         /// <param name="secBootDir">Output directory (e.g. artifacts/secboot).</param>
         public static void EmitSecureBootArtifacts(string secBootDir)
         {
             Directory.CreateDirectory(secBootDir);
+            byte[] dbEsl = BuildEfiX509SignatureList(DbCertDer);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.cer"), DbCertDer);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.esl"), dbEsl);
+
+            if (ReleaseSigningProvider.IsReleaseModeActive && !_hasCustomPkKek)
+            {
+                string[] stale = ["PK.cer", "KEK.cer", "PK.esl", "KEK.esl", "PK.auth", "KEK.auth", "db.auth"];
+                foreach (string name in stale)
+                {
+                    string path = Path.Combine(secBootDir, name);
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+                }
+                return;
+            }
+
             byte[] pkEsl = BuildEfiX509SignatureList(PkCertDer);
             byte[] kekEsl = BuildEfiX509SignatureList(KekCertDer);
-            byte[] dbEsl = BuildEfiX509SignatureList(DbCertDer);
 
-            byte[] pkAuth = BuildAuthenticatedVariablePayload("PK", EfiGlobalVariableGuid, pkEsl, PkKey, PkCertDer, "Basalt OS Platform Key 2026", 0x20260001UL);
-            byte[] kekAuth = BuildAuthenticatedVariablePayload("KEK", EfiGlobalVariableGuid, kekEsl, PkKey, PkCertDer, "Basalt OS Platform Key 2026", 0x20260001UL);
-            byte[] dbAuth = BuildAuthenticatedVariablePayload("db", EfiImageSecurityDatabaseGuid, dbEsl, KekKey, KekCertDer, "Basalt OS Platform Key 2026", 0x20260002UL);
+            byte[] pkAuth = BuildAuthenticatedVariablePayload("PK", EfiGlobalVariableGuid, pkEsl, PkKey, PkCertDer, string.Empty, 0UL);
+            byte[] kekAuth = BuildAuthenticatedVariablePayload("KEK", EfiGlobalVariableGuid, kekEsl, PkKey, PkCertDer, string.Empty, 0UL);
+            byte[] dbAuth = BuildAuthenticatedVariablePayload("db", EfiImageSecurityDatabaseGuid, dbEsl, KekKey, KekCertDer, string.Empty, 0UL);
 
             File.WriteAllBytes(Path.Combine(secBootDir, "PK.cer"), PkCertDer);
             File.WriteAllBytes(Path.Combine(secBootDir, "KEK.cer"), KekCertDer);
-            File.WriteAllBytes(Path.Combine(secBootDir, "db.cer"), DbCertDer);
             File.WriteAllBytes(Path.Combine(secBootDir, "PK.esl"), pkEsl);
             File.WriteAllBytes(Path.Combine(secBootDir, "KEK.esl"), kekEsl);
-            File.WriteAllBytes(Path.Combine(secBootDir, "db.esl"), dbEsl);
             File.WriteAllBytes(Path.Combine(secBootDir, "PK.auth"), pkAuth);
             File.WriteAllBytes(Path.Combine(secBootDir, "KEK.auth"), kekAuth);
             File.WriteAllBytes(Path.Combine(secBootDir, "db.auth"), dbAuth);
@@ -604,16 +697,13 @@ namespace Basalt.ImageBuilder
         /// <param name="signedBytes">Concatenated variable authentication input bytes.</param>
         /// <param name="signerKey">Authorizing RSA-2048 key parameters.</param>
         /// <param name="signerCertDer">DER X.509v3 certificate of the authorizing signer.</param>
-        /// <param name="issuerCn">Issuer Common Name of <paramref name="signerCertDer"/>.</param>
-        /// <param name="serial">Certificate serial number of <paramref name="signerCertDer"/>.</param>
         /// <returns>DER-encoded PKCS#7 ContentInfo wrapping SignedData.</returns>
         private static byte[] BuildDetachedAuthVarPkcs7(
             byte[] signedBytes,
             RSAParameters signerKey,
-            byte[] signerCertDer,
-            string issuerCn,
-            ulong serial)
+            byte[] signerCertDer)
         {
+            ExtractIssuerAndSerialDer(signerCertDer, out byte[] issuerDer, out byte[] serialDer);
             byte[] signature;
             using (RSA rsa = RSA.Create(signerKey))
             {
@@ -646,8 +736,8 @@ namespace Basalt.ImageBuilder
                         w.WriteInteger(1);
                         using (w.PushSequence())
                         {
-                            WriteCommonNameDistinguishedName(w, issuerCn);
-                            w.WriteInteger(serial);
+                            w.WriteEncodedValue(issuerDer);
+                            w.WriteEncodedValue(serialDer);
                         }
                         WriteAlgId(w, OidSha256);
                         WriteAlgId(w, OidRsaEncryption);
@@ -745,10 +835,11 @@ namespace Basalt.ImageBuilder
                     using (w.PushSequence())
                     {
                         w.WriteInteger(1);
+                        ExtractIssuerAndSerialDer(DbCertDer, out byte[] issuerDer, out byte[] serialDer);
                         using (w.PushSequence())
                         {
-                            WriteCommonNameDistinguishedName(w, "Basalt OS Release DB 2026");
-                            w.WriteInteger(0x20260003UL);
+                            w.WriteEncodedValue(issuerDer);
+                            w.WriteEncodedValue(serialDer);
                         }
                         WriteAlgId(w, OidSha256);
                         w.WriteEncodedValue(authAttrImplicit);

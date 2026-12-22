@@ -828,15 +828,29 @@ namespace Basalt.ImageBuilder
             return archive;
         }
 
-        /// <summary>Computes the 64-byte SHAKE256-512 trust anchor over Tier-1 Offline Root Ed448Pub[57] || MlDsa87Pub[2592].</summary>
-        /// <returns>64-byte SHAKE256-512 trust anchor matching BpkgProtocol.Tier1RootAnchor0..7.</returns>
-        internal static byte[] ComputeTier1RootAnchor()
+        /// <summary>Computes the 2,649-byte active Tier-1 Offline Root hybrid public key Ed448Pub[57] || MlDsa87Pub[2592].</summary>
+        /// <returns>2,649-byte hybrid public key array.</returns>
+        internal static byte[] ComputeTier1RootPublicKey2649()
         {
             byte[] combined = new byte[HybridPubKeyBytes];
             Buffer.BlockCopy(Ed448PublicFromSeed(Tier1RootEdSeed), 0, combined, 0, Ed448KeyBytes);
             Buffer.BlockCopy(MlDsa87Signer.KeyGenFromSeed(Tier1RootMlSeed), 0, combined, Ed448KeyBytes, MlDsa87Signer.PublicKeyBytes);
+            return combined;
+        }
+
+        /// <summary>Computes the 64-byte SHAKE256-512 trust anchor over the deterministic development Tier-1 Offline Root public key.</summary>
+        /// <returns>64-byte SHAKE256-512 development trust anchor.</returns>
+        internal static byte[] ComputeDevTier1RootAnchor()
+        {
+            byte[] combined = new byte[HybridPubKeyBytes];
+            Buffer.BlockCopy(Ed448PublicFromSeed(DevTier1RootEdSeed), 0, combined, 0, Ed448KeyBytes);
+            Buffer.BlockCopy(MlDsa87Signer.KeyGenFromSeed(DevTier1RootMlSeed), 0, combined, Ed448KeyBytes, MlDsa87Signer.PublicKeyBytes);
             return MlDsa87Signer.Shake256(combined, 64);
         }
+
+        /// <summary>Computes the 64-byte SHAKE256-512 trust anchor over Tier-1 Offline Root Ed448Pub[57] || MlDsa87Pub[2592].</summary>
+        /// <returns>64-byte SHAKE256-512 trust anchor matching BpkgProtocol.Tier1RootAnchor0..7.</returns>
+        internal static byte[] ComputeTier1RootAnchor() => MlDsa87Signer.Shake256(ComputeTier1RootPublicKey2649(), 64);
 
         /// <summary>Derives an RFC 8032 Ed448 57-byte compressed public key from a 57-byte private seed.</summary>
         /// <param name="seed57">57-byte private seed.</param>

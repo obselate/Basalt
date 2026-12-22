@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Basalt.ImageBuilder
@@ -20,16 +21,50 @@ namespace Basalt.ImageBuilder
             }
 
             string repoRoot = Directory.GetCurrentDirectory();
-            string artifactsDir = Path.Combine(repoRoot, "artifacts");
+            if (options.KeygenReleaseKeysDir != null)
+            {
+                try
+                {
+                    ReleaseTrustAnchorGenerator.GenerateReleaseKeySet(options.KeygenReleaseKeysDir, repoRoot);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[FAIL] Release key generation error: {ex.Message}");
+                    return 1;
+                }
+            }
+
+            string artifactsDir = options.CustomArtifactsDir != null
+                ? Path.GetFullPath(options.CustomArtifactsDir)
+                : Path.Combine(repoRoot, "artifacts");
+            string? kernelAnchorCs = null;
+            string? baseInternalAnchorGs = null;
 
             try
             {
                 ReleaseSigningProvider.ConfigureActiveSigning(options, repoRoot);
+                ReleaseSigningProvider.ResolveBuildTrustAnchors(
+                    options,
+                    repoRoot,
+                    Path.Combine(artifactsDir, "obj", "release-anchors"),
+                    out kernelAnchorCs,
+                    out baseInternalAnchorGs);
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[FAIL] Signing configuration error: {ex.Message}");
                 return 1;
+            }
+
+            string? baseInternalDllOverride = null;
+            if (!options.RepackCfgOnly && baseInternalAnchorGs != null)
+            {
+                baseInternalDllOverride = BuildManagedBaseInternal(
+                    repoRoot,
+                    Path.Combine(artifactsDir, "obj"),
+                    baseInternalAnchorGs,
+                    RunProcess);
             }
 
             if (options.TargetArch == "arm64")
@@ -39,7 +74,15 @@ namespace Basalt.ImageBuilder
                 {
                     return 1;
                 }
-                return Arm64ImageCompiler.Execute(repoRoot, artifactsDir, ilcPath, options, buildManagedSips: true, RunProcess) ? 0 : 1;
+                return Arm64ImageCompiler.Execute(
+                    repoRoot,
+                    artifactsDir,
+                    ilcPath,
+                    options,
+                    buildManagedSips: true,
+                    RunProcess,
+                    kernelAnchorCs,
+                    baseInternalDllOverride) ? 0 : 1;
             }
 
             string objDir = Path.Combine(artifactsDir, "obj");
@@ -170,9 +213,71 @@ namespace Basalt.ImageBuilder
             Directory.CreateDirectory(efiBootDir);
             Directory.CreateDirectory(efiBasaltDir);
 
+            if (!options.RepackCfgOnly && options.BaseOnly && options.CustomOutEfi == null)
+            {
+                string ilcPath = ResolveIlcPath(repoRoot);
+                if (string.IsNullOrEmpty(ilcPath))
+                {
+                    return 1;
+                }
+                BuildX64KernelOnly(repoRoot, objDir, bootEfi, options.NoIncremental, kernelAnchorCs);
+                SipImageCompiler.BuildBaseSipsOnly(
+                    repoRoot,
+                    ilcPath,
+                    objDir,
+                    supervisorExe,
+                    nvmeExe,
+                    ahciExe,
+                    fsExe,
+                    xhciExe,
+                    netExe,
+                    consoleExe,
+                    options.NoIncremental,
+                    RunProcess,
+                    baseInternalDllOverride);
+                if (options.UnsignedOnly)
+                {
+                    StageUnsignedBaseOutputs(artifactsDir, "x64", bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
+                }
+                else
+                {
+                    AuthenticodePeSigner.EmitSecureBootArtifacts(Path.Combine(artifactsDir, "secboot"));
+                    StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
+                    string otaDir = Path.Combine(artifactsDir, "pkgs", "bundles");
+                    Directory.CreateDirectory(otaDir);
+                    BpkgBundleBuilder.BuildOtaReleaseBundle(
+                        isArm64: false,
+                        bootEfi,
+                        supervisorExe,
+                        nvmeExe,
+                        ahciExe,
+                        fsExe,
+                        xhciExe,
+                        netExe,
+                        consoleExe,
+                        Path.Combine(otaDir, "basalt-base-ota-x64.bpkg"));
+                }
+                if (options.TargetArch == "all")
+                {
+                    if (!Arm64ImageCompiler.Execute(
+                        repoRoot,
+                        artifactsDir,
+                        ilcPath,
+                        options,
+                        buildManagedSips: false,
+                        RunProcess,
+                        kernelAnchorCs,
+                        baseInternalDllOverride))
+                    {
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, iwlwifiExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, iwlwifiExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental, kernelAnchorCs, baseInternalDllOverride))
                 {
                     return 1;
                 }
@@ -250,7 +355,7 @@ namespace Basalt.ImageBuilder
                     {
                         return 1;
                     }
-                    if (!Arm64ImageCompiler.Execute(repoRoot, artifactsDir, arm64IlcPath, options, buildManagedSips: false, RunProcess))
+                    if (!Arm64ImageCompiler.Execute(repoRoot, artifactsDir, arm64IlcPath, options, buildManagedSips: false, RunProcess, kernelAnchorCs, baseInternalDllOverride))
                     {
                         return 1;
                     }
@@ -383,6 +488,8 @@ namespace Basalt.ImageBuilder
         /// <param name="addonCpDll">Destination Win64 C++20 plugin DLL path for ADDONCP.DLL.</param>
         /// <param name="appDx12Exe">Destination Win64 C++20 DirectX 12 path for APPDX12.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="kernelAnchorCs">Optional path to generated `BootTrustAnchor.g.cs` for release builds.</param>
+        /// <param name="baseInternalDllOverride">Optional path to an anchor-injected Basalt.BaseInternal.dll override.</param>
         /// <returns>True when BOOTX64.EFI and all SIP and guest executables are linked cleanly.</returns>
         private static bool BuildBootEfiAndSips(
             string repoRoot,
@@ -426,7 +533,9 @@ namespace Basalt.ImageBuilder
             string engineCpDll,
             string addonCpDll,
             string appDx12Exe,
-            bool noIncremental)
+            bool noIncremental,
+            string? kernelAnchorCs,
+            string? baseInternalDllOverride)
         {
             string ilcPath = ResolveIlcPath(repoRoot);
             if (string.IsNullOrEmpty(ilcPath))
@@ -434,17 +543,157 @@ namespace Basalt.ImageBuilder
                 return false;
             }
 
-            string kernelBinDir = Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "Release", "net11.0");
+            BuildX64KernelOnly(repoRoot, objDir, bootEfi, noIncremental, kernelAnchorCs);
+
+            SipImageCompiler.BuildAllSips(
+                repoRoot,
+                ilcPath,
+                objDir,
+                supervisorExe,
+                ringBenchExe,
+                picoHostExe,
+                nvmeExe,
+                ahciExe,
+                fsExe,
+                consoleExe,
+                shellExe,
+                sysQualExe,
+                gpuDrvExe,
+                compExe,
+                abiFuzzExe,
+                chaosExe,
+                abiClientOutExe,
+                diagnosticsExe,
+                kernChkExe,
+                xhciExe,
+                netExe,
+                kvStoreExe,
+                surfSamExe,
+                iwlwifiExe,
+                guestElf,
+                guestPe,
+                appElf,
+                appPe,
+                appRust,
+                appCElf,
+                appCWin,
+                sceneDll,
+                qoiconvElf,
+                brotliElf,
+                ldBasaltSo,
+                libCppSo,
+                appCppElf,
+                mathCpDll,
+                engineCpDll,
+                addonCpDll,
+                appDx12Exe,
+                noIncremental,
+                RunProcess,
+                baseInternalDllOverride);
+
+            return true;
+        }
+
+        /// <summary>Builds the managed `Basalt.Kernel` assembly for <paramref name="arch"/> using an optional injected trust-anchor file inside isolated output directories.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="arch">Target architecture label (`x64` or `arm64`).</param>
+        /// <param name="objRoot">Object directory hosting isolated managed build artifacts when injecting anchors.</param>
+        /// <param name="noIncremental">True to pass `--no-incremental` to dotnet build.</param>
+        /// <param name="kernelAnchorCs">Optional generated `BootTrustAnchor.g.cs` path.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        /// <returns>Output directory containing `Basalt.Kernel.dll` and `Basalt.ZeroCore.dll`.</returns>
+        internal static string BuildManagedKernel(
+            string repoRoot,
+            string arch,
+            string objRoot,
+            bool noIncremental,
+            string? kernelAnchorCs,
+            Action<string, string[], string> runProcess)
+        {
+            string kernelProj = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Basalt.Kernel.csproj");
+            if (!string.IsNullOrEmpty(kernelAnchorCs))
+            {
+                string customObj = Path.Combine(objRoot, $"managed-kernel-{arch}") + Path.DirectorySeparatorChar;
+                string customBin = Path.Combine(objRoot, $"bin-kernel-{arch}") + Path.DirectorySeparatorChar;
+                Directory.CreateDirectory(customObj);
+                Directory.CreateDirectory(customBin);
+                runProcess("dotnet", [
+                    "build", kernelProj,
+                    "-c", "Release",
+                    $"-p:BasaltTargetArch={arch}",
+                    $"-p:BasaltTrustAnchorFile={kernelAnchorCs}",
+                    $"-p:BasaltCustomObjDir={customObj}",
+                    $"-p:BasaltCustomBinDir={customBin}",
+                    "--no-incremental",
+                    "-warnaserror",
+                    "-nologo"
+                ], repoRoot);
+                return Path.Combine(customBin, "net11.0");
+            }
+
+            string[] buildArgs = noIncremental
+                ? ["build", kernelProj, "-c", "Release", $"-p:BasaltTargetArch={arch}", "--no-incremental", "-warnaserror", "-nologo"]
+                : ["build", kernelProj, "-c", "Release", $"-p:BasaltTargetArch={arch}", "-warnaserror", "-nologo"];
+            runProcess("dotnet", buildArgs, repoRoot);
+            return arch == "arm64"
+                ? Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "arm64", "Release", "net11.0")
+                : Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "Release", "net11.0");
+        }
+
+        /// <summary>Builds `Basalt.BaseInternal` using an injected `BaseTrustAnchors.g.gs` inside isolated output directories so dev build outputs remain untouched.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objRoot">Object directory hosting isolated managed build artifacts.</param>
+        /// <param name="baseInternalAnchorGs">Path to generated `BaseTrustAnchors.g.gs`.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        /// <returns>Absolute path to the compiled `Basalt.BaseInternal.dll`.</returns>
+        private static string BuildManagedBaseInternal(
+            string repoRoot,
+            string objRoot,
+            string baseInternalAnchorGs,
+            Action<string, string[], string> runProcess)
+        {
+            string proj = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "Basalt.BaseInternal.gsproj");
+            string customObj = Path.Combine(objRoot, "managed-baseinternal") + Path.DirectorySeparatorChar;
+            string customBin = Path.Combine(objRoot, "bin-baseinternal") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(customObj);
+            Directory.CreateDirectory(customBin);
+            runProcess("dotnet", [
+                "build", proj,
+                "-c", "Release",
+                $"-p:BasaltTrustAnchorFile={baseInternalAnchorGs}",
+                $"-p:BasaltCustomObjDir={customObj}",
+                $"-p:BasaltCustomBinDir={customBin}",
+                "--no-incremental",
+                "-warnaserror",
+                "-nologo"
+            ], repoRoot);
+            return Path.Combine(customBin, "net11.0", "Basalt.BaseInternal.dll");
+        }
+
+        /// <summary>Compiles and links only the x86_64 kernel EFI binary (`BOOTX64.EFI`).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate native object directory.</param>
+        /// <param name="bootEfi">Destination PE32+ EFI executable path.</param>
+        /// <param name="noIncremental">True to pass `--no-incremental` to dotnet build.</param>
+        /// <param name="kernelAnchorCs">Optional generated `BootTrustAnchor.g.cs` path.</param>
+        private static void BuildX64KernelOnly(
+            string repoRoot,
+            string objDir,
+            string bootEfi,
+            bool noIncremental,
+            string? kernelAnchorCs)
+        {
+            string ilcPath = ResolveIlcPath(repoRoot);
+            if (string.IsNullOrEmpty(ilcPath))
+            {
+                throw new InvalidOperationException("Missing ilc compiler for x64 kernel build");
+            }
+            string kernelBinDir = BuildManagedKernel(repoRoot, "x64", objDir, noIncremental, kernelAnchorCs, RunProcess);
             string kernelDll = Path.Combine(kernelBinDir, "Basalt.Kernel.dll");
             string zeroCoreDll = Path.Combine(kernelBinDir, "Basalt.ZeroCore.dll");
             string kernelObj = Path.Combine(objDir, "Basalt.Kernel.obj");
             string trapAsm = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "boot_trap.S");
             string trapObj = Path.Combine(objDir, "boot_trap.obj");
-
-            string[] buildArgs = noIncremental
-                ? ["build", Path.Combine(repoRoot, "src", "Basalt.Kernel", "Basalt.Kernel.csproj"), "-c", "Release", "--no-incremental", "-warnaserror", "-nologo"]
-                : ["build", Path.Combine(repoRoot, "src", "Basalt.Kernel", "Basalt.Kernel.csproj"), "-c", "Release", "-warnaserror", "-nologo"];
-            RunProcess("dotnet", buildArgs, repoRoot);
 
             RunProcess(ilcPath, [
                 kernelDll,
@@ -491,53 +740,59 @@ namespace Basalt.ImageBuilder
                 "/WX"
             ], repoRoot);
             AuthenticodePeSigner.SignPeFileInPlace(bootEfi);
+        }
 
-            SipImageCompiler.BuildAllSips(
-                repoRoot,
-                ilcPath,
-                objDir,
-                supervisorExe,
-                ringBenchExe,
-                picoHostExe,
-                nvmeExe,
-                ahciExe,
-                fsExe,
-                consoleExe,
-                shellExe,
-                sysQualExe,
-                gpuDrvExe,
-                compExe,
-                abiFuzzExe,
-                chaosExe,
-                abiClientOutExe,
-                diagnosticsExe,
-                kernChkExe,
-                xhciExe,
-                netExe,
-                kvStoreExe,
-                surfSamExe,
-                iwlwifiExe,
-                guestElf,
-                guestPe,
-                appElf,
-                appPe,
-                appRust,
-                appCElf,
-                appCWin,
-                sceneDll,
-                qoiconvElf,
-                brotliElf,
-                ldBasaltSo,
-                libCppSo,
-                appCppElf,
-                mathCpDll,
-                engineCpDll,
-                addonCpDll,
-                appDx12Exe,
-                noIncremental,
-                RunProcess);
-
-            return true;
+        /// <summary>Stages the eight deterministic unsigned Base OS executables and emits `UNSIGNED.sha256` for external offline signing.</summary>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="archLabel">Target architecture directory name (`x64` or `arm64`).</param>
+        /// <param name="bootEfi">Compiled unsigned kernel EFI binary path.</param>
+        /// <param name="supervisorExe">Compiled unsigned `SUPERVISOR.EXE` path.</param>
+        /// <param name="nvmeExe">Compiled unsigned `NVME.EXE` path.</param>
+        /// <param name="ahciExe">Compiled unsigned `AHCI.EXE` path.</param>
+        /// <param name="fsExe">Compiled unsigned `FS.EXE` path.</param>
+        /// <param name="xhciExe">Compiled unsigned `XHCI.EXE` path.</param>
+        /// <param name="netExe">Compiled unsigned `NET.EXE` path.</param>
+        /// <param name="consoleExe">Compiled unsigned `CONSOLE.EXE` path.</param>
+        internal static void StageUnsignedBaseOutputs(
+            string artifactsDir,
+            string archLabel,
+            string bootEfi,
+            string supervisorExe,
+            string nvmeExe,
+            string ahciExe,
+            string fsExe,
+            string xhciExe,
+            string netExe,
+            string consoleExe)
+        {
+            string outDir = Path.Combine(artifactsDir, "unsigned", archLabel);
+            if (Directory.Exists(outDir))
+            {
+                Directory.Delete(outDir, recursive: true);
+            }
+            Directory.CreateDirectory(outDir);
+            string bootName = archLabel == "arm64" ? "BOOTAA64.EFI" : "BOOTX64.EFI";
+            (string name, string src)[] items =
+            [
+                (bootName, bootEfi),
+                ("SUPERVISOR.EXE", supervisorExe),
+                ("NVME.EXE", nvmeExe),
+                ("AHCI.EXE", ahciExe),
+                ("FS.EXE", fsExe),
+                ("XHCI.EXE", xhciExe),
+                ("NET.EXE", netExe),
+                ("CONSOLE.EXE", consoleExe)
+            ];
+            StringBuilder manifest = new StringBuilder();
+            foreach ((string name, string src) in items)
+            {
+                string dst = Path.Combine(outDir, name);
+                File.Copy(src, dst, overwrite: true);
+                string hex = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(dst)));
+                manifest.Append(hex).Append("  ").AppendLine(name);
+            }
+            File.WriteAllText(Path.Combine(outDir, "UNSIGNED.sha256"), manifest.ToString(), new UTF8Encoding(false));
+            Console.WriteLine($"[MKIMAGE] Staged deterministic unsigned {archLabel} Base OS outputs in {outDir}");
         }
 
         /// <summary>Creates a fresh 256 MB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>

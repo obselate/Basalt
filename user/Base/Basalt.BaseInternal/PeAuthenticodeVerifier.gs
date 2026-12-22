@@ -71,7 +71,7 @@ public shared class PeAuthenticodeVerifier {
             return
         }
         BpkgShaAndEd25519.Prewarm()
-        PopulateDbModulusBytes()
+        BaseTrustAnchors.PopulateDbModulusBytes(_dbModBytes)
         LoadBigEndianToLimbs(_dbModBytes, _modN)
         _n0Inv = ComputeMontInv32(_modN[0])
         ComputeMontR2(_modN, _montR2)
@@ -799,39 +799,5 @@ public shared class PeAuthenticodeVerifier {
         _sha256Prefix[16] = 0x00U
         _sha256Prefix[17] = 0x04U
         _sha256Prefix[18] = 0x20U
-    }
-
-    /// Populates the 256-byte big-endian RSA-2048 modulus N pinned to Basalt OS Release DB 2026.
-    private func PopulateDbModulusBytes() void {
-        WriteMod16(0, 0xC9EFEA73AC405F39UL, 0x5B91B69CCC3EDE96UL)
-        WriteMod16(16, 0x5B02EE509E089F83UL, 0x7041D060D5ED5D2DUL)
-        WriteMod16(32, 0xA6A07557AF9D71F3UL, 0x1D2BF977C6DE76A9UL)
-        WriteMod16(48, 0x2429C8F2D240988DUL, 0xFE5174C6A36B17C0UL)
-        WriteMod16(64, 0x6EAF9485783F1EE4UL, 0xD31C606E20C18B41UL)
-        WriteMod16(80, 0xC90D45858534A0A9UL, 0xF2E748C3C26EC5D0UL)
-        WriteMod16(96, 0x50202D92AAD1B687UL, 0x4F596C3AFC8394A4UL)
-        WriteMod16(112, 0x62DB2C0762795A3FUL, 0x63CC07AB8EA35625UL)
-        WriteMod16(128, 0xB9DC4170708E0A86UL, 0x5AB5E69196C0853CUL)
-        WriteMod16(144, 0xEBBEEE8E9B4A4798UL, 0x8291635BA617D2BBUL)
-        WriteMod16(160, 0x9969BA54E58EADDDUL, 0xE5233228A7866938UL)
-        WriteMod16(176, 0x7F7CE9EE1FC829DFUL, 0x2C875D33CB5D5D8BUL)
-        WriteMod16(192, 0x7866BF01676611AAUL, 0x0EB7E004C61DF42AUL)
-        WriteMod16(208, 0xBB8F93E8FB638F1CUL, 0x9C4502600C63A865UL)
-        WriteMod16(224, 0xD410DF20466A258CUL, 0xAF4180850217A1DAUL)
-        WriteMod16(240, 0xEA87116F8CEE8E16UL, 0x562F7C77A7F145DBUL)
-    }
-
-    /// Writes 16 big-endian bytes into <see cref="_dbModBytes"/> starting at <paramref name="off"/>.
-    /// @param off Starting byte index (0..240, multiple of 16).
-    /// @param hi First 8 big-endian bytes packed as a 64-bit word.
-    /// @param lo Next 8 big-endian bytes packed as a 64-bit word.
-    private func WriteMod16(off int32, hi uint64, lo uint64) void {
-        var i int32 = 0
-        while i < 8 {
-            let shift = (7 - i) * 8
-            _dbModBytes[off + i] = uint8((hi >> shift) & 0xFFUL)
-            _dbModBytes[off + 8 + i] = uint8((lo >> shift) & 0xFFUL)
-            i = i + 1
-        }
     }
 }

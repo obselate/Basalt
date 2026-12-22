@@ -356,11 +356,14 @@ namespace Basalt.Kernel.Tests
             Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Confirmed state must boot primary");
         }
 
-        /// <summary>Verifies fail-closed external release signing rejects missing, in-repo, and dev keys and isolates release-signed boot manifests from dev trust anchors.</summary>
+        /// <summary>Verifies fail-closed external release signing, key generation, public-only anchor validation, dynamic Authenticode verification, and dev/release isolation.</summary>
         private static void VerifyReleaseSigningSeparation()
         {
             Assert(!ImageBuilderOptions.TryParse(["--release-signing"], out _, out _), "Release signing without key dir must fail");
             Assert(!ImageBuilderOptions.TryParse(["--release-signing", "--unsigned-only", "--release-keys-dir", "ext"], out _, out _), "Conflicting signing flags must fail");
+            Assert(!ImageBuilderOptions.TryParse(["--release-anchors-dir", "ext-pub"], out _, out _), "Release anchors without --release-signing or --unsigned-only must fail");
+            Assert(!ImageBuilderOptions.TryParse(["--keygen-release-keys", "ext-k", "--release-signing", "--release-keys-dir", "ext-k"], out _, out _), "Keygen cannot combine with --release-signing");
+            Assert(ImageBuilderOptions.TryParse(["--unsigned-only", "--release-anchors-dir", "ext-pub", "--out-dir", "ext-out"], out ImageBuilderOptions parsedUnsigned, out _) && parsedUnsigned.ReleaseAnchorsDir == "ext-pub" && parsedUnsigned.CustomArtifactsDir == "ext-out", "Anchored unsigned options must parse cleanly");
 
             string repoRoot = System.IO.Directory.GetCurrentDirectory();
             string inRepoDir = System.IO.Path.Combine(repoRoot, "artifacts", "in-repo-keys-test");
@@ -375,40 +378,87 @@ namespace Basalt.Kernel.Tests
             }
             Assert(threwInRepo, "In-repo release key directory must be rejected");
 
-            string tempKeysDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relkeys-test-" + System.Guid.NewGuid().ToString("N"));
+            bool threwKeygenInRepo = false;
             try
             {
-                System.IO.Directory.CreateDirectory(tempKeysDir);
-                using (System.Security.Cryptography.RSA rsa = System.Security.Cryptography.RSA.Create(2048))
+                ReleaseTrustAnchorGenerator.GenerateReleaseKeySet(inRepoDir, repoRoot);
+            }
+            catch (InvalidOperationException)
+            {
+                threwKeygenInRepo = true;
+            }
+            Assert(threwKeygenInRepo, "In-repo keygen directory must be rejected");
+
+            string tempKeysDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relkeys-test-" + System.Guid.NewGuid().ToString("N"));
+            string tempOutDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relsec-test-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                ReleaseTrustAnchorGenerator.GenerateReleaseKeySet(tempKeysDir, repoRoot);
+                bool threwOverwrite = false;
+                try
                 {
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(tempKeysDir, "db.key.pem"), rsa.ExportPkcs8PrivateKeyPem());
-                    var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
-                        "CN=Basalt External Test DB",
-                        rsa,
-                        System.Security.Cryptography.HashAlgorithmName.SHA256,
-                        System.Security.Cryptography.RSASignaturePadding.Pkcs1);
-                    using System.Security.Cryptography.X509Certificates.X509Certificate2 cert = req.CreateSelfSigned(
-                        System.DateTimeOffset.UtcNow.AddDays(-1),
-                        System.DateTimeOffset.UtcNow.AddYears(1));
-                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "db.cert.der"), cert.RawData);
+                    ReleaseTrustAnchorGenerator.GenerateReleaseKeySet(tempKeysDir, repoRoot);
                 }
-                byte[] extRootEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
-                byte[] extRootMl = new byte[32];
-                byte[] extRelEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
-                byte[] extRelMl = new byte[32];
-                extRootEd[0] = 0xA1;
-                extRootMl[0] = 0xB2;
-                extRelEd[0] = 0xC3;
-                extRelMl[0] = 0xD4;
-                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), extRootEd);
-                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.mldsa87.seed"), extRootMl);
-                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.ed448.seed"), extRelEd);
-                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.mldsa87.seed"), extRelMl);
+                catch (InvalidOperationException)
+                {
+                    threwOverwrite = true;
+                }
+                Assert(threwOverwrite, "Keygen must refuse to overwrite existing release keys");
+
+                string pubDir = System.IO.Path.Combine(tempKeysDir, "public-anchors");
+                ReleaseTrustAnchorGenerator.ValidateAndReadPublicAnchors(pubDir, out byte[] dbMod, out byte[] t1Anchor);
+                Assert(dbMod.Length == 256 && t1Anchor.Length == 64, "Public anchors must have expected lengths");
+
+                string badPubDir = System.IO.Path.Combine(tempOutDir, "bad-pub");
+                System.IO.Directory.CreateDirectory(badPubDir);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(badPubDir, "db.modulus.bin"), AuthenticodePeSigner.GetDevDbPublicModulus256());
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(badPubDir, "tier1-root.anchor.bin"), t1Anchor);
+                bool threwDevAnchor = false;
+                try
+                {
+                    ReleaseTrustAnchorGenerator.ValidateAndReadPublicAnchors(badPubDir, out _, out _);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwDevAnchor = true;
+                }
+                Assert(threwDevAnchor, "Public anchor validator must reject dev DB modulus");
+
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(badPubDir, "db.modulus.bin"), dbMod);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(badPubDir, "tier1-root.anchor.bin"), BpkgBundleBuilder.ComputeDevTier1RootAnchor());
+                bool threwDevT1 = false;
+                try
+                {
+                    ReleaseTrustAnchorGenerator.ValidateAndReadPublicAnchors(badPubDir, out _, out _);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwDevT1 = true;
+                }
+                Assert(threwDevT1, "Public anchor validator must reject dev Tier-1 root anchor");
+
+                string genDir = System.IO.Path.Combine(tempOutDir, "gen-anchors");
+                ReleaseTrustAnchorGenerator.WriteGeneratedAnchorSources(genDir, dbMod, t1Anchor, out string csPath, out string gsPath);
+                Assert(System.IO.File.Exists(csPath) && System.IO.File.Exists(gsPath), "Generated anchor source files must exist");
+                string csText = System.IO.File.ReadAllText(csPath);
+                string gsText = System.IO.File.ReadAllText(gsPath);
+                Assert(csText.Contains("PopulateDbModulusBytes", StringComparison.Ordinal) && gsText.Contains("WriteTier1RootAnchor", StringComparison.Ordinal), "Generated anchor sources must expose expected entrypoints");
+
+                byte[] kernel = MakeMinimalPe32Plus(0x8664u, 0x10);
+                byte[] authPe = AuthenticodeAndInstallerTests.BuildSyntheticPe32Plus(0x8664);
+                byte[] devSignedPe = AuthenticodePeSigner.SignPeBytes(authPe);
+                Assert(AuthenticodePeSigner.VerifyPeBytes(devSignedPe), "Dev PE signature must verify under dev key");
 
                 ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
                 Assert(ReleaseSigningProvider.IsReleaseModeActive, "Release mode must report active");
+                byte[] relSignedPe = AuthenticodePeSigner.SignPeBytes(authPe);
+                Assert(AuthenticodePeSigner.VerifyPeBytes(relSignedPe), "Release PE signature must verify with dynamic issuer and serial");
+                Assert(!AuthenticodePeSigner.VerifyPeBytes(devSignedPe), "Release verifier must reject dev-signed PE");
 
-                byte[] kernel = MakeMinimalPe32Plus(0x8664u, 0x10);
+                string secOut = System.IO.Path.Combine(tempOutDir, "secboot-full");
+                AuthenticodePeSigner.EmitSecureBootArtifacts(secOut);
+                Assert(System.IO.File.Exists(System.IO.Path.Combine(secOut, "PK.auth")) && System.IO.File.Exists(System.IO.Path.Combine(secOut, "db.auth")), "Release key set with PK/KEK must emit full .auth artifacts");
+
                 byte[][] sips = new byte[7][];
                 ulong[] tags =
                 [
@@ -428,11 +478,38 @@ namespace Basalt.Kernel.Tests
                     BootSetManifestBuilder.BuildSignedBootCfg(false, "root=SUPERVISOR profile=default auto_halt=0", "1.0.0", kernel, sips));
                 Assert(InvokeBootSetAuth(relCfg, false, 0x8664u, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Dev verifier must reject external release-signed BOOT.CFG");
 
-                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
+                ReleaseSigningProvider.ResetToDevSigning();
+                Assert(!AuthenticodePeSigner.VerifyPeBytes(relSignedPe), "Dev verifier must reject release-signed PE");
+
+                string noPkKeysDir = System.IO.Path.Combine(tempOutDir, "no-pk-keys");
+                System.IO.Directory.CreateDirectory(noPkKeysDir);
+                foreach (string f in new[] { "db.key.pem", "db.cert.der", "tier1-root.ed448.seed", "tier1-root.mldsa87.seed", "tier1-rel.ed448.seed", "tier1-rel.mldsa87.seed" })
+                {
+                    System.IO.File.Copy(System.IO.Path.Combine(tempKeysDir, f), System.IO.Path.Combine(noPkKeysDir, f));
+                }
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(noPkKeysDir, repoRoot);
+                string secDbOnly = System.IO.Path.Combine(tempOutDir, "secboot-dbonly");
+                AuthenticodePeSigner.EmitSecureBootArtifacts(secDbOnly);
+                Assert(System.IO.File.Exists(System.IO.Path.Combine(secDbOnly, "db.cer")) && !System.IO.File.Exists(System.IO.Path.Combine(secDbOnly, "PK.auth")), "Release mode without PK/KEK must not emit dev PK/KEK auth files");
+
+                System.IO.File.Copy(System.IO.Path.Combine(tempKeysDir, "pk.cert.der"), System.IO.Path.Combine(noPkKeysDir, "db.cert.der"), overwrite: true);
+                bool threwMismatch = false;
+                try
+                {
+                    ReleaseSigningProvider.ActivateExternalReleaseKeys(noPkKeysDir, repoRoot);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwMismatch = true;
+                }
+                Assert(threwMismatch, "Mismatched db.cert.der and db.key.pem must be rejected");
+
+                System.IO.File.Copy(System.IO.Path.Combine(tempKeysDir, "db.cert.der"), System.IO.Path.Combine(noPkKeysDir, "db.cert.der"), overwrite: true);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(noPkKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
                 bool threwDevSeed = false;
                 try
                 {
-                    ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                    ReleaseSigningProvider.ActivateExternalReleaseKeys(noPkKeysDir, repoRoot);
                 }
                 catch (InvalidOperationException)
                 {
@@ -446,6 +523,10 @@ namespace Basalt.Kernel.Tests
                 if (System.IO.Directory.Exists(tempKeysDir))
                 {
                     System.IO.Directory.Delete(tempKeysDir, recursive: true);
+                }
+                if (System.IO.Directory.Exists(tempOutDir))
+                {
+                    System.IO.Directory.Delete(tempOutDir, recursive: true);
                 }
             }
         }

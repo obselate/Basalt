@@ -650,18 +650,29 @@
       "tier": "base",
       "status": "bounded",
       "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
-      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir) and deterministic unsigned output mode (--unsigned-only) are implemented and reject in-repo or development keys. Provisioning real offline production HSM keys remains an external release gate.",
+      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir), external key generation (--keygen-release-keys), public-only anchor injection (--release-anchors-dir) into BootTrustAnchor and BaseTrustAnchors, dynamic Authenticode issuer and serial handling, and --base-only unsigned or release builds are implemented and verified with ephemeral keys in QEMU. Provisioning real offline production keys remains an external release gate.",
       "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
       "files": [
         "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
+        "tools/Basalt.ImageBuilder/ReleaseTrustAnchorGenerator.cs",
         "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
+        "src/Basalt.Kernel/Uefi/BootTrustAnchor.cs",
+        "user/Base/Basalt.BaseInternal/BaseTrustAnchors.gs",
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
       "codeAnchors": [
         {
           "file": "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
           "text": "internal static void ActivateExternalReleaseKeys("
+        },
+        {
+          "file": "tools/Basalt.ImageBuilder/ReleaseTrustAnchorGenerator.cs",
+          "text": "internal static void GenerateReleaseKeySet("
+        },
+        {
+          "file": "user/Base/Basalt.BaseInternal/BaseTrustAnchors.gs",
+          "text": "public func PopulateDbModulusBytes("
         },
         {
           "file": "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",

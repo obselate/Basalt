@@ -50,6 +50,7 @@ namespace Basalt.ImageBuilder
         /// <param name="appDx12ExeOut">Destination Win64 C++20 DirectX 12 executable path for APPDX12.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
+        /// <param name="baseInternalDllOverride">Optional path to an anchor-injected Basalt.BaseInternal.dll override.</param>
         internal static void BuildAllSips(
             string repoRoot,
             string ilcPath,
@@ -93,7 +94,8 @@ namespace Basalt.ImageBuilder
             string addonCpDllOut,
             string appDx12ExeOut,
             bool noIncremental,
-            Action<string, string[], string> runProcess)
+            Action<string, string[], string> runProcess,
+            string? baseInternalDllOverride = null)
         {
             string sysRuntimeProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj");
             string sysInteropProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
@@ -132,7 +134,10 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(sipRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sdkAbiProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sdkProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(baseInternalProj, repoRoot, noIncremental, runProcess);
+            if (string.IsNullOrEmpty(baseInternalDllOverride))
+            {
+                BuildDotnetProject(baseInternalProj, repoRoot, noIncremental, runProcess);
+            }
             BuildDotnetProject(consoleCoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
@@ -165,7 +170,9 @@ namespace Basalt.ImageBuilder
             string basaltSdkAbiDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "bin", "Release", "net11.0", "Basalt.Sdk.Abi.dll");
             string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
             string desktopSdkDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Desktop.Sdk", "bin", "Release", "net11.0", "Basalt.Desktop.Sdk.dll");
-            string baseInternalDll = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "bin", "Release", "net11.0", "Basalt.BaseInternal.dll");
+            string baseInternalDll = string.IsNullOrEmpty(baseInternalDllOverride)
+                ? Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "bin", "Release", "net11.0", "Basalt.BaseInternal.dll")
+                : baseInternalDllOverride;
             string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
 
             string basaltAbiHeader = Path.Combine(repoRoot, "user", "Sdk", "Include", "basalt_abi.h");
@@ -1546,6 +1553,98 @@ namespace Basalt.ImageBuilder
                 "/Brepro",
                 "/WX"
             ], repoRoot);
+        }
+
+        /// <summary>Compiles only the seven x86_64 Shippable Base OS SIPs and their required SDK and Base libraries.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="objDir">Intermediate native object output directory.</param>
+        /// <param name="supervisorOutExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
+        /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
+        /// <param name="ahciOutExe">Destination PE32+ path for AHCI.EXE.</param>
+        /// <param name="fsOutExe">Destination PE32+ path for FS.EXE.</param>
+        /// <param name="xhciOutExe">Destination PE32+ path for XHCI.EXE.</param>
+        /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
+        /// <param name="consoleOutExe">Destination PE32+ path for CONSOLE.EXE.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        /// <param name="baseInternalDllOverride">Optional path to an anchor-injected Basalt.BaseInternal.dll override.</param>
+        internal static void BuildBaseSipsOnly(
+            string repoRoot,
+            string ilcPath,
+            string objDir,
+            string supervisorOutExe,
+            string nvmeOutExe,
+            string ahciOutExe,
+            string fsOutExe,
+            string xhciOutExe,
+            string netOutExe,
+            string consoleOutExe,
+            bool noIncremental,
+            Action<string, string[], string> runProcess,
+            string? baseInternalDllOverride = null)
+        {
+            Directory.CreateDirectory(objDir);
+            string[] managedProjects =
+            [
+                Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj"),
+                Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj"),
+                Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj"),
+                Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj"),
+                Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "Basalt.Sdk.Abi.csproj"),
+                Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.csproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "Basalt.Sip.AhciDriver.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj"),
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "Basalt.Sip.Console.gsproj")
+            ];
+            if (string.IsNullOrEmpty(baseInternalDllOverride))
+            {
+                BuildDotnetProject(Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "Basalt.BaseInternal.gsproj"), repoRoot, noIncremental, runProcess);
+            }
+            foreach (string proj in managedProjects)
+            {
+                BuildDotnetProject(proj, repoRoot, noIncremental, runProcess);
+            }
+
+            string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
+            string sysRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
+            string sysInteropDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
+            string sipHeapDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
+            string sipRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string basaltSdkAbiDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "bin", "Release", "net11.0", "Basalt.Sdk.Abi.dll");
+            string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
+            string baseInternalDll = string.IsNullOrEmpty(baseInternalDllOverride)
+                ? Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "bin", "Release", "net11.0", "Basalt.BaseInternal.dll")
+                : baseInternalDllOverride;
+            string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
+
+            string sipAbiObj = Path.Combine(objDir, "sip_abi.obj");
+            runProcess("clang", ["--target=x86_64-pc-windows-msvc", "-Werror", "-x", "assembler", "-c", Path.Combine(repoRoot, "user", "Sdk", "Arch", "x64", "sip_abi.S"), "-o", sipAbiObj], repoRoot);
+            string supHelperObj = Path.Combine(objDir, "supervisor_helper.obj");
+            runProcess("clang", ["--target=x86_64-pc-windows-msvc", "-Werror", "-x", "assembler", "-c", Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "supervisor_helper.S"), "-o", supHelperObj], repoRoot);
+
+            string[] baseInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll];
+            string[] consoleInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll];
+
+            string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, supObj, [supObj, sipAbiObj, supHelperObj], "0x140000000", supervisorOutExe, runProcess);
+            string nvmeObj = Path.Combine(objDir, "Basalt.Sip.NvmeDriver.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, nvmeObj, [nvmeObj, sipAbiObj], "0x140000000", nvmeOutExe, runProcess);
+            string ahciObj = Path.Combine(objDir, "Basalt.Sip.AhciDriver.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "bin", "Release", "net11.0", "Basalt.Sip.AhciDriver.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, ahciObj, [ahciObj, sipAbiObj], "0x140000000", ahciOutExe, runProcess);
+            string fsObj = Path.Combine(objDir, "Basalt.Sip.Fs.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, fsObj, [fsObj, sipAbiObj], "0x140000000", fsOutExe, runProcess);
+            string xhciObj = Path.Combine(objDir, "Basalt.Sip.UsbInput.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, xhciObj, [xhciObj, sipAbiObj], "0x140000000", xhciOutExe, runProcess);
+            string netObj = Path.Combine(objDir, "Basalt.Sip.Network.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll"), baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, netObj, [netObj, sipAbiObj], "0x140000000", netOutExe, runProcess);
+            string consoleObj = Path.Combine(objDir, "Basalt.Sip.Console.obj");
+            CompileAndLinkSip(repoRoot, ilcPath, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "bin", "Release", "net11.0", "Basalt.Sip.Console.dll"), consoleInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll, consoleObj, [consoleObj, sipAbiObj], "0x140000000", consoleOutExe, runProcess);
         }
 
         /// <summary>Invokes dotnet build in Release mode for one managed or G# SIP project.</summary>

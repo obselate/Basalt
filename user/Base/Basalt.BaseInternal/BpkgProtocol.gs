@@ -281,14 +281,7 @@ public shared class BpkgProtocol {
     /// Writes the 64-byte Tier-1 Offline Root SHAKE256-512 trust anchor into <paramref name="dst"/>.
     /// @param dst Destination byte array with at least 64 bytes.
     public func WriteTier1RootAnchor(dst[]uint8) void {
-        WriteU64Le(dst, 0, Tier1RootAnchor0)
-        WriteU64Le(dst, 8, Tier1RootAnchor1)
-        WriteU64Le(dst, 16, Tier1RootAnchor2)
-        WriteU64Le(dst, 24, Tier1RootAnchor3)
-        WriteU64Le(dst, 32, Tier1RootAnchor4)
-        WriteU64Le(dst, 40, Tier1RootAnchor5)
-        WriteU64Le(dst, 48, Tier1RootAnchor6)
-        WriteU64Le(dst, 56, Tier1RootAnchor7)
+        BaseTrustAnchors.WriteTier1RootAnchor(dst)
     }
 
     /// Writes a 64-bit unsigned integer in little-endian byte order into <paramref name="dst"/> at <paramref name="off"/>.

@@ -207,6 +207,57 @@ public shared class InstallCommandHandler {
         InspectOneBlockTarget(exec, SipServiceProtocol.ServiceTagBlockUsb, "usb", false, result)
     }
 
+    /// Probes for a completely blank NVMe or SATA disk when booted from RAMDisk and returns a concise first-boot install hint.
+    /// @param exec Owning CommandExecutor.
+    /// @param hint Receives the first-boot console notice when a blank install target is found, or empty string otherwise.
+    /// @returns True when booted on RAMDisk and an unpartitioned blank NVMe or SATA target disk is available.
+    public func TryDetectBlankInstallTarget(exec CommandExecutor, out hint string) bool {
+        hint = ""
+        if exec.CachedVolumeKind != 3U {
+            return false
+        }
+        if ProbeBlankTarget(exec, SipServiceProtocol.ServiceTagBlockNvme) {
+            hint = "Notice: blank NVMe disk detected (run 'install run' to install, or continue in RAMDisk)"
+            return true
+        }
+        if ProbeBlankTarget(exec, SipServiceProtocol.ServiceTagBlockAhci) {
+            hint = "Notice: blank SATA disk detected (run 'install run target:ahci' to install, or continue in RAMDisk)"
+            return true
+        }
+        return false
+    }
+
+    /// Opens a transient admin inspection session on one block service and reports whether it exposes a blank disk with zero foreign partitions.
+    /// @param exec Owning CommandExecutor.
+    /// @param serviceTag Target block service tag (`BLK.NVME` or `BLK.AHCI`).
+    /// @returns True when LBA 0..1 are all zeros, total size is at least 128 MB, and zero foreign partitions are locked.
+    private func ProbeBlankTarget(exec CommandExecutor, serviceTag uint64) bool {
+        var blkEp uint64 = 0UL
+        var blkRingVmo uint64 = 0UL
+        var dmaVmo uint64 = 0UL
+        var bufSlot uint64 = 0UL
+        var totalSec uint64 = 0UL
+        var foreignDriver uint32 = 0U
+        var basaltVis uint64 = 0UL
+        if !OpenAdminBlockSession(
+            exec,
+            serviceTag,
+            out blkEp,
+            out blkRingVmo,
+            out dmaVmo,
+            out bufSlot,
+            out totalSec,
+            out foreignDriver,
+            out basaltVis
+        ) {
+            return false
+        }
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let ok = prov.InspectDisk()
+        CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+        return ok && prov.IsBlankDisk && foreignDriver == 0U
+    }
+
     /// Connects an admin inspection session to one block service tag and appends its GPT layout row to <paramref name="result"/>.
     /// @param exec Owning CommandExecutor.
     /// @param serviceTag Target block service tag.

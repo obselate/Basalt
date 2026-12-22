@@ -1382,6 +1382,390 @@ namespace Basalt.Verify
             RunBaseHwCheckReadOnlyCheck(repoRoot);
             RunBaseAcpiS5PowerOffCheck(repoRoot);
             RunBaseIsoBootCheck(repoRoot);
+            RunBaseIsoBlankDiskInstallCheck(repoRoot);
+            RunBaseReleaseSigningIsolationCheck(repoRoot);
+        }
+
+        /// <summary>Verifies zero-ceremony ISO boot onto a completely blank NVMe disk (blank-disk notice, auto-sized install run, and automatic NVMe boot on reboot with ISO still attached).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseIsoBlankDiskInstallCheck(string repoRoot)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            if (!File.Exists(baseIso) || !File.Exists(ovmfCode) || !File.Exists(ovmfVarsSrc))
+            {
+                throw new InvalidOperationException("Missing ISO or OVMF firmware for blank-disk install check");
+            }
+
+            string blankNvme = Path.Combine(repoRoot, "artifacts", "basalt-iso-blank-nvme.img");
+            string varsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.iso-blank.fd");
+            string serial1 = Path.Combine(repoRoot, "artifacts", "serial-iso-blank-boot1.log");
+            string sock1 = Path.Combine(repoRoot, "artifacts", "ser-iso-blank-boot1.sock");
+            string serial2 = Path.Combine(repoRoot, "artifacts", "serial-iso-blank-boot2.log");
+            string sock2 = Path.Combine(repoRoot, "artifacts", "ser-iso-blank-boot2.sock");
+            bool useKvm = ProcessRunner.CanAccessKvm();
+
+            try
+            {
+                foreach (string p in new[] { blankNvme, varsDst, serial1, sock1, serial2, sock2 })
+                {
+                    if (File.Exists(p))
+                    {
+                        File.Delete(p);
+                    }
+                }
+                using (var fs = new FileStream(blankNvme, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.SetLength(256L * 1024L * 1024L);
+                }
+                File.Copy(ovmfVarsSrc, varsDst, overwrite: true);
+
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsDst, blankNvme, baseIso, serial1, sock1, useKvm, ["install run", "system halt"], 2500);
+                string log1 = File.ReadAllText(serial1);
+                if (!log1.Contains("Notice: blank NVMe disk detected (run 'install run' to install, or continue in RAMDisk)", StringComparison.Ordinal) ||
+                    !log1.Contains("installed", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(log1);
+                    throw new InvalidOperationException("Blank-disk ISO Boot 1 did not emit blank-disk hint and complete install run");
+                }
+
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsDst, blankNvme, baseIso, serial2, sock2, useKvm, ["system status", "system halt"], 800);
+                string log2 = File.ReadAllText(serial2);
+                if (!log2.Contains("NVMe", StringComparison.Ordinal) ||
+                    log2.Contains("Notice: blank NVMe disk detected", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(log2);
+                    throw new InvalidOperationException("Blank-disk ISO Boot 2 did not automatically boot into installed NVMe");
+                }
+                Console.WriteLine("[VERIFY] QEMU blank-disk ISO auto-install + automatic NVMe boot ok (boot1=hint+install, boot2=NVMe, exit=33)");
+            }
+            finally
+            {
+                foreach (string p in new[] { blankNvme, varsDst, serial1, sock1, serial2, sock2 })
+                {
+                    if (File.Exists(p))
+                    {
+                        File.Delete(p);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Runs one QEMU session with NVMe at bootindex=1 and the Base OS ISO at bootindex=2, sending <paramref name="commands"/> over serial UART.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ovmfCode">Path to OVMF_CODE.4m.fd.</param>
+        /// <param name="ovmfVars">Path to mutable OVMF_VARS copy.</param>
+        /// <param name="nvmeImg">Path to raw NVMe image.</param>
+        /// <param name="baseIso">Path to Base OS hybrid ISO image.</param>
+        /// <param name="serialLog">Path to serial output log file.</param>
+        /// <param name="serialSock">Path to Unix domain serial socket.</param>
+        /// <param name="useKvm">True when KVM acceleration is available.</param>
+        /// <param name="commands">Shell commands to type after BOOT_READY.</param>
+        /// <param name="delayMs">Delay between serial commands in milliseconds.</param>
+        private static void RunOneBlankDiskIsoBoot(
+            string repoRoot,
+            string ovmfCode,
+            string ovmfVars,
+            string nvmeImg,
+            string baseIso,
+            string serialLog,
+            string serialSock,
+            bool useKvm,
+            string[] commands,
+            int delayMs)
+        {
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (string a in new[]
+            {
+                "-nodefaults", "-display", "none", "-vga", "none", "-monitor", "none", "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVars}",
+                "-drive", $"if=none,id=nvme0,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvme0,serial=BASALT01,bootindex=1",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "ide-cd,drive=cd0,bootindex=2",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-chardev", $"socket,id=ser0,path={serialSock},server=on,wait=off,logfile={serialLog}",
+                "-serial", "chardev:ser0",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            })
+            {
+                psi.ArgumentList.Add(a);
+            }
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for blank-disk ISO check");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 35000);
+                Thread.Sleep(500);
+                SendSerialCommandLines(serialSock, commands, interCommandDelayMs: delayMs);
+                if (!proc.WaitForExit(30000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new TimeoutException($"QEMU blank-disk ISO check timed out ({serialLog})");
+                }
+                if (proc.ExitCode != 33)
+                {
+                    throw new InvalidOperationException($"QEMU blank-disk ISO check exited with {proc.ExitCode} (expected 33)");
+                }
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Verifies ephemeral external release key generation, reproducible anchored unsigned builds, release-key Secure Boot enrollment, dev-key rejection (EFI, BOOT.CFG, and .bpkg), and release-signed .bpkg acceptance in live QEMU.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseReleaseSigningIsolationCheck(string repoRoot)
+        {
+            string secCode = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd";
+            string varsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            if (!File.Exists(secCode) || !File.Exists(varsSrc))
+            {
+                throw new InvalidOperationException("Missing OVMF_CODE.secboot.4m.fd or OVMF_VARS.4m.fd under /usr/share/edk2/x64");
+            }
+            string imageBuilderDll = Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "bin", "Release", "net11.0", "Basalt.ImageBuilder.dll");
+            string devEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string devBootCfgPath = Path.Combine(repoRoot, "artifacts", "efi-base", "EFI", "BASALT", "BOOT.CFG");
+            string devOtaBpkg = Path.Combine(repoRoot, "artifacts", "pkgs", "bundles", "basalt-base-ota-x64.bpkg");
+
+            string tmpRoot = Path.Combine(Path.GetTempPath(), "basalt-reliso-" + Guid.NewGuid().ToString("N"));
+            string tmpKeys = Path.Combine(tmpRoot, "keys");
+            string tmpAnchors = Path.Combine(tmpKeys, "public-anchors");
+            string tmpUnsigned1 = Path.Combine(tmpRoot, "unsigned1");
+            string tmpUnsigned2 = Path.Combine(tmpRoot, "unsigned2");
+            string tmpRelease = Path.Combine(tmpRoot, "release");
+            string varsEnrolled = Path.Combine(tmpRoot, "OVMF_VARS.rel.enrolled.fd");
+            string enrolEsp = Path.Combine(tmpRoot, "rel-enrol.img");
+            string serialEnrol = Path.Combine(tmpRoot, "serial-rel-enrol.log");
+            string serialDevBlocked = Path.Combine(tmpRoot, "serial-dev-blocked.log");
+            string serialRelBoot = Path.Combine(tmpRoot, "serial-rel-boot.log");
+            string serialRelSock = Path.Combine(tmpRoot, "ser-rel-boot.sock");
+            string qmpRelSock = Path.Combine(tmpRoot, "qmp-rel-boot.sock");
+            string pkgDisk = Path.Combine(tmpRoot, "rel-bpkg.img");
+            string relBadCfgEsp = Path.Combine(tmpRoot, "rel-dev-bootcfg.img");
+            string serialBadCfg = Path.Combine(tmpRoot, "serial-rel-devcfg.log");
+
+            try
+            {
+                Directory.CreateDirectory(tmpRoot);
+                ProcessRunner.RunChecked("dotnet", [imageBuilderDll, "--keygen-release-keys", tmpKeys], repoRoot);
+
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll, "--arch", "x64", "--base-only", "--unsigned-only",
+                    "--release-anchors-dir", tmpAnchors, "--out-dir", tmpUnsigned1
+                ], repoRoot);
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll, "--arch", "x64", "--base-only", "--unsigned-only",
+                    "--release-anchors-dir", tmpAnchors, "--out-dir", tmpUnsigned2
+                ], repoRoot);
+                string u1Boot = Path.Combine(tmpUnsigned1, "unsigned", "x64", "BOOTX64.EFI");
+                string u2Boot = Path.Combine(tmpUnsigned2, "unsigned", "x64", "BOOTX64.EFI");
+                string u1Sup = Path.Combine(tmpUnsigned1, "unsigned", "x64", "SUPERVISOR.EXE");
+                string u2Sup = Path.Combine(tmpUnsigned2, "unsigned", "x64", "SUPERVISOR.EXE");
+                if (!string.Equals(ProcessRunner.ComputeSha256(u1Boot), ProcessRunner.ComputeSha256(u2Boot), StringComparison.Ordinal) ||
+                    !string.Equals(ProcessRunner.ComputeSha256(u1Sup), ProcessRunner.ComputeSha256(u2Sup), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Anchored --unsigned-only Base OS outputs were not reproducible");
+                }
+                AssertPeUnsigned(u1Boot);
+                AssertPeUnsigned(u1Sup);
+                Console.WriteLine("[VERIFY] Anchored --unsigned-only Base OS reproducibility and unsigned PE check ok");
+
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll, "--arch", "x64", "--base-only", "--release-signing",
+                    "--release-keys-dir", tmpKeys, "--out-dir", tmpRelease
+                ], repoRoot);
+
+                string relEsp = Path.Combine(tmpRelease, "basalt-base-esp.img");
+                string relSecBoot = Path.Combine(tmpRelease, "secboot");
+                string relOtaBpkg = Path.Combine(tmpRelease, "pkgs", "bundles", "basalt-base-ota-x64.bpkg");
+
+                bool useKvm = ProcessRunner.CanAccessKvm();
+                File.Copy(varsSrc, varsEnrolled, overwrite: true);
+                DualBootInstallerDiskHelper.BuildSecBootEnrollmentEsp(repoRoot, enrolEsp, relSecBoot);
+                RunOneSecBootSingleShot(repoRoot, secCode, varsEnrolled, enrolEsp, serialEnrol, useKvm, expectExit33: true, timeoutMs: 20000);
+                string enrolLog = File.Exists(serialEnrol) ? File.ReadAllText(serialEnrol) : string.Empty;
+                if (!enrolLog.Contains("[SECENROL] ok=0x0000000000000001 sb=0x0000000000000001 sm=0x0000000000000000", StringComparison.Ordinal) ||
+                    !enrolLog.Contains("[SECENROL] PASS", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(enrolLog);
+                    throw new InvalidOperationException("Ephemeral release Secure Boot enrollment failed");
+                }
+
+                string varsDevBlock = Path.Combine(tmpRoot, "OVMF_VARS.devblock.fd");
+                File.Copy(varsEnrolled, varsDevBlock, overwrite: true);
+                RunOneSecBootSingleShot(repoRoot, secCode, varsDevBlock, devEsp, serialDevBlocked, useKvm, expectExit33: false, timeoutMs: 6000);
+                string devBlockLog = File.Exists(serialDevBlocked) ? File.ReadAllText(serialDevBlocked) : string.Empty;
+                if (devBlockLog.Contains("@EVENT stage=early_boot", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Release Secure Boot failed to block dev-signed BOOTX64.EFI");
+                }
+                Console.WriteLine("[VERIFY] Ephemeral release Secure Boot rejected dev-signed BOOTX64.EFI ok");
+
+                DualBootInstallerDiskHelper.BuildFat32FilesDisk(
+                    pkgDisk,
+                    [
+                        ("DEV.BPKG", File.ReadAllBytes(devOtaBpkg)),
+                        ("REL.BPKG", File.ReadAllBytes(relOtaBpkg))
+                    ]);
+                string varsRelBoot = Path.Combine(tmpRoot, "OVMF_VARS.relboot.fd");
+                File.Copy(varsEnrolled, varsRelBoot, overwrite: true);
+                var relPsi = BuildSecBootQemuPsi(
+                    repoRoot,
+                    secCode,
+                    varsRelBoot,
+                    serialRelBoot,
+                    qmpRelSock,
+                    useKvm,
+                    usbInstallerImg: null,
+                    nvmeTargetImg: relEsp,
+                    bootFromNvme: true,
+                    serialSock: serialRelSock);
+                relPsi.ArgumentList.Add("-drive");
+                relPsi.ArgumentList.Add($"if=none,id=relpkg,format=raw,snapshot=on,file={pkgDisk}");
+                relPsi.ArgumentList.Add("-device");
+                relPsi.ArgumentList.Add("ich9-ahci,id=ahci0");
+                relPsi.ArgumentList.Add("-device");
+                relPsi.ArgumentList.Add("ide-hd,drive=relpkg,bus=ahci0.0");
+
+                using (Process proc = Process.Start(relPsi) ?? throw new InvalidOperationException("Failed to start QEMU for release-signing isolation check"))
+                {
+                    proc.StandardInput.Close();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    try
+                    {
+                        WaitForSerialMarker(proc, serialRelBoot, "[PASS] BOOT_READY", 60000);
+                        Thread.Sleep(500);
+                        SendSerialCommandLines(
+                            serialRelSock,
+                            [
+                                "volume mount reltest backend:ahci fstype:fat32 ro:true",
+                                "pkg verify /volumes/reltest/DEV.BPKG",
+                                "pkg verify /volumes/reltest/REL.BPKG",
+                                "system halt"
+                            ],
+                            interCommandDelayMs: 1500);
+                        if (!proc.WaitForExit(30000))
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            throw new TimeoutException("QEMU release-signing isolation check timed out");
+                        }
+                        if (proc.ExitCode != 33)
+                        {
+                            throw new InvalidOperationException($"QEMU release-signing isolation check exited with {proc.ExitCode} (expected 33)");
+                        }
+                    }
+                    finally
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                        }
+                    }
+                }
+                string relBootLog = File.ReadAllText(serialRelBoot);
+                int devIdx = relBootLog.IndexOf("pkg verify /volumes/reltest/DEV.BPKG", StringComparison.Ordinal);
+                int rejIdx = devIdx >= 0 ? relBootLog.IndexOf("Package rejected", devIdx, StringComparison.Ordinal) : -1;
+                int relIdx = rejIdx >= 0 ? relBootLog.IndexOf("pkg verify /volumes/reltest/REL.BPKG", rejIdx, StringComparison.Ordinal) : -1;
+                int okIdx = relIdx >= 0 ? relBootLog.IndexOf("ed448+ml-dsa-87", relIdx, StringComparison.Ordinal) : -1;
+                if (devIdx < 0 || rejIdx < 0 || relIdx < 0 || okIdx < 0)
+                {
+                    Console.Error.WriteLine(relBootLog);
+                    throw new InvalidOperationException("Release-anchored Base OS did not both reject DEV.BPKG and accept REL.BPKG");
+                }
+                Console.WriteLine("[VERIFY] Release-anchored Base OS rejected dev .bpkg and accepted release .bpkg ok");
+
+                string devBootCfg = File.ReadAllText(devBootCfgPath, Encoding.ASCII);
+                DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(relEsp, relBadCfgEsp, devBootCfg, out _);
+                string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+                string varsNoSb = Path.Combine(tmpRoot, "OVMF_VARS.nosb.fd");
+                File.Copy(varsSrc, varsNoSb, overwrite: true);
+                var badCfgPsi = new ProcessStartInfo("qemu-system-x86_64")
+                {
+                    WorkingDirectory = repoRoot,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                foreach (string a in new[]
+                {
+                    "-nodefaults", "-display", "none", "-vga", "none", "-monitor", "none", "-no-reboot",
+                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                    "-drive", $"if=pflash,format=raw,file={varsNoSb}",
+                    "-drive", $"if=none,id=relbad,format=raw,file={relBadCfgEsp}",
+                    "-device", "nvme,serial=BASALTRELBAD,drive=relbad,bootindex=1",
+                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                    "-serial", $"file:{serialBadCfg}",
+                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-accel", useKvm ? "kvm" : "tcg",
+                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+                })
+                {
+                    badCfgPsi.ArgumentList.Add(a);
+                }
+                using (Process proc = Process.Start(badCfgPsi) ?? throw new InvalidOperationException("Failed to start QEMU for dev BOOT.CFG rejection check"))
+                {
+                    proc.StandardInput.Close();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    if (!proc.WaitForExit(8000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                string badCfgLog = File.Exists(serialBadCfg) ? File.ReadAllText(serialBadCfg) : string.Empty;
+                if (badCfgLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(badCfgLog);
+                    throw new InvalidOperationException("Release-anchored kernel booted a dev-signed BOOT.CFG without Secure Boot");
+                }
+                Console.WriteLine("[VERIFY] Release-anchored kernel rejected dev-signed BOOT.CFG without Secure Boot ok");
+            }
+            finally
+            {
+                if (Directory.Exists(tmpRoot))
+                {
+                    Directory.Delete(tmpRoot, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Asserts that a PE32+ image carries no Authenticode security directory entry.</summary>
+        /// <param name="pePath">Path to the PE32+ binary to inspect.</param>
+        private static void AssertPeUnsigned(string pePath)
+        {
+            byte[] bytes = File.ReadAllBytes(pePath);
+            int peOff = BitConverter.ToInt32(bytes, 0x3C);
+            int optOff = peOff + 24;
+            uint certOff = BitConverter.ToUInt32(bytes, optOff + 144);
+            uint certSize = BitConverter.ToUInt32(bytes, optOff + 148);
+            if (certOff != 0u || certSize != 0u)
+            {
+                throw new InvalidOperationException($"Expected unsigned PE32+ binary but found security directory in {pePath}");
+            }
         }
 
         /// <summary>Builds and packs dual-arch Full-BCL C# and F# sample `.bpkg` v2 bundles via `Basalt.Sdk.Cli`, installs both over TLS 1.3 HTTPS onto immutable Base OS in QEMU, executes both live inside isolated Ring-3 `KindApp` tasks, and verifies real GC + `FSharp.Core` + `Basalt.Sdk` persisted output and clean teardown.</summary>
