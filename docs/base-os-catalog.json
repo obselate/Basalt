@@ -125,31 +125,31 @@
       "path": "user/Packages/Basalt.App.Files/Basalt.App.Files.gsproj",
       "tier": "package",
       "baseEspBinary": "",
-      "role": "Default official KindApp file browser package scoped to /apps/basalt.files"
+      "role": "Experimental file browser package scoped to /apps/basalt.files"
     },
     {
       "path": "user/Packages/Basalt.App.Settings/Basalt.App.Settings.gsproj",
       "tier": "package",
       "baseEspBinary": "",
-      "role": "Default official KindApp desktop settings package managing themes, display info, notifications, and permissions"
+      "role": "Experimental desktop settings package managing themes, display info, notifications, and permissions"
     },
     {
       "path": "user/Packages/Basalt.App.SystemMonitor/Basalt.App.SystemMonitor.gsproj",
       "tier": "package",
       "baseEspBinary": "",
-      "role": "Default official KindApp monitor package showing live Services, Packages, and Windows"
+      "role": "Experimental monitor package showing live Services, Packages, and Windows"
     },
     {
       "path": "user/Packages/Basalt.App.Terminal/Basalt.App.Terminal.gsproj",
       "tier": "package",
       "baseEspBinary": "",
-      "role": "Default official KindApp graphical terminal package using shared inline title bar chrome"
+      "role": "Experimental graphical terminal package using shared inline title bar chrome"
     },
     {
       "path": "user/Packages/Basalt.Desktop.Sdk/Basalt.Desktop.Sdk.csproj",
       "tier": "package",
       "baseEspBinary": "",
-      "role": "Public C# CLR-compatible Desktop SDK providing BasaltDesktopSession and BasaltWindow clients over UI.COMP and GPU.VK"
+      "role": "Experimental C# desktop SDK providing BasaltDesktopSession and BasaltWindow clients over UI.COMP and GPU.VK"
     },
     {
       "path": "user/Packages/Basalt.Pkg.Iwlwifi/Basalt.Pkg.Iwlwifi.gsproj",
@@ -278,10 +278,10 @@
       "title": "Hardware CSPRNG and Entropy Pool",
       "area": "Security & Time",
       "tier": "base",
-      "status": "verified",
+      "status": "bounded",
       "owner": "BOOT*.EFI + NET.EXE + SUPERVISOR.EXE",
-      "currentState": "Ring 0 captures 64 bytes from UEFI EFI_RNG_PROTOCOL mixed with x64 RDSEED/RDRAND or ARM64 RNDR into BasaltBootPlatformExt, seeding Ring-3 fast-key-erasure ChaCha20 HardwareCsprng with periodic hardware reseeds across SUPERVISOR.EXE and NET.EXE TLS 1.3.",
-      "requirement": "Maintain hardware-seeded fast-key-erasure CSPRNG generation with pre-ExitBootServices EFI_RNG_PROTOCOL and CPU RDSEED/RDRAND/RNDR mixing.",
+      "currentState": "The kernel collects available firmware and CPU entropy for Ring 3. The SDK can also mark its generator seeded when the platform entropy handoff is absent.",
+      "requirement": "Require successful entropy initialization before key generation or TLS. Propagate unavailable entropy to callers and test missing and invalid handoffs on both architectures.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
         "user/Sdk/Basalt.Sdk/HardwareCsprng.cs",
@@ -588,13 +588,13 @@
     },
     {
       "id": "inst-ota-bundle",
-      "title": "Atomic Signed Base OS OTA Bundle Update",
+      "title": "Signed Base OS OTA Bundle Update",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "verified",
+      "status": "bounded",
       "owner": "CONSOLE.EXE",
-      "currentState": "install update https://... streams a Tier-1 BSLTSIG2 Ed448 + ML-DSA-87 signed multi-binary Base OS release bundle over TLS 1.3, enforces /system/keys/ota.stamp anti-rollback and per-binary Authenticode verification across all 8 images before touching disk, backs up active slot A to BASALT.PREV, and stages the update atomically.",
-      "requirement": "Support fetching and atomically staging a Tier-1 signed multi-binary Base OS release bundle into the inactive A/B ESP slot over HTTPS.",
+      "currentState": "The updater checks the Tier-1 signature, timestamp and eight image signatures, backs up BASALT to BASALT.PREV and replaces active files in sequence. Interrupted updates, durable rollback state and ARM64 HTTPS delivery remain unqualified.",
+      "requirement": "Write and verify a complete inactive slot, commit activation once and recover the last known good slot on failure. Make rollback state durable and test interrupted updates on both architectures.",
       "files": [
         "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs"
@@ -611,13 +611,120 @@
       ]
     },
     {
+      "id": "pkg-upgrade-recovery",
+      "title": "Recoverable package upgrades",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "SUPERVISOR.EXE",
+      "currentState": "Package extraction replaces the contents of the active directory. Recovery after an interrupted upgrade or a failed write remains unqualified.",
+      "requirement": "Stage upgrades separately and commit package contents and trust records together. Preserve a complete old or new package through failed writes and cold restart.",
+      "files": [
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "ClearDirectoryRecursive(existingPkgDir, 4)"
+        }
+      ]
+    },
+    {
+      "id": "release-signing",
+      "title": "Production signing and release trust roots",
+      "area": "Release engineering",
+      "tier": "base",
+      "status": "missing",
+      "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
+      "currentState": "The builder signs EFI images, Tier-1 packages, catalogs and OTA bundles with deterministic development keys. The verification chain exercises these keys. First-boot developer credentials also depend on the configured boot seed.",
+      "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
+      "files": [
+        "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
+        "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
+          "text": "private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048"
+        },
+        {
+          "file": "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
+          "text": "internal static readonly byte[] Tier1RootEdSeed = DeriveSeed"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "BpkgProtocol.WriteTier1RootAnchor(_rootAnchor)"
+        }
+      ]
+    },
+    {
+      "id": "release-distribution",
+      "title": "Public catalog and update delivery",
+      "area": "Release engineering",
+      "tier": "base",
+      "status": "missing",
+      "owner": "NET.EXE + CONSOLE.EXE",
+      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path includes the verification CA. A public service and release trust store have not been qualified.",
+      "requirement": "Provision public HTTPS endpoints and a release CA policy that excludes test roots. Exercise catalog sync, package install, OTA update and recovery from clean images on both architectures.",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+        "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
+        "user/Base/Basalt.Sip.Network/X509WebPkiVerifier.gs",
+        "tools/Basalt.Verify/Tls13TestServer.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "https://pkg.basalt.os/v1/catalog.bpkg"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
+          "text": "InputNetworkProtocol.DefaultRootCaPub0"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/X509WebPkiVerifier.gs",
+          "text": "if !anchored && _cSigAlg[top] == SigAlgEd25519"
+        },
+        {
+          "file": "tools/Basalt.Verify/Tls13TestServer.cs",
+          "text": "internal static readonly byte[] TrustedRootPub = Ed25519PublicFromSeed(TrustedRootSeed)"
+        }
+      ]
+    },
+    {
+      "id": "con-iommu-status",
+      "title": "Accurate console IOMMU status",
+      "area": "Console",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "CONSOLE.EXE",
+      "currentState": "On the x64 ISO without an IOMMU, system status prints active while the kernel reports active=0 and kind=none. The console startup notice uses the correct active flag.",
+      "requirement": "Report the active flag and backend consistently. Compare system status with kernel telemetry for disabled, VT-d, AMD-Vi and SMMUv3 configurations.",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",
+        "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
+        "tools/Basalt.Verify/QemuCheckRunner.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",
+          "text": "let iommuKind = if BootInfoBase != 0UL"
+        },
+        {
+          "file": "tools/Basalt.Verify/QemuCheckRunner.cs",
+          "text": "private static void RunBaseIsoBootCheck("
+        }
+      ]
+    },
+    {
       "id": "hw-baremetal-field",
       "title": "Multi-Vendor Bare-Metal Field Qualification",
       "area": "Kernel & Boot",
       "tier": "base",
       "status": "bounded",
       "owner": "BOOTX64.EFI + BOOTAA64.EFI",
-      "currentState": "Physical Intel VT-d boot and continuous halo-strix x64/ARM64 QEMU fuzzing pass while physical AMD-Vi and ARM64 SMMUv3 field runs remain pending.",
+      "currentState": "Physical Intel VT-d boot and x64 and ARM64 QEMU fuzzing pass while physical AMD-Vi and ARM64 SMMUv3 field runs remain pending.",
       "requirement": "Qualify profile=hwcheck and non-destructive dual-boot install across physical Intel (VT-d), AMD (AMD-Vi), and ARM64 (SMMUv3) boards.",
       "files": [
         "src/Basalt.Kernel/Arch/x86_64/AmdViHardware.cs",
@@ -917,13 +1024,38 @@
       "codeAnchors": []
     },
     {
+      "id": "ver-release-gates",
+      "title": "Release verification enforcement",
+      "area": "Verification",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "Basalt.Verify + Basalt.Sdk.Cli",
+      "currentState": "The default suite can skip live ARM64 checks. Full-BCL sample compilation emits NativeAOT warnings and verification continues. The Base OS ESP excludes those samples.",
+      "requirement": "Resolve all native compiler warnings without suppressions. Fail release verification on any warning, missing architecture, incomplete payload or unverified image digest.",
+      "files": [
+        "tools/Basalt.Sdk.Cli/NativeSipBuilder.cs",
+        "tools/Basalt.Verify/QemuArm64CheckRunner.cs",
+        "tools/Basalt.Verify/PeImageAudit.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "tools/Basalt.Sdk.Cli/NativeSipBuilder.cs",
+          "text": "string rspPath = outObj + \".ilc.rsp\""
+        },
+        {
+          "file": "tools/Basalt.Verify/QemuArm64CheckRunner.cs",
+          "text": "Skipping live ARM64 QEMU checks"
+        }
+      ]
+    },
+    {
       "id": "ver-catalog-audit",
       "title": "Automated Base OS Catalog and Doc Drift Gate",
       "area": "Kernel & Boot",
       "tier": "base",
       "status": "verified",
       "owner": "tools/Basalt.Verify",
-      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 36 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
+      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 40 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
       "requirement": "Reject undocumented Base OS tier additions, stale doc counts, and untracked capability state changes on every verify.sh run.",
       "files": [
         "docs/base-os-catalog.json",
@@ -967,49 +1099,64 @@
     },
     {
       "id": "pkg-tier-desktop",
-      "title": "Desktop Compositor, Window Shell, and GUI Apps",
+      "title": "Experimental graphical desktop",
       "area": "Package Tier Boundary",
       "tier": "package",
-      "status": "verified",
+      "status": "bounded",
       "owner": "COMP.EXE + SHELL.EXE (.bpkg)",
-      "currentState": "Multi-window Vulkan compositor (UI.COMP) and graphical desktop shell live strictly under user/Packages/ outside the Base ESP.",
+      "currentState": "The compositor and shell run in selected QEMU tests. The desktop and its applications are unfinished and excluded from the Base OS.",
       "requirement": "Exclude windowing, compositors, and GUI apps from the Base OS ESP and install them into /pkgs/ as signed .bpkg bundles.",
       "files": [
         "user/Packages/Basalt.Desktop.Sdk",
         "user/Packages/Basalt.Sip.Compositor",
         "user/Packages/Basalt.Sip.Shell"
       ],
-      "codeAnchors": []
+      "codeAnchors": [
+        {
+          "file": "user/Packages/Basalt.Sip.Compositor/CompositorScene.gs",
+          "text": "public shared class CompositorScene"
+        }
+      ]
     },
     {
       "id": "pkg-tier-vulkan-gpu",
-      "title": "3D Vulkan GPU Driver Capsules",
+      "title": "Experimental GPU support",
       "area": "Package Tier Boundary",
       "tier": "package",
-      "status": "verified",
+      "status": "bounded",
       "owner": "GPUDRV.EXE (.bpkg)",
-      "currentState": "Hardware-jailed Ring-3 Vulkan GPU capsule (GPU.VK) lives strictly under user/Packages/ while Base OS uses UEFI GOP only.",
+      "currentState": "The optional graphics package has virtual GPU tests. Physical GPU support remains unqualified. The Base OS uses the UEFI framebuffer.",
       "requirement": "Keep vendor 3D GPU drivers and Vulkan ICD capsules strictly out of Ring 0 and the Base OS ESP.",
       "files": [
         "user/Packages/Basalt.Sip.GpuDriver"
       ],
-      "codeAnchors": []
+      "codeAnchors": [
+        {
+          "file": "user/Packages/Basalt.Sip.GpuDriver/VulkanCommandProcessor.gs",
+          "text": "public shared class VulkanCommandProcessor"
+        }
+      ]
     },
     {
       "id": "pkg-tier-personalities-drivers",
-      "title": "Foreign OS Personalities, Foreign FS, Wi-Fi, Audio, and JIT",
+      "title": "Experimental compatibility host and device drivers",
       "area": "Package Tier Boundary",
       "tier": "package",
-      "status": "verified",
+      "status": "bounded",
       "owner": "PICOHOST.EXE + .bpkg drivers",
-      "currentState": "Linux ELF64 and Win64 PE32+/DX12 Drawbridge host lives under user/Packages/, with foreign FS, Wi-Fi, audio, and JIT scoped to /pkgs/.",
+      "currentState": "The optional host runs selected Linux and Windows test programs. Wi-Fi and Surface input need hardware testing. Additional filesystem drivers, audio and a JIT are proposals.",
       "requirement": "Keep foreign OS layers, foreign filesystems, wireless/audio stacks, and dynamic .NET JIT strictly out of the Base OS.",
       "files": [
         "user/Packages/Basalt.Sip.PicoHost",
         "user/Packages/Basalt.Pkg.SurfaceSam",
         "user/Packages/Basalt.Pkg.Iwlwifi"
       ],
-      "codeAnchors": []
+      "codeAnchors": [
+        {
+          "file": "user/Packages/Basalt.Sip.PicoHost/PicoLibraryOsHost.gs",
+          "text": "public shared class PicoLibraryOsHost"
+        }
+      ]
     }
   ],
   "platforms": [
@@ -1019,7 +1166,7 @@
       "status": "verified",
       "iommu": "Emulated Intel VT-d (intremap=on) and AMD-Vi",
       "ioPath": "MCFG ECAM, NVMe, SATA AHCI, qemu-xhci, virtio-net, e1000e, igb, usb-net",
-      "behavior": "Boots Base OS, Secure Boot, A/B dual-boot installer, hwcheck, and ACPI S5 end-to-end across continuous halo-strix fuzzing.",
+      "behavior": "Boots Base OS, Secure Boot, A/B dual-boot installer, hwcheck, and ACPI S5 end-to-end in the QEMU harness.",
       "requirement": "Maintain as the baseline reference x86_64 virtual platform.",
       "files": [
         "tools/Basalt.Verify/QemuCheckRunner.cs"
@@ -1045,7 +1192,7 @@
       "status": "conditional",
       "iommu": "Optional virtual VT-d (off by default, requires Interrupt Remapping)",
       "ioPath": "UEFI GOP, MCFG ECAM, virtual NVMe or SATA, USB 3.1 xHCI, e1000e NIC (LSI SCSI and vmxnet3 unsupported)",
-      "behavior": "Default VM settings fail closed at the GOP console. Runs only when UEFI, Virtualize IOMMU (with VT-d Interrupt Remapping), NVMe or SATA, USB 3.1 xHCI, and e1000e are enabled.",
+      "behavior": "Full device access requires UEFI, virtual VT-d with interrupt remapping, NVMe or SATA, xHCI and e1000e.",
       "requirement": "Document the required VMware VM profile and evaluate VT-d compatibility when Interrupt Remapping is absent.",
       "files": [
         "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
@@ -1065,11 +1212,11 @@
     {
       "id": "plat-virtualbox",
       "target": "Oracle VirtualBox",
-      "status": "blocked",
-      "iommu": "No guest vIOMMU emulated (DMAR and IVRS absent)",
-      "ioPath": "Default PIIX3 lacks MCFG ECAM (needs ICH9), default NIC is older 82540EM e1000",
-      "behavior": "Boots Ring 0 and CONSOLE.EXE onto 64 MB RAMDisk, then blocks all PCIe disk, USB keyboard, and NIC drivers with KernelStatus.IommuRequired.",
-      "requirement": "Blocked by mandatory HW-01 hardware IOMMU isolation unless VirtualBox adds guest vIOMMU support.",
+      "status": "conditional",
+      "iommu": "Remapping support in the tested configuration is unconfirmed.",
+      "ioPath": "Storage, USB input and network coverage have not been recorded.",
+      "behavior": "Basalt ran successfully in limited VirtualBox testing. Broader compatibility remains unverified.",
+      "requirement": "Record the VirtualBox version, VM settings, IOMMU state and device results on a repeat run.",
       "files": [
         "src/Basalt.Kernel/Io/IommuDomainStore.cs",
         "src/Basalt.Kernel/Io/AcpiIommu.cs"
@@ -1109,7 +1256,7 @@
       "status": "conditional",
       "iommu": "Physical Intel VT-d, Interrupt Remapping, and RMRR unity maps",
       "ioPath": "UEFI GOP, MCFG ECAM, NVMe/AHCI, USB xHCI, Intel e1000e/igb/igc, Realtek PCIe, USB Ethernet",
-      "behavior": "Verified on 12-core Intel Surface Pro. Requires BIOS VT-d on, Secure Boot off or custom key enrolled, external USB keyboard unless optional basalt.surface-pro9 is installed, and wired/USB NIC unless optional basalt.iwlwifi is installed.",
+      "behavior": "A 12-core Intel Surface Pro boot was recorded with VT-d. Base input and networking can require an external USB keyboard and wired or USB NIC. Release firmware trust is pending.",
       "requirement": "Expand multi-board Intel VT-d field qualification alongside optional Wi-Fi and Surface SAM package testing.",
       "files": [
         "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
