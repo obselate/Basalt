@@ -1430,6 +1430,8 @@ namespace Basalt.Verify
                 }
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-fullbcl.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             bool useKvm = File.Exists("/dev/kvm");
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
@@ -1452,6 +1454,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -1476,6 +1480,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
                     SendQmpCommandLines(qmpSock, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg install https://pkg.basalt.os/pkgs/basalt.sample-bcl-cs-1.0.0.bpkg"
                     ]);
@@ -1744,6 +1750,8 @@ namespace Basalt.Verify
             }
 
             bool useKvm = File.Exists("/dev/kvm");
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-desktop.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
                 var psi1 = new ProcessStartInfo("qemu-system-x86_64")
@@ -1765,6 +1773,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
@@ -1792,6 +1802,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
                     SendSerialCommandLines(serialSock1, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg install https://pkg.basalt.os/pkgs/basalt.desktop-1.0.0.bpkg"
                     ]);
@@ -2164,9 +2176,14 @@ namespace Basalt.Verify
             }
             Console.WriteLine("[VERIFY] QEMU OVMF SMM Secure Boot 1-byte tamper rejection ok (blocked before EfiMain)");
 
+            string serialSockInstall = Path.Combine(repoRoot, "artifacts", "ser-usb-install.sock");
             if (File.Exists(serialInstall))
             {
                 File.Delete(serialInstall);
+            }
+            if (File.Exists(serialSockInstall))
+            {
+                File.Delete(serialSockInstall);
             }
             if (File.Exists(qmpSock))
             {
@@ -2181,7 +2198,8 @@ namespace Basalt.Verify
                 useKvm,
                 usbInstallerImg: usbImg,
                 nvmeTargetImg: targetNvme,
-                bootFromNvme: false);
+                bootFromNvme: false,
+                serialSock: serialSockInstall);
 
             string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-x64.img");
             DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
@@ -2206,15 +2224,24 @@ namespace Basalt.Verify
                     try
                     {
                         WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 25000);
+                        SendSerialCommandLines(
+                            serialSockInstall,
+                            ["file hash /system/keys/local-dev.pub"],
+                            interCommandDelayMs: 600);
                         SendQmpCommandLines(
                             qmpSock,
                             [
                                 "install status",
-                                "file hash /system/keys/local-dev.pub",
                                 "install inspect",
-                                "install run target:nvme",
+                                "install run target:nvme"
+                            ],
+                            interCommandDelayMs: 3500);
+                        Thread.Sleep(5000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
                                 "volume mount testca backend:ahci fstype:fat32 ro:true",
-                                "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
+                                "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                                 "net dhcp",
                                 "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
                             ],
@@ -2263,6 +2290,10 @@ namespace Basalt.Verify
                         {
                             File.Delete(qmpSock);
                         }
+                        if (File.Exists(serialSockInstall))
+                        {
+                            File.Delete(serialSockInstall);
+                        }
                     }
                 }
             }
@@ -2290,9 +2321,14 @@ namespace Basalt.Verify
             File.Copy(targetNvme, stagedNvmeBackup, overwrite: true);
             Console.WriteLine($"[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BASALT.NEXT TrialPending seq={stagedSeq} pending={stagedPendingStamp})");
 
+            string serialSockCold = Path.Combine(repoRoot, "artifacts", "ser-nvme-cold.sock");
             if (File.Exists(serialCold))
             {
                 File.Delete(serialCold);
+            }
+            if (File.Exists(serialSockCold))
+            {
+                File.Delete(serialSockCold);
             }
             var coldPsi = BuildSecBootQemuPsi(
                 repoRoot,
@@ -2303,7 +2339,8 @@ namespace Basalt.Verify
                 useKvm,
                 usbInstallerImg: null,
                 nvmeTargetImg: targetNvme,
-                bootFromNvme: true);
+                bootFromNvme: true,
+                serialSock: serialSockCold);
 
             string nvmeLocalDevHash;
             Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) trial boot + auto-promotion from installed NVMe under OVMF SMM Secure Boot...");
@@ -2316,11 +2353,14 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 25000);
                     Thread.Sleep(2500);
+                    SendSerialCommandLines(
+                        serialSockCold,
+                        ["file hash /system/keys/local-dev.pub"],
+                        interCommandDelayMs: 600);
                     SendQmpCommandLines(
                         qmpSock,
                         [
                             "install status",
-                            "file hash /system/keys/local-dev.pub",
                             "file write /users/default/work/installed_ok.txt text:\"nvme_secboot_installed_ok\"",
                             "volume sync",
                             "system halt"
@@ -2375,6 +2415,10 @@ namespace Basalt.Verify
                     {
                         File.Delete(qmpSock);
                     }
+                    if (File.Exists(serialSockCold))
+                    {
+                        File.Delete(serialSockCold);
+                    }
                 }
             }
             DualBootInstallerDiskHelper.ReadEspSlotState(
@@ -2415,13 +2459,18 @@ namespace Basalt.Verify
             Console.WriteLine("[VERIFY] QEMU x64 A/B power-loss & failure-injection checks ok (tampered-next, unconfirmed-trial, mid-promoting-recovery)");
 
             string serialPersist = Path.Combine(repoRoot, "artifacts", "serial-nvme-key-persist.log");
+            string serialSockPersist = Path.Combine(repoRoot, "artifacts", "ser-nvme-key-persist.sock");
             string varsPersist = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.keypersist.fd");
             File.Copy(varsEnrolled, varsPersist, overwrite: true);
             if (File.Exists(serialPersist))
             {
                 File.Delete(serialPersist);
             }
-            var persistPsi = BuildSecBootQemuPsi(repoRoot, secCode, varsPersist, serialPersist, qmpSock, useKvm, usbInstallerImg: null, nvmeTargetImg: targetNvme, bootFromNvme: true);
+            if (File.Exists(serialSockPersist))
+            {
+                File.Delete(serialSockPersist);
+            }
+            var persistPsi = BuildSecBootQemuPsi(repoRoot, secCode, varsPersist, serialPersist, qmpSock, useKvm, usbInstallerImg: null, nvmeTargetImg: targetNvme, bootFromNvme: true, serialSock: serialSockPersist);
             using (Process pProc = Process.Start(persistPsi) ?? throw new InvalidOperationException("Failed to start QEMU for local-dev key persistence check"))
             {
                 pProc.StandardInput.Close();
@@ -2430,7 +2479,8 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(pProc, serialPersist, "[PASS] BOOT_READY", 25000);
-                    SendQmpCommandLines(qmpSock, ["file hash /system/keys/local-dev.pub", "system halt"], interCommandDelayMs: 600);
+                    SendSerialCommandLines(serialSockPersist, ["file hash /system/keys/local-dev.pub"], interCommandDelayMs: 600);
+                    SendQmpCommandLines(qmpSock, ["system halt"], interCommandDelayMs: 600);
                     if (!pProc.WaitForExit(20000))
                     {
                         pProc.Kill(entireProcessTree: true);
@@ -2453,6 +2503,10 @@ namespace Basalt.Verify
                     if (File.Exists(qmpSock))
                     {
                         File.Delete(qmpSock);
+                    }
+                    if (File.Exists(serialSockPersist))
+                    {
+                        File.Delete(serialSockPersist);
                     }
                 }
             }
@@ -2788,6 +2842,7 @@ namespace Basalt.Verify
         /// <param name="usbInstallerImg">Optional 320 MB USB installer disk image path.</param>
         /// <param name="nvmeTargetImg">256 MB dual-boot target NVMe disk image path.</param>
         /// <param name="bootFromNvme">True to boot directly from NVMe (bootindex=1), false to boot from USB installer.</param>
+        /// <param name="serialSock">Optional UNIX socket path to attach COM1 as a bidirectional chardev with logging.</param>
         /// <returns>Configured <see cref="ProcessStartInfo"/>.</returns>
         private static ProcessStartInfo BuildSecBootQemuPsi(
             string repoRoot,
@@ -2798,7 +2853,8 @@ namespace Basalt.Verify
             bool useKvm,
             string? usbInstallerImg,
             string nvmeTargetImg,
-            bool bootFromNvme)
+            bool bootFromNvme,
+            string? serialSock = null)
         {
             var psi = new ProcessStartInfo("qemu-system-x86_64")
             {
@@ -2826,13 +2882,25 @@ namespace Basalt.Verify
                 "-device", "usb-kbd,bus=xhci.0",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeTargetImg}",
                 "-device", bootFromNvme ? "nvme,drive=nvmedisk,serial=instdisk,bootindex=1" : "nvme,drive=nvmedisk,serial=instdisk",
-                "-qmp", $"unix:{qmpSock},server=on,wait=off",
-                "-serial", $"file:{serialLog}",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off"
+            };
+            if (!string.IsNullOrEmpty(serialSock))
+            {
+                args.AddRange([
+                    "-chardev", $"socket,id=ser0,path={serialSock},server=on,wait=off,logfile={serialLog}",
+                    "-serial", "chardev:ser0"
+                ]);
+            }
+            else
+            {
+                args.AddRange(["-serial", $"file:{serialLog}"]);
+            }
+            args.AddRange([
                 "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                 "-accel", useKvm ? "kvm" : "tcg",
                 "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
-            };
+            ]);
             if (!string.IsNullOrEmpty(usbInstallerImg))
             {
                 args.AddRange([
@@ -3127,6 +3195,8 @@ namespace Basalt.Verify
                 }
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-basebpkg.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             bool useKvm = File.Exists("/dev/kvm");
             using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
@@ -3149,6 +3219,8 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -3173,6 +3245,8 @@ namespace Basalt.Verify
                 {
                     WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
                     SendQmpCommandLines(qmpSock1, [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "pkg sync"
                     ]);
@@ -3408,6 +3482,8 @@ namespace Basalt.Verify
                 fs.SetLength(64L * 1024L * 1024L);
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", $"test-ca-{label}.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             using var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false);
             bool useKvm = ProcessRunner.CanAccessKvm();
             var psi = new ProcessStartInfo("qemu-system-x86_64")
@@ -3435,6 +3511,8 @@ namespace Basalt.Verify
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -3468,6 +3546,8 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net status",
                         "net dhcp",
                         $"net fetch {url} out:{outPath}"

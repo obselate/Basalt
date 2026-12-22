@@ -323,8 +323,22 @@ public shared class InstallCommandHandler {
             return
         }
 
+        var copyVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        var ok = SipAbi.VmoCreate(MaxBootImageBytes, out copyVmo) == 0L && SipAbi.VmoMap(
+            0UL,
+            copyVmo,
+            CopyStagingBase,
+            0UL,
+            MaxBootImageBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+
         let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
-        var ok = prov.EnsureGptAndMountEsp()
+        if ok {
+            ok = prov.EnsureGptAndMountEsp()
+        }
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
         var prevCl uint32 = 0U
@@ -364,6 +378,10 @@ public shared class InstallCommandHandler {
         }
         if ok {
             ok = prov.FlushDisk()
+        }
+        if copyVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, copyVmo, CopyStagingBase, 0UL, MaxBootImageBytes)
+            let _ = SipAbi.CapRevoke(copyVmo, 1UL)
         }
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
 

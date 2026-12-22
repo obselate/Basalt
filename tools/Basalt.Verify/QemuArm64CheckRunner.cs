@@ -807,7 +807,8 @@ namespace Basalt.Verify
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
-                "-device", "usb-storage,bus=xhci.0,drive=testcadisk",
+                "-device", "ich9-ahci,id=ahci0",
+                "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off"
             ]);
 
@@ -819,8 +820,8 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
-                        "volume mount testca backend:usb fstype:fat32 ro:true",
-                        "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
+                        "volume mount testca backend:ahci fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                         "net dhcp",
                         "net fetch https://pkg.basalt.os/v1/index.json out:/users/default/work/arm64_https.json",
                         "pkg install https://pkg.basalt.os/pkgs/acme.kvstore-1.0.0.bpkg"
@@ -1040,9 +1041,15 @@ namespace Basalt.Verify
                             qmpSock,
                             [
                                 "install inspect",
-                                "install run target:nvme",
+                                "install run target:nvme"
+                            ],
+                            interCommandDelayMs: 6000);
+                        Thread.Sleep(10000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
                                 "volume mount testca backend:ahci fstype:fat32 ro:true",
-                                "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
+                                "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                                 "net dhcp",
                                 "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
                             ],

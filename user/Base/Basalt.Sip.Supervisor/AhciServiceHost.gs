@@ -411,7 +411,8 @@ public shared class AhciServiceHost {
         let stWord = SipAbi.ReadU64(AhciCtrlRingBase + 0x20UL)
         if magic == SipServiceProtocol.SessionRingMagic && stWord == 1UL {
             let visBlocks = SipAbi.ReadU64(AhciCtrlRingBase + 0x28UL)
-            AhciDiskReady = if visBlocks > 0UL {
+            let isRoFat = SipAbi.ReadU64(AhciCtrlRingBase + 0x40UL)
+            AhciDiskReady = if visBlocks > 0UL && isRoFat == 0UL {
                 1U
             } else {
                 0U

@@ -350,8 +350,8 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Creates a test-only 64 MB GPT FAT32 disk image containing `TESTCA.DER` for isolated QEMU HTTPS tests.</summary>
-        /// <param name="diskPath">Destination raw GPT disk image path.</param>
+        /// <summary>Creates a test-only 64 MB superfloppy FAT32 disk image containing `TESTCA.DER` for isolated QEMU HTTPS tests.</summary>
+        /// <param name="diskPath">Destination raw FAT32 disk image path.</param>
         /// <param name="caCertDer">DER-encoded test Root CA certificate bytes.</param>
         internal static void BuildTestCaDisk(string diskPath, byte[] caCertDer)
         {
@@ -359,32 +359,10 @@ namespace Basalt.Verify
             {
                 File.Delete(diskPath);
             }
-            const ulong totalSec = 135168UL;
-            const ulong partStart = 2048UL;
-            const uint partCount = 131072u;
-
-            byte[] entries = new byte[16384];
-            BasicDataTypeGuid.CopyTo(entries, 0);
-            entries[16] = 0xCA;
-            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), partStart);
-            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), partStart + partCount - 1UL);
-            Encoding.Unicode.GetBytes("TestCA").CopyTo(entries, 56);
-
-            byte[] diskGuid = new byte[16];
-            diskGuid[0] = 0xCA;
-            uint entriesCrc = ComputeCrc32(entries);
-            byte[] mbr = BuildProtectiveMbr(totalSec);
-            byte[] primaryHdr = BuildGptHeader(1UL, totalSec - 1UL, 2UL, totalSec - 34UL, diskGuid, entriesCrc);
-            byte[] backupHdr = BuildGptHeader(totalSec - 1UL, 1UL, totalSec - 33UL, totalSec - 34UL, diskGuid, entriesCrc);
-
+            const uint totalSec = 131072u;
             using var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
-            fs.SetLength((long)(totalSec * 512UL));
-            WriteAt(fs, 0L, mbr);
-            WriteAt(fs, 512L, primaryHdr);
-            WriteAt(fs, 1024L, entries);
-            WriteAt(fs, (long)((totalSec - 33UL) * 512UL), entries);
-            WriteAt(fs, (long)((totalSec - 1UL) * 512UL), backupHdr);
-            FormatFat32PartitionWithFiles(fs, partStart, partCount, [("TESTCA.DER", caCertDer)]);
+            fs.SetLength((long)totalSec * 512L);
+            FormatFat32PartitionWithFiles(fs, 0UL, totalSec, [("TESTCA.DER", caCertDer)]);
             fs.Flush(flushToDisk: false);
         }
 

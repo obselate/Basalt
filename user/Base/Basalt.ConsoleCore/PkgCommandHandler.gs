@@ -1864,7 +1864,7 @@ public shared class PkgCommandHandler {
             return false
         }
 
-        let _ = TryLoadSystemCaBundle(exec, netEp)
+        let _ = TryLoadSystemCaBundle(exec, netEp, PkgNetRingVaddr)
 
         if !SipServiceProtocol.WriteRingPathSlice(PkgNetRingVaddr, line, hostOff, hostLen) ||
             uint32(pathLen) > InputNetworkProtocol
@@ -2096,8 +2096,9 @@ public shared class PkgCommandHandler {
     /// Loads `/system/keys/ca-bundle.der` into NET.IP's WebPKI trust store when present on BasaltFS.
     /// @param exec Owning CommandExecutor.
     /// @param netEp Connected NET.IP client session endpoint.
+    /// @param netRingVaddr Mapped 4 KB session ring virtual base address for <paramref name="netEp"/>.
     /// @returns True when a DER CA bundle was found and loaded.
-    public func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64) bool {
+    public func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64, netRingVaddr uint64) bool {
         let pathBuf = [32]uint8{}
         var pLen int32 = 0
         TextBuf.AppendLiteral(pathBuf, ref pLen, 32, "/system/keys/ca-bundle.der")
@@ -2142,7 +2143,7 @@ public shared class PkgCommandHandler {
         var r3 uint64 = 0UL
         let st = SipServiceProtocol.CallSessionBlocking(
             netEp,
-            PkgNetRingVaddr,
+            netRingVaddr,
             InputNetworkProtocol.NetOpLoadCaBundle,
             0U,
             exec.Ctx.AllocReqId(),
