@@ -684,7 +684,7 @@
       "tier": "base",
       "status": "missing",
       "owner": "NET.EXE + CONSOLE.EXE",
-      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path includes the verification CA. A public service and release trust store have not been qualified.",
+      "currentState": "The catalog and HTTPS tests use a local peer. The default TLS trust path excludes the verification CA and requires an explicit CA bundle or caller-supplied pin. A public service and release trust store have not been qualified.",
       "requirement": "Provision public HTTPS endpoints and a release CA policy that excludes test roots. Exercise catalog sync, package install, OTA update and recovery from clean images on both architectures.",
       "files": [
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
@@ -699,11 +699,11 @@
         },
         {
           "file": "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
-          "text": "InputNetworkProtocol.DefaultRootCaPub0"
+          "text": "_rootCaPub[j] = 0U"
         },
         {
           "file": "user/Base/Basalt.Sip.Network/X509WebPkiVerifier.gs",
-          "text": "if !anchored && _cSigAlg[top] == SigAlgEd25519"
+          "text": "if forcePinnedOnly {"
         },
         {
           "file": "tools/Basalt.Verify/Tls13TestServer.cs",
