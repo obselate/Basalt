@@ -1118,16 +1118,17 @@ public shared class ServiceBus {
         _sysResultVaddr = resultVaddr
         InitializePlatformEntropyAndClock(bootInfoVaddr)
 
-        if SipAbi.ReadU8(bootInfoVaddr + 0x1CUL) == 0U {
-            return false
+        let iommuActive = SipAbi.ReadU8(bootInfoVaddr + 0x1CUL) != 0U
+        var foundNvme = false
+        if iommuActive {
+            foundNvme = SupervisorProgram.FindNvmeBootDevice(
+                bootInfoVaddr,
+                out _nvmeRootDevCap,
+                out _nvmeBar0Size,
+                out _nvmeMsixVectors
+            )
         }
-
-        if !SupervisorProgram.FindNvmeBootDevice(
-            bootInfoVaddr,
-            out _nvmeRootDevCap,
-            out _nvmeBar0Size,
-            out _nvmeMsixVectors
-        ) {
+        if !foundNvme {
             _nvmeRootDevCap = 0UL
             _nvmeBar0Size = 0UL
             _nvmeMsixVectors = 0UL
@@ -1245,8 +1246,10 @@ public shared class ServiceBus {
         _initialized = 1UL
 
         WriteProgressBreadcrumb(resultVaddr, 0xB0070501UL)
-        let _ = IoServiceHost.StartIoStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
-        let _ = AhciServiceHost.StartAhciStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
+        if iommuActive {
+            let _ = IoServiceHost.StartIoStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
+            let _ = AhciServiceHost.StartAhciStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
+        }
 
         WriteProgressBreadcrumb(resultVaddr, 0xB0070502UL)
         if !StartNvmeService() {

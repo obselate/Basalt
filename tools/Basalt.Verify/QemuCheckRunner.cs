@@ -1381,6 +1381,7 @@ namespace Basalt.Verify
             RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
             RunBaseHwCheckReadOnlyCheck(repoRoot);
             RunBaseAcpiS5PowerOffCheck(repoRoot);
+            RunBaseIsoBootCheck(repoRoot);
         }
 
         /// <summary>Builds and packs dual-arch Full-BCL C# and F# sample `.bpkg` v2 bundles via `Basalt.Sdk.Cli`, installs both over TLS 1.3 HTTPS onto immutable Base OS in QEMU, executes both live inside isolated Ring-3 `KindApp` tasks, and verifies real GC + `FSharp.Core` + `Basalt.Sdk` persisted output and clean teardown.</summary>
@@ -3414,6 +3415,280 @@ namespace Basalt.Verify
                     proc.Kill(entireProcessTree: true);
                 }
             }
+        }
+
+        /// <summary>Verifies hybrid ISO-9660/El Torito/GPT headers and boots artifacts/basalt-base-x64.iso both as a read-only UEFI optical CD-ROM (with QMP console capture) and as a raw GPT disk without IOMMU.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseIsoBootCheck(string repoRoot)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso");
+            if (!File.Exists(baseIso))
+            {
+                throw new InvalidOperationException($"Missing hybrid UEFI ISO image: {baseIso}");
+            }
+            ValidateHybridIsoHeaders(baseIso);
+
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.base-iso.fd");
+            string serialLogCd = Path.Combine(repoRoot, "artifacts", "serial-base-iso-cdrom.log");
+            string serialSockCd = Path.Combine(repoRoot, "artifacts", "ser-base-iso-cdrom.sock");
+            string qmpSockCd = Path.Combine(repoRoot, "artifacts", "qmp-base-iso-cdrom.sock");
+            string screenPpm = Path.Combine(repoRoot, "artifacts", "base-iso-console.ppm");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            foreach (string p in new[] { serialLogCd, serialSockCd, qmpSockCd, screenPpm })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psiCd = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] argsCd =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                "-device", "ide-cd,drive=cd0,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSockCd},server=on,wait=off",
+                "-chardev", $"socket,id=ser0,path={serialSockCd},server=on,wait=off,logfile={serialLogCd}",
+                "-serial", "chardev:ser0",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in argsCd)
+            {
+                psiCd.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS hybrid ISO CD-ROM boot...");
+            using (Process proc = Process.Start(psiCd) ?? throw new InvalidOperationException("Failed to start QEMU for base-iso-cdrom"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLogCd, "[PASS] BOOT_READY", 25000);
+                    Thread.Sleep(400);
+                    SendSerialCommandLines(serialSockCd, ["system status"], interCommandDelayMs: 600);
+                    CaptureQmpScreendump(qmpSockCd, screenPpm);
+                    SendSerialCommandLines(serialSockCd, ["system halt"], interCommandDelayMs: 200);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("base-iso-cdrom did not halt cleanly");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLogCd));
+                        throw new InvalidOperationException($"base-iso-cdrom expected exit 33, got {proc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    foreach (string s in new[] { serialSockCd, qmpSockCd })
+                    {
+                        if (File.Exists(s))
+                        {
+                            File.Delete(s);
+                        }
+                    }
+                }
+            }
+
+            if (!File.Exists(screenPpm) || new FileInfo(screenPpm).Length < 4096)
+            {
+                throw new InvalidOperationException("base-iso-cdrom failed to capture console screendump");
+            }
+            string cdSerial = File.ReadAllText(serialLogCd);
+            List<TelemetryEvent> cdEvents = TelemetryParser.Parse(cdSerial);
+            AssertCommonEarlyBootEvents(cdEvents, "base-iso-cdrom");
+            if (TelemetryParser.RequirePass(cdEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("base-iso-cdrom expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(cdEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+            string serialLogNoIommu = Path.Combine(repoRoot, "artifacts", "serial-base-iso-noiommu.log");
+            string serialSockNoIommu = Path.Combine(repoRoot, "artifacts", "ser-base-iso-noiommu.sock");
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            foreach (string p in new[] { serialLogNoIommu, serialSockNoIommu })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            var psiNoIommu = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] argsNoIommu =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=usb0,format=raw,readonly=on,file={baseIso}",
+                "-device", "virtio-blk-pci,drive=usb0,bootindex=1",
+                "-chardev", $"socket,id=ser0,path={serialSockNoIommu},server=on,wait=off,logfile={serialLogNoIommu}",
+                "-serial", "chardev:ser0",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in argsNoIommu)
+            {
+                psiNoIommu.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS hybrid ISO GPT + noiommu boot...");
+            using (Process proc = Process.Start(psiNoIommu) ?? throw new InvalidOperationException("Failed to start QEMU for base-iso-noiommu"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLogNoIommu, "[PASS] BOOT_READY", 25000);
+                    SendSerialCommandLines(serialSockNoIommu, ["system status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("base-iso-noiommu did not halt cleanly");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLogNoIommu));
+                        throw new InvalidOperationException($"base-iso-noiommu expected exit 33, got {proc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(serialSockNoIommu))
+                    {
+                        File.Delete(serialSockNoIommu);
+                    }
+                }
+            }
+
+            List<TelemetryEvent> niEvents = TelemetryParser.Parse(File.ReadAllText(serialLogNoIommu));
+            AssertCommonEarlyBootEvents(niEvents, "base-iso-noiommu");
+            if (TelemetryParser.RequirePass(niEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("base-iso-noiommu expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(niEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS hybrid ISO ok (CD-ROM+VT-d, GPT+noiommu, images=7, exit=33, delta=0)");
+        }
+
+        /// <summary>Validates ISO-9660 PVD, El Torito EFI boot catalog checksum, and primary/backup GPT signatures on a hybrid ISO image.</summary>
+        /// <param name="isoPath">Path to the generated hybrid UEFI `.iso` file.</param>
+        private static void ValidateHybridIsoHeaders(string isoPath)
+        {
+            using var fs = new FileStream(isoPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            byte[] pvd = new byte[2048];
+            byte[] bootRec = new byte[2048];
+            byte[] catalog = new byte[2048];
+            byte[] gptPrimary = new byte[512];
+            byte[] gptBackup = new byte[512];
+
+            fs.Seek(16L * 2048L, SeekOrigin.Begin);
+            fs.ReadExactly(pvd);
+            fs.Seek(17L * 2048L, SeekOrigin.Begin);
+            fs.ReadExactly(bootRec);
+            fs.Seek(19L * 2048L, SeekOrigin.Begin);
+            fs.ReadExactly(catalog);
+            fs.Seek(512L, SeekOrigin.Begin);
+            fs.ReadExactly(gptPrimary);
+            fs.Seek(fs.Length - 512L, SeekOrigin.Begin);
+            fs.ReadExactly(gptBackup);
+
+            if (pvd[0] != 0x01 || !pvd.AsSpan(1, 5).SequenceEqual("CD001"u8))
+            {
+                throw new InvalidOperationException("Invalid ISO-9660 Primary Volume Descriptor");
+            }
+            if (bootRec[0] != 0x00 || !bootRec.AsSpan(7, 23).SequenceEqual("EL TORITO SPECIFICATION"u8))
+            {
+                throw new InvalidOperationException("Invalid El Torito Boot Record descriptor");
+            }
+            int sum = 0;
+            for (int off = 0; off < 32; off += 2)
+            {
+                sum += catalog[off] | (catalog[off + 1] << 8);
+            }
+            if (catalog[0] != 0x01 || catalog[1] != 0xEF || catalog[30] != 0x55 || catalog[31] != 0xAA || (sum & 0xFFFF) != 0 || catalog[32] != 0x88)
+            {
+                throw new InvalidOperationException("Invalid El Torito EFI Boot Catalog validation or default entry");
+            }
+            if (!gptPrimary.AsSpan(0, 8).SequenceEqual("EFI PART"u8) || !gptBackup.AsSpan(0, 8).SequenceEqual("EFI PART"u8))
+            {
+                throw new InvalidOperationException("Missing hybrid primary or backup GPT header signature");
+            }
+        }
+
+        /// <summary>Captures a single QEMU framebuffer screenshot via QMP `screendump`.</summary>
+        /// <param name="qmpSockPath">Unix-domain QMP socket path.</param>
+        /// <param name="ppmPath">Output PPM image path.</param>
+        private static void CaptureQmpScreendump(string qmpSockPath, string ppmPath)
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(qmpSockPath));
+            sock.ReceiveTimeout = 5000;
+            byte[] buf = new byte[4096];
+            _ = sock.Receive(buf);
+            sock.Send(Encoding.ASCII.GetBytes("{\"execute\":\"qmp_capabilities\"}\n"));
+            _ = sock.Receive(buf);
+            string escaped = ppmPath.Replace("\\", "\\\\");
+            sock.Send(Encoding.ASCII.GetBytes($"{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{escaped}\"}}}}\n"));
+            _ = sock.Receive(buf);
+            Thread.Sleep(250);
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with zero NVMe drives and one 64 MB SATA AHCI drive, writes files before and after `service restart BLK.AHCI`, and verifies on-disk BasaltFS persistence.</summary>

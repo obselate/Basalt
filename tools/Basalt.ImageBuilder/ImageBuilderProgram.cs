@@ -717,20 +717,23 @@ namespace Basalt.ImageBuilder
             File.WriteAllText(stagedBootCfg, "root=SUPERVISOR profile=default auto_halt=0\n", Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-base-esp.img");
+            Fat32PartitionWriter.StagedFile[] bootFiles = [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)];
+            Fat32PartitionWriter.StagedFile[] basaltFiles =
+            [
+                new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
+                new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
+                new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
+                new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
+                new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
+                new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
+                new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
+            ];
             GptDiskFormatter.InitializeEspDisk(baseEspImg);
-            Fat32PartitionWriter.WriteEspPartition(
-                baseEspImg,
-                [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)],
-                [
-                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
-                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
-                    new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
-                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
-                    new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
-                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
-                    new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
-                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
-                ]);
+            Fat32PartitionWriter.WriteEspPartition(baseEspImg, bootFiles, basaltFiles);
+
+            string baseIsoPath = Path.Combine(artifactsDir, "basalt-base-x64.iso");
+            UefiIsoWriter.WriteHybridUefiIso(baseIsoPath, "BASALT_X64", bootFiles, basaltFiles);
 
             long totalBaseBytes =
                 new FileInfo(stagedBootEfi).Length +
@@ -742,7 +745,7 @@ namespace Basalt.ImageBuilder
                 new FileInfo(stagedNet).Length +
                 new FileInfo(stagedConsole).Length +
                 new FileInfo(stagedBootCfg).Length;
-            Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} (payload={totalBaseBytes} bytes)");
+            Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} and {baseIsoPath} (payload={totalBaseBytes} bytes)");
         }
 
         /// <summary>Stages optional desktop and foreign-compatibility packages under artifacts/packages/.</summary>
