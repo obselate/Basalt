@@ -806,7 +806,7 @@ namespace Basalt.Verify
                 "-device", "e1000e,netdev=net0,rombar=0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
-                "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                 "-device", "ich9-ahci,id=ahci0",
                 "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off"
@@ -1025,7 +1025,7 @@ namespace Basalt.Verify
             {
                 List<string> installArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialInstall, qmpSock, usbImg, targetNvme, bootFromNvme: false);
                 installArgs.AddRange([
-                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={armTestCaImg}",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={armTestCaImg}",
                     "-device", "ich9-ahci,id=ahci0",
                     "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}",

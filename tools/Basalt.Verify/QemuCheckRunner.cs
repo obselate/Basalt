@@ -1454,7 +1454,7 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                     "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
@@ -1773,7 +1773,7 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                     "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
@@ -2207,7 +2207,7 @@ namespace Basalt.Verify
             using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
                 installPsi.ArgumentList.Add("-drive");
-                installPsi.ArgumentList.Add($"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}");
+                installPsi.ArgumentList.Add($"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}");
                 installPsi.ArgumentList.Add("-device");
                 installPsi.ArgumentList.Add("ide-hd,drive=testcadisk,bus=ide.0");
                 installPsi.ArgumentList.Add("-netdev");
@@ -3219,7 +3219,7 @@ namespace Basalt.Verify
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                     "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
@@ -3511,7 +3511,7 @@ namespace Basalt.Verify
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                 "-device", "ide-hd,drive=testcadisk,bus=ide.0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
