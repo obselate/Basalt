@@ -27,8 +27,8 @@ Basalt boots through UEFI to a text console. The kernel is written in C# and the
 | --- | --- | --- |
 | Boot and console | **QEMU** boots x86_64 and ARM64 to a shell with file, service and package commands. | More firmware and hardware testing |
 | Storage and devices | **QEMU** tests cover NVMe, SATA, USB input, wired networking and installation on a virtual disk. | Device coverage on physical machines |
-| Other platforms | **Limited testing** confirmed a working VirtualBox session and a boot on one Intel Surface Pro 9. | VirtualBox device checks and physical AMD and ARM64 testing |
-| Updates | **Local server** tests cover OS upgrades on both architectures. Unconfirmed boots roll back automatically. | Public package and update servers, release certificates and recovery tests |
+| Other platforms | **Limited testing** confirmed VirtualBox UEFI boot and a boot on one Intel Surface Pro 9. | VirtualBox device checks, VMware runs and physical AMD and ARM64 testing |
+| Updates | **Local server** tests cover A/B OS upgrades, power-loss recovery and automatic rollback on both architectures. | Public package and update servers and production certificates |
 | Signing | **Implemented** with external keys. Release builds reject development keys. | Production key provisioning |
 
 See the [v1.0 roadmap](docs/roadmap.md) for the remaining release work.

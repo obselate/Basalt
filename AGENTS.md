@@ -9,9 +9,11 @@ Read `docs/engineering-invariants.md` before designing or editing code. Consult 
 | `docs/engineering-invariants.md` | Required memory, scheduling, driver and verification rules |
 | `docs/architecture.md` | Kernel ABI, service responsibilities and Base OS contents |
 | `docs/base-os-catalog.json` | Machine-checked project inventory, platform evidence, limits and remaining work |
-| `docs/release-status.md` | Tested platforms and known issues |
+| `docs/try-basalt.md` | Building the x64 ISO and booting the console in QEMU or VMware |
+| `docs/faq.md` | Common questions on installation, RAM-disk mode and permissions |
+| `docs/release-status.md` | Tested platforms and current limits |
 | `docs/roadmap.md` | Release requirements and optional package maturity |
-| `docs/verification.md` | Toolchain, build commands and QEMU checks |
+| `docs/verification.md` | Toolchain, build commands, QEMU checks and release builds |
 
 When the private engineering archive is present, also read the full `Review/engineering/engineering-invariants.md` before design or code edits. For subsystem work, consult the archived architecture, kernel proof specifications and disk or package design as applicable. Use the current catalog for release status.
 
@@ -28,7 +30,7 @@ When the private engineering archive is present, also read the full `Review/engi
 | `tests/Basalt.Kernel.Tests/` | 25 suites, the 100,000-step ABI model test and a 50,000-operation fuzzer |
 | `tools/Basalt.ImageBuilder/` | Native compilation, signing and disk images |
 | `tools/Basalt.Sdk.Cli/` | Project creation, build, packaging and local testing |
-| `tools/Basalt.Verify/`, `scripts/verify.sh` | Source audits, image checks and QEMU runs |
+| `tools/Basalt.Verify/`, `scripts/` | Source audits, image checks, QEMU/VMware launchers and release automation (`verify.sh`, `release.cs`, `run-qemu.*`) |
 
 ## Non-Negotiable Rules
 

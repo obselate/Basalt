@@ -2,15 +2,15 @@
 
 ## Can I install Basalt on my computer?
 
-Use a [disposable VM](verification.md#boot-the-x64-console) for now. The installer can write to disk, the images use development keys and recovery after an interrupted update is unfinished.
+Use a [disposable VM](try-basalt.md) for now. The installer and A/B update rollback pass QEMU tests, but default builds use development keys and physical hardware testing is limited.
 
 ## What can I do at the console?
 
-Try `system status` to see the CPU count, memory and storage backend. Run `pkg list` to see installed packages and `system halt` to stop the VM.
+Run `system version` to check the OS version and build commit, and `system status` to see CPUs, memory, IOMMU state and storage backend. Run `pkg list` to list installed packages, `install run` to install onto an attached blank disk when an IOMMU is active, and `system halt` to stop the VM.
 
 ## Why am I using a RAM disk?
 
-The console can run without persistent storage. In the x64 example, Basalt keeps PCIe drivers disabled because the VM has no IOMMU. The temporary filesystem disappears at shutdown.
+The console can run without persistent storage. When a VM has no IOMMU, Basalt keeps PCIe drivers disabled and the temporary filesystem disappears at shutdown. Use `scripts/run-qemu.sh` or `scripts/run-qemu.ps1` if you want VT-d and a persistent virtual NVMe disk.
 
 ## How do permissions work?
 

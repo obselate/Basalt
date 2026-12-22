@@ -6,14 +6,9 @@ The first release focuses on the console-based Base OS. [Platform results](relea
 
 | Area | What remains |
 | --- | --- |
-| Boot and signing | Use production signing keys. Authenticate the kernel, boot settings and all seven services before they run. Reject test credentials. |
-| Key generation | Generate a unique key per installation. Require a reliable source of randomness before creating keys or starting TLS. |
-| Package delivery | Bring the public package catalog and update service online. Test both with production certificates on clean installations. |
-| OS updates | Write and verify the entire update in an inactive slot, then switch once. Prove that power loss at any step leaves a bootable system. |
-| Package upgrades | Commit package files and trust records together so a failed upgrade preserves the working version. |
-| Console | Report the actual IOMMU state on every platform. |
-| Builds | Fix the NativeAOT sample warnings. Fail release builds on any warning, skipped architecture or unexpected image contents. |
-| Hardware | Test installation, recovery and device support on more Intel, AMD and ARM64 systems. |
+| Production signing | Generate and back up offline production keys outside the repository and sign release images with them. |
+| Package delivery | Bring the public package catalog and update service online with production certificates and test clean installations on both architectures. |
+| Hardware | Test installation, recovery and device support on physical AMD and ARM64 systems, plus more Intel machines. |
 
 ## Outside the Base OS
 

@@ -18,4 +18,4 @@ Experimental packages under `user/Packages/` and test fixtures under `user/Verif
 
 ## Development Keys Notice
 
-Verification builds use deterministic development keys for QEMU testing. Production releases require external release signing keys supplied via `--release-signing` and `--release-keys-dir`. Do not enroll development keys on production hardware.
+Default verification builds use deterministic development keys for QEMU testing. Production releases require external release keys generated and stored outside the repository via `dotnet run scripts/release.cs -- keygen` and `build` (or `Basalt.ImageBuilder --release-signing --release-keys-dir`). Reproducible unsigned verification builds use public anchors only via `--release-anchors-dir`. UEFI Secure Boot enrollment is optional, and development keys must never be enrolled on production hardware.

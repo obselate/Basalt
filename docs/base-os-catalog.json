@@ -650,7 +650,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
-      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir), external key generation (--keygen-release-keys), public-only anchor injection (--release-anchors-dir) into BootTrustAnchor and BaseTrustAnchors, dynamic Authenticode issuer and serial handling, and --base-only unsigned or release builds are implemented and verified with ephemeral keys in QEMU. Provisioning real offline production keys remains an external release gate.",
+      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir), external key generation (--keygen-release-keys), public-only anchor injection (--release-anchors-dir) into BootTrustAnchor and BaseTrustAnchors, build-time version stamping into BaseBuildInfo, dynamic Authenticode issuer and serial handling, --base-only unsigned or release builds, and scripts/release.cs automation are implemented and verified with ephemeral keys in QEMU. Provisioning real offline production keys remains an external release gate.",
       "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
       "files": [
         "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
@@ -1226,7 +1226,7 @@
       "status": "conditional",
       "iommu": "Optional virtual VT-d (off by default, requires Interrupt Remapping)",
       "ioPath": "UEFI GOP, MCFG ECAM, virtual NVMe or SATA, USB 3.1 xHCI, e1000e NIC (LSI SCSI and vmxnet3 unsupported)",
-      "behavior": "Full device access requires UEFI, virtual VT-d with interrupt remapping, NVMe or SATA, xHCI and e1000e.",
+      "behavior": "Includes scripts/basalt-vmware-x64.vmx configured for UEFI, virtual VT-d, NVMe, SATA CD-ROM, xHCI and e1000e. Live host verification remains pending.",
       "requirement": "Document the required VMware VM profile and evaluate VT-d compatibility when Interrupt Remapping is absent.",
       "files": [
         "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
@@ -1247,10 +1247,10 @@
       "id": "plat-virtualbox",
       "target": "Oracle VirtualBox",
       "status": "conditional",
-      "iommu": "Remapping support in the tested configuration is unconfirmed.",
-      "ioPath": "Storage, USB input and network coverage have not been recorded.",
-      "behavior": "Basalt ran successfully in limited VirtualBox testing. Broader compatibility remains unverified.",
-      "requirement": "Record the VirtualBox version, VM settings, IOMMU state and device results on a repeat run.",
+      "iommu": "No virtual IOMMU exposed in the tested configuration (active=0, kind=none).",
+      "ioPath": "UEFI GOP, SATA AHCI DVD boot to RAMDisk. PCIe storage, USB input and network remain unverified without a virtual IOMMU.",
+      "behavior": "Oracle VirtualBox 7.2.24 (ich9, 2 CPUs, 512 MB, EFI, SATA AHCI DVD) booted the release-signed x64 ISO to BOOT_READY in RAM-disk mode with verified boot-set authentication (7 SIPs, delta=0).",
+      "requirement": "Evaluate PCIe storage, USB input and network coverage if a virtual IOMMU configuration becomes available.",
       "files": [
         "src/Basalt.Kernel/Io/IommuDomainStore.cs",
         "src/Basalt.Kernel/Io/AcpiIommu.cs"

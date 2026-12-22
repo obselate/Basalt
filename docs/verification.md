@@ -1,6 +1,6 @@
 # Build and verify Basalt
 
-Use a Linux x64 host. Run the commands from the repository root. Keep the generated images and test keys in a disposable environment.
+Use a Linux x64 host. Run the commands from the repository root. Keep generated images and test keys in a disposable environment.
 
 ## Check the inventory
 
@@ -27,15 +27,17 @@ dotnet restore build/Basalt.Toolchain.csproj
 bash scripts/verify.sh
 ```
 
-The [runner](../tools/Basalt.Verify/VerifyProgram.cs) runs host tests, builds the images twice for comparison, audits the outputs and boots QEMU. Inspect the log for **both** architectures. The default command can skip live ARM64 tests when QEMU or its firmware is absent. Use `bash scripts/verify.sh arm64-checks` to require that environment explicitly.
+The [runner](../tools/Basalt.Verify/VerifyProgram.cs) runs all 25 host test suites, builds the images twice for comparison, audits XML docs across all 39 assemblies and boots live QEMU suites on both architectures. The default run requires both x86_64 and ARM64 QEMU and firmware and fails if either is missing.
 
-Treat warnings as errors even if the script exits successfully. The C# and F# sample builds currently emit NativeAOT warnings.
+Treat any compiler, NativeAOT, assembler, linter or linker warning as a failure. All 39 assemblies and both C# and F# sample builds compile with zero warnings under `--warnaserror`.
 
 The Base OS images are `artifacts/basalt-base-x64.iso` and `artifacts/basalt-arm64-base.iso`. The larger verification ESPs include test programs. Keep them separate from the Base OS images.
 
 ## Boot the x64 console
 
-After the build, run this on the same KVM host. It attaches only the ISO as a read-only disk and uses temporary firmware variables. The guest has no NIC or persistent data disk.
+For a persistent virtual NVMe disk with VT-d enabled, run `bash scripts/run-qemu.sh artifacts/basalt-base-x64.iso` (or `.\scripts\run-qemu.ps1 -Iso artifacts\basalt-base-x64.iso` on Windows). See [Try Basalt in QEMU](try-basalt.md) for install steps and VMware configuration.
+
+For a read-only RAM-disk session with no NIC, no IOMMU and temporary firmware variables:
 
 ```sh
 qemu-system-x86_64 \
@@ -48,18 +50,30 @@ qemu-system-x86_64 \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
 ```
 
-Wait for `[PASS] BOOT_READY`. Type these commands in the terminal, one at a time.
+Wait for `[PASS] BOOT_READY`. Type these commands one at a time.
 
 ```text
+system version
 system status
 pkg list
 system halt
 ```
 
-Expect `volume_backend` to show `RAMDisk` and an empty package list. Changes disappear on shutdown. QEMU exits with status 33 for a successful halt through the debug exit device. The verification script itself returns 0 on success.
+Without an IOMMU, `system status` reports `iommu disabled` and `volume_backend` reports `RAMDisk`. Changes disappear on shutdown. QEMU exits with status 33 for a normal halt through the debug exit device. The verification script returns 0 on success.
 
-> [!NOTE]
-> This example intentionally omits an IOMMU. Check the early kernel event for `active=0 kind=none`. The console can incorrectly print `iommu active`. See [known issues](release-status.md#known-issues).
+## Release builds
+
+Use the single-file .NET 11 script [release.cs](../scripts/release.cs) on a trusted Linux host to generate external keys, build version-stamped release ISOs and OTA `.bpkg` bundles, verify checksums, tag and publish. Keep private keys strictly outside the repository.
+
+| Goal | Command |
+| --- | --- |
+| Generate external release keys and public anchors once | `dotnet run scripts/release.cs -- keygen --keys-dir <external-keys-dir>` |
+| Verify and build signed release ISOs, OTA bundles and `SHA256SUMS` | `dotnet run scripts/release.cs -- build --version <ver> --keys-dir <external-keys-dir> --out-dir <external-out-dir>` |
+| Reproduce unsigned Base OS hashes using public anchors only | `dotnet run scripts/release.cs -- unsigned --version <ver> --anchors-dir <public-anchors-dir> --out-dir <external-out-dir>` |
+| Create and push a release tag | `dotnet run scripts/release.cs -- tag --version <ver> --sign --push` |
+| Verify `SHA256SUMS` and publish a GitHub Release | `dotnet run scripts/release.cs -- publish --version <ver> --release-dir <external-out-dir>/release-v<ver>` |
+
+UEFI Secure Boot is optional. Public enrollment certificates and `.auth` files are bundled in `basalt-v<ver>-secboot.zip` for users who choose to enroll them.
 
 ## Focused checks
 
