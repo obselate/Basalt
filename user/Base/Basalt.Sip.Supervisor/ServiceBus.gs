@@ -2709,7 +2709,15 @@ public shared class ServiceBus {
         }
 
         var hdrMapped uint64 = 0UL
-        if !isBootCfg && SipAbi.VmoMap(0UL, srcVmo, DirListScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out hdrMapped) == 0L {
+        if !isBootCfg && SipAbi.VmoMap(
+            0UL,
+            srcVmo,
+            DirListScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtRead,
+            out hdrMapped
+        ) == 0L {
             let peOff = uint64(SipAbi.ReadU32(DirListScratchBase + 0x3CUL))
             if peOff >= 0x40UL && peOff + 6UL <= 4096UL {
                 let machine = SipAbi.ReadU16(DirListScratchBase + peOff + 4UL)
@@ -3264,9 +3272,8 @@ public shared class ServiceBus {
 
     /// Returns whether Supervisor's CSPRNG was initialized from validated hardware entropy.
     /// @returns True when hardware entropy is available.
-    public func IsEntropyReady() bool {
-        return _entropyReady && HardwareCsprng.IsSeeded && HardwareCsprng.EntropyFlags != 0U
-    }
+    public func IsEntropyReady() bool ->
+    _entropyReady && HardwareCsprng.IsSeeded && HardwareCsprng.EntropyFlags != 0U
 
     /// Returns a bitmask of live hardware subsystem probes (bit 0=NVMe, 1=AHCI, 2=xHCI, 3=NET, 4=GOP, 5=SecBoot, 6=ReadOnlyCompat).
     /// @returns Packed hardware compatibility status bitmask.

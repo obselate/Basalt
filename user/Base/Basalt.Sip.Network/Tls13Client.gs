@@ -1177,9 +1177,8 @@ public shared class Tls13Client {
     /// @param domainTag 64-bit domain separation constant.
     /// @param out32 32-byte output array.
     /// @returns True when 32 random bytes were generated from seeded hardware entropy.
-    private func GenerateEntropy32(domainTag uint64, out32[]uint8) bool {
-        return HardwareCsprng.TryFillBytes32(domainTag, out32)
-    }
+    private func GenerateEntropy32(domainTag uint64, out32[]uint8) bool ->
+    HardwareCsprng.TryFillBytes32(domainTag, out32)
 
     /// Reads a 24-bit big-endian integer from mapped memory at <paramref name="addr"/>.
     /// @param addr Source virtual address.

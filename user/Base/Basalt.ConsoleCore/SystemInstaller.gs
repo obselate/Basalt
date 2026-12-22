@@ -624,7 +624,12 @@ public shared class InstallCommandHandler {
         let cfgPathBuf = [16]uint8{}
         var cfgPathLen int32 = 0
         TextBuf.AppendLiteral(cfgPathBuf, ref cfgPathLen, 16, "esp/BOOT.CFG")
-        let cfgIdx = BpkgArchiveAndManifest.FindEntryByPath(OtaBundleMapBase, _otaParsed.FileCount, cfgPathBuf, cfgPathLen)
+        let cfgIdx = BpkgArchiveAndManifest.FindEntryByPath(
+            OtaBundleMapBase,
+            _otaParsed.FileCount,
+            cfgPathBuf,
+            cfgPathLen
+        )
         if ok && cfgIdx >= 0 {
             let cfgRec = OtaBundleMapBase + BpkgProtocol.HeaderBytes + (uint64(cfgIdx) * BpkgProtocol.DirEntryBytes)
             let cfgOff = SipAbi.ReadU64(cfgRec + 0x00UL)
