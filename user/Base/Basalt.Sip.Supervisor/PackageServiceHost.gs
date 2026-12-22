@@ -3416,13 +3416,7 @@ public shared class PackageServiceHost {
             BpkgProtocol.WriteU64Le(seedInput, 16, legacySeed + 0x9E3779B97F4A7C15UL)
             BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534138UL)
             Shake256AndCrypto.Shake256Once(seedInput, 0, 32, candidate, 0, BpkgProtocol.LocalDevSeedBytes)
-            if Shake256AndCrypto.ConstantTimeEquals(
-                seed,
-                0,
-                candidate,
-                0,
-                BpkgProtocol.LocalDevSeedBytes
-            ) {
+            if Shake256AndCrypto.ConstantTimeEquals(seed, 0, candidate, 0, BpkgProtocol.LocalDevSeedBytes) {
                 matched = true
             }
             k = k + 1
