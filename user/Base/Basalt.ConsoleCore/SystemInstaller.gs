@@ -883,7 +883,17 @@ public shared class InstallCommandHandler {
         var tpIno uint32 = 0U
         var leafOff int32 = 0
         var leafLen int32 = 0
-        if !exec.ResolvePathUtf8(tPath, 0, tpLen, out tpIno, out tIno, out tKind, out tBytes, out leafOff, out leafLen) ||
+        if !exec.ResolvePathUtf8(
+            tPath,
+            0,
+            tpLen,
+            out tpIno,
+            out tIno,
+            out tKind,
+            out tBytes,
+            out leafOff,
+            out leafLen
+        ) ||
             tIno == 0U {
             return false
         }
