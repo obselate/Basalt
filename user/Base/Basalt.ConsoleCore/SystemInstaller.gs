@@ -874,7 +874,7 @@ public shared class InstallCommandHandler {
         let fName = [16]uint8{}
         var fLen int32 = 0
         TextBuf.AppendLiteral(fName, ref fLen, 16, "ota.stamp")
-        var ok = exec.WriteExistingVmoUtf8(keysIno, tmpName, 0, tLen, vmo, 8UL)
+        let ok = exec.WriteExistingVmoUtf8(keysIno, tmpName, 0, tLen, vmo, 8UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         if !ok {
             return false

@@ -2589,7 +2589,7 @@ public shared class PackageServiceHost {
             _parsed.Publisher,
             _parsed.PublisherLen
         )
-        var txWriteOk = WritePkgTxJournal(svcRoot, txBuf)
+        let txWriteOk = WritePkgTxJournal(svcRoot, txBuf)
         SipHeap.Release(txBuf)
         if !txWriteOk {
             CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags)
