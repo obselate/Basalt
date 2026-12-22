@@ -144,6 +144,9 @@ namespace Basalt.Sip.Common
         /// <summary>GPU.VK RPC opcode returning current VSync sequence and next vblank TSC, or parking until a target sequence presents.</summary>
         public const uint VkOpWaitVSync = 14U;
 
+        /// <summary>GPU.VK RPC opcode unmapping and closing a registered command buffer VMO slot.</summary>
+        public const uint VkOpUnregisterCommandVmo = 15U;
+
         /// <summary>Controlled fault-injection opcode triggering deterministic GPUDRV.EXE crash for supervised VT-d respawn verification.</summary>
         public const uint VkOpInjectCrashForTest = 255U;
 
@@ -152,6 +155,9 @@ namespace Basalt.Sip.Common
 
         /// <summary>UI.COMP RPC opcode attaching a client swapchain surface VMO grant to an existing window.</summary>
         public const uint CompOpAttachSwapchainVmo = 2U;
+
+        /// <summary>`CompOpAttachSwapchainVmo` flag requesting `UI.COMP` to allocate the root swapchain VMO and return a derived RW client grant.</summary>
+        public const uint AttachFlagServerAlloc = 1U;
 
         /// <summary>UI.COMP RPC opcode compositing all active windows and presenting the next double-buffered desktop frame.</summary>
         public const uint CompOpPresentWindow = 3U;

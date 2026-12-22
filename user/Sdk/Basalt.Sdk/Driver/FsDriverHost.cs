@@ -150,7 +150,7 @@ namespace Basalt.Sdk.Driver
                     st = _backend.LookupPath((uint)request.Arg0, new ReadOnlySpan<byte>(pPath, len), out stat);
                 }
                 return st == SipServiceProtocol.RpcOk
-                    ? new RpcReply(SipServiceProtocol.RpcOk, stat.Inode, stat.Kind, stat.Length, stat.ParentInode)
+                    ? new RpcReply(SipServiceProtocol.RpcOk, stat.Inode, stat.ParentInode, stat.Kind, stat.Length)
                     : new RpcReply(st, 0UL, 0UL, 0UL, 0UL);
             }
             if (request.OpCode == SipServiceProtocol.FsOpStatEntry)

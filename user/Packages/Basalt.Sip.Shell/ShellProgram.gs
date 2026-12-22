@@ -1,6 +1,7 @@
 package Basalt.Sip.Shell
 
 import Basalt.Sdk
+import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
@@ -21,6 +22,8 @@ public class ShellServiceHandler : IServiceRequestHandler, IServiceLifecycleHand
     public func HandleRequest(request ServiceRequest) RpcReply {
         let op = request.OpCode
         let a0 = request.Arg0
+        let isPrivOrShell = request.IsPrivilegedCaller ||
+            ((request.CallerCapabilities & PackageCapability.SysShell) != PackageCapability.None)
         var status int32 = SipServiceProtocol.RpcOk
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
@@ -33,17 +36,29 @@ public class ShellServiceHandler : IServiceRequestHandler, IServiceLifecycleHand
             r2 = (uint64(DesktopSession.FocusedWinId) << 32) | uint64(DesktopSession.UiScale)
             r3 = DesktopSession.LastFrameUs
         } else if op == VulkanCapsuleProtocol.ShellOpSetTheme {
-            status = DesktopSession.SetTheme(uint32(a0 & 0xFFFFFFFFUL))
-            r0 = uint64(DesktopSession.ActiveTheme)
-        } else if op == VulkanCapsuleProtocol.ShellOpToggleWindow {
-            status = DesktopSession.ToggleWindow(uint32(a0 & 0xFFFFFFFFUL))
-            r0 = uint64(DesktopSession.OpenWindowMask())
-        } else if op == VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 {
-            let activeHost BasaltServiceHost? = Host
-            if activeHost == nil {
-                status = SipServiceProtocol.RpcErrPeerClosed
+            if !isPrivOrShell {
+                status = SipServiceProtocol.RpcErrDenied
             } else {
-                status = DesktopSession.VerifyDesktopV1(activeHost, out r0)
+                status = DesktopSession.SetTheme(uint32(a0 & 0xFFFFFFFFUL))
+                r0 = uint64(DesktopSession.ActiveTheme)
+            }
+        } else if op == VulkanCapsuleProtocol.ShellOpToggleWindow {
+            if !isPrivOrShell {
+                status = SipServiceProtocol.RpcErrDenied
+            } else {
+                status = DesktopSession.ToggleWindow(uint32(a0 & 0xFFFFFFFFUL))
+                r0 = uint64(DesktopSession.OpenWindowMask())
+            }
+        } else if op == VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 {
+            if !isPrivOrShell {
+                status = SipServiceProtocol.RpcErrDenied
+            } else {
+                let activeHost BasaltServiceHost? = Host
+                if activeHost == nil {
+                    status = SipServiceProtocol.RpcErrPeerClosed
+                } else {
+                    status = DesktopSession.VerifyDesktopV1(activeHost, out r0)
+                }
             }
         } else {
             status = SipServiceProtocol.RpcErrInvalid

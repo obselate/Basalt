@@ -91,7 +91,7 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
         let n0 = request.Name0
         let n1 = request.Name1
         let isPrivOrShell = request.IsPrivilegedCaller ||
-            ((request.CallerCapabilities & PackageCapability.UsbHid) != PackageCapability.None)
+            ((request.CallerCapabilities & PackageCapability.SysShell) != PackageCapability.None)
         let ownerScope = if isPrivOrShell {
             -1
         } else {
@@ -116,21 +116,38 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
                 let h = uint32(a1 >> 32)
                 let zOrder = uint32(a2 & 0xFFFFFFFFUL)
                 var winId uint32 = 0U
-                status = CompositorScene.CreateWindow(slot, x, y, w, h, zOrder, fl, n0, n1, out winId)
+                status = CompositorScene.CreateWindow(slot, isPrivOrShell, x, y, w, h, zOrder, fl, n0, n1, out winId)
                 r0 = uint64(winId)
             }
         } else if op == VulkanCapsuleProtocol.CompOpAttachSwapchainVmo {
-            var surfVmo uint64 = 0UL
-            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out surfVmo) {
-                status = SipServiceProtocol.RpcErrInvalid
+            let winId = uint32(a0 & 0xFFFFFFFFUL)
+            let stride = uint32(a1 & 0xFFFFFFFFUL)
+            let newW = uint32(a3 & 0xFFFFFFFFUL)
+            let newH = uint32(a3 >> 32)
+            if (fl & VulkanCapsuleProtocol.AttachFlagServerAlloc) != 0U {
+                var clientGrant uint64 = 0UL
+                status = CompositorScene.AttachServerAllocatedSwapchain(
+                    slot,
+                    winId,
+                    stride,
+                    a2,
+                    newW,
+                    newH,
+                    out clientGrant
+                )
+                if status == SipServiceProtocol.RpcOk && !SipServiceProtocol.SendHandleBlocking(ep, clientGrant) {
+                    let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+                    status = SipServiceProtocol.RpcErrPeerClosed
+                }
             } else {
-                let winId = uint32(a0 & 0xFFFFFFFFUL)
-                let stride = uint32(a1 & 0xFFFFFFFFUL)
-                let newW = uint32(a3 & 0xFFFFFFFFUL)
-                let newH = uint32(a3 >> 32)
-                status = CompositorScene.AttachSwapchainVmo(slot, winId, surfVmo, stride, a2, newW, newH)
-                if status != SipServiceProtocol.RpcOk {
-                    let _ = SipAbi.CapRevoke(surfVmo, 1UL)
+                var surfVmo uint64 = 0UL
+                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out surfVmo) {
+                    status = SipServiceProtocol.RpcErrInvalid
+                } else {
+                    status = CompositorScene.AttachSwapchainVmo(slot, winId, surfVmo, stride, a2, newW, newH)
+                    if status != SipServiceProtocol.RpcOk {
+                        let _ = SipAbi.CapRevoke(surfVmo, 1UL)
+                    }
                 }
             }
         } else if op == VulkanCapsuleProtocol.CompOpPresentWindow {
@@ -273,11 +290,11 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
         } else if op == VulkanCapsuleProtocol.CompOpSetWindowState {
             let winId = uint32(a0 & 0xFFFFFFFFUL)
             let action = uint32(a1 & 0xFFFFFFFFUL)
-            if winId == 0U || winId > uint32(CompositorScene.MaxWindows) {
+            if winId == 0U {
                 status = SipServiceProtocol.RpcErrInvalid
             } else {
-                let targetSlot = int32(winId - 1U)
-                if !CompositorScene.IsWindowActive(targetSlot) {
+                let targetSlot = CompositorScene.FindWindowSlot(winId)
+                if targetSlot < 0 {
                     status = SipServiceProtocol.RpcErrNotFound
                 } else if ownerScope >= 0 && CompositorScene.GetWindowOwner(targetSlot) != ownerScope {
                     status = SipServiceProtocol.RpcErrDenied
@@ -305,11 +322,11 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
             } else {
                 let winId = uint32(a0 & 0xFFFFFFFFUL)
                 let wsId = uint32(a1 & 0xFFFFFFFFUL)
-                if winId == 0U || winId > uint32(CompositorScene.MaxWindows) {
+                if winId == 0U {
                     status = SipServiceProtocol.RpcErrInvalid
                 } else {
-                    let targetSlot = int32(winId - 1U)
-                    if !CompositorScene.IsWindowActive(targetSlot) {
+                    let targetSlot = CompositorScene.FindWindowSlot(winId)
+                    if targetSlot < 0 {
                         status = SipServiceProtocol.RpcErrNotFound
                     } else {
                         status = CompositorWorkspaceManager.MoveWindowToWorkspace(targetSlot, wsId)
@@ -352,21 +369,41 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
             }
         } else if op == VulkanCapsuleProtocol.CompOpSetWindowRelation {
             let winId = uint32(a0 & 0xFFFFFFFFUL)
-            if winId == 0U || winId > uint32(CompositorScene.MaxWindows) {
+            if winId == 0U {
                 status = SipServiceProtocol.RpcErrInvalid
             } else {
-                let targetSlot = int32(winId - 1U)
-                if !CompositorScene.IsWindowActive(targetSlot) {
+                let targetSlot = CompositorScene.FindWindowSlot(winId)
+                if targetSlot < 0 {
                     status = SipServiceProtocol.RpcErrNotFound
                 } else if ownerScope >= 0 && CompositorScene.GetWindowOwner(targetSlot) != ownerScope {
                     status = SipServiceProtocol.RpcErrDenied
                 } else if fl == VulkanCapsuleProtocol.WindowRelationOpSet {
                     let parentId = uint32(a1 & 0xFFFFFFFFUL)
                     let isModal = (a1 >> 32) != 0UL
-                    CompositorWorkspaceManager.SetRelation(targetSlot, parentId, a2)
-                    CompositorScene.SetWindowFlagBitInternal(targetSlot, VulkanCapsuleProtocol.WindowFlagModal, isModal)
-                    CompositorScene.RebuildZOrderPublic()
-                    CompositorScene.MarkWindowDirtyPublic(targetSlot)
+                    var parentOk = true
+                    if parentId != 0U {
+                        let parentSlot = CompositorScene.FindWindowSlot(parentId)
+                        if parentSlot < 0 {
+                            status = SipServiceProtocol.RpcErrNotFound
+                            parentOk = false
+                        } else if parentSlot == targetSlot {
+                            status = SipServiceProtocol.RpcErrInvalid
+                            parentOk = false
+                        } else if ownerScope >= 0 && CompositorScene.GetWindowOwner(parentSlot) != ownerScope {
+                            status = SipServiceProtocol.RpcErrDenied
+                            parentOk = false
+                        }
+                    }
+                    if parentOk {
+                        CompositorWorkspaceManager.SetRelation(targetSlot, parentId, a2)
+                        CompositorScene.SetWindowFlagBitInternal(
+                            targetSlot,
+                            VulkanCapsuleProtocol.WindowFlagModal,
+                            isModal
+                        )
+                        CompositorScene.RebuildZOrderPublic()
+                        CompositorScene.MarkWindowDirtyPublic(targetSlot)
+                    }
                 } else if fl == VulkanCapsuleProtocol.WindowRelationOpSharedRect {
                     let sx = uint32(a1 & 0xFFFFUL)
                     let sy = uint32((a1 >> 16) & 0xFFFFUL)

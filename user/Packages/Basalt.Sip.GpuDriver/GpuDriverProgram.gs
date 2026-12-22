@@ -8,7 +8,13 @@ import System.Runtime.InteropServices
 
 /// Request and lifecycle handler serving GPU.VK client RPCs over <see cref="BasaltServiceHost"/> and Ring-0 Call 9 Event Ports.
 public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycleHandler {
-    /// Initial dynamically growable per-client command buffer table capacity.
+    /// Maximum concurrently registered Vulkan command buffer VMOs across all clients.
+    private const MaxCmdBuffers int32 = 128
+
+    /// Maximum concurrently registered command buffers permitted per client session.
+    private const MaxCmdBuffersPerClient int32 = 16
+
+    /// Initial dynamically growable per-client fallback command-buffer ID table capacity.
     private const InitialClientCapacity int32 = 16
 
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
@@ -50,17 +56,26 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// Active leased UEFI GOP WC framebuffer wrapper, or nil when absent.
     private var _gopFb GopFramebuffer? = nil
 
-    /// Current allocated capacity of per-client command buffer arrays.
+    /// Current allocated capacity of per-client fallback command-buffer ID array.
     private var _cmdCap int32 = 16
 
-    /// Per-client registered command buffer VMO grants.
-    private var _clientCmdVmo[]uint64 = [16]uint64{}
+    /// Per-client most recently registered one-based command buffer identifier for legacy `cmdBufId == 0` submits.
+    private var _clientLastCmdId[]uint32 = [16]uint32{}
 
-    /// Per-client mapped virtual base addresses allocated via <see cref="BasaltVaAllocator"/> for command buffer VMOs.
-    private var _clientCmdAddr[]uint64 = [16]uint64{}
+    /// Per-slot active flags for the global command buffer pool.
+    private var _cmdActive[]uint32 = [128]uint32{}
 
-    /// Per-client registered command buffer byte lengths.
-    private var _clientCmdBytes[]uint64 = [16]uint64{}
+    /// Per-slot owning client session index for the global command buffer pool.
+    private var _cmdOwner[]int32 = [128]int32{}
+
+    /// Per-slot registered command buffer VMO grants.
+    private var _cmdVmo[]uint64 = [128]uint64{}
+
+    /// Per-slot mapped virtual base addresses allocated via <see cref="BasaltVaAllocator"/> for command buffer VMOs.
+    private var _cmdAddr[]uint64 = [128]uint64{}
+
+    /// Per-slot registered command buffer byte lengths.
+    private var _cmdBytes[]uint64 = [128]uint64{}
 
     /// Per-timeline semaphore active flags.
     private var _tlActive[]uint32 = [256]uint32{}
@@ -101,6 +116,9 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// Deferred submit command byte length.
     private var _waitCmdLen[]uint64 = [64]uint64{}
 
+    /// Deferred submit explicit one-based command buffer identifier (0 uses client latest).
+    private var _waitCmdBufId[]uint32 = [64]uint32{}
+
     /// Deferred submit optional signal timeline identifier.
     private var _waitSigTlId[]uint32 = [64]uint32{}
 
@@ -112,6 +130,9 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
 
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL
+
+    /// Monotonic VSync sequence advancing on both scanout presents and timed idle vblank wakeups.
+    private var _vblankSeq uint64 = 0UL
 
     /// Calibrated platform TSC frequency in Hz used for VSync period math and bounded DMA timeouts.
     private var _tscHz uint64 = 2000000000UL
@@ -128,6 +149,12 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// Parked VSync waiter minimum target presentation sequence.
     private var _vsyncTargetSeq[]uint64 = [16]uint64{}
 
+    /// Parked VSync waiter estimated vblank fallback deadline TSC timestamp.
+    private var _vsyncDeadlineTsc[]uint64 = [16]uint64{}
+
+    /// Count of currently parked `VkOpWaitVSync` waiters.
+    private var _vsyncActiveCount int32 = 0
+
     /// Acquires UEFI GOP and PCIe Class 0x03 display devices via <paramref name="directory"/> and initializes GPU hardware backends.
     /// @param directory Connected Supervisor SUP.DIR service session.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
@@ -136,6 +163,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     public func InitializeHardware(directory ServiceSession?, tscHz uint64, out outErrCode uint64) bool {
         outErrCode = 0UL
         _presentedFrames = 0UL
+        _vblankSeq = 0UL
         _tscHz = if tscHz >= 1000000UL {
             tscHz
         } else {
@@ -344,7 +372,11 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         } else if op == VulkanCapsuleProtocol.VkOpUnregisterImageVmo {
             status = VulkanCommandProcessor.UnregisterImage(slot, uint32(a0 & 0xFFFFFFFFUL))
         } else if op == VulkanCapsuleProtocol.VkOpRegisterCommandVmo {
-            status = HandleRegisterCommandVmo(slot, ep, a0)
+            var cmdBufId uint32 = 0U
+            status = HandleRegisterCommandVmo(slot, ep, a0, out cmdBufId)
+            r0 = uint64(cmdBufId)
+        } else if op == VulkanCapsuleProtocol.VkOpUnregisterCommandVmo {
+            status = HandleUnregisterCommandVmo(slot, uint32(a0 & 0xFFFFFFFFUL))
         } else if op == VulkanCapsuleProtocol.VkOpCreateTimelineSemaphore {
             var tlId uint32 = 0U
             status = HandleCreateOrImportTimeline(slot, ep, a0, true, out tlId)
@@ -373,6 +405,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                 a1,
                 a2,
                 a3,
+                uint32(n0 & 0xFFFFFFFFUL),
                 out r0,
                 out r1,
                 out deferred
@@ -406,7 +439,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             r0 = (uint64(dispH) << 32) | uint64(dispW)
             r1 = (uint64(VirtioGpuDevice.RefreshMilliHz) << 32) |
             ((uint64(VirtioGpuDevice.DisplayCount & 0xFFFFU) << 16) | uint64(uiScale & 0xFFFFU))
-            r2 = _presentedFrames
+            r2 = _vblankSeq
             r3 = lastTsc
         } else if op == VulkanCapsuleProtocol.VkOpWaitVSync {
             var deferred = false
@@ -435,12 +468,44 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return RpcReply(status, r0, r1, r2, r3)
     }
 
-    /// Idle poll hook returning false so the GPU driver sleeps ticklessly on its Ring-0 Event Port.
+    /// Wakes parked `VkOpWaitVSync` waiters whose estimated vblank deadline has elapsed on an idle desktop.
     /// @param host Active service host instance.
-    /// @returns Always false.
+    /// @returns True when at least one VSync waiter was woken.
     public func OnPoll(host BasaltServiceHost) bool {
-        let _ = host
-        return false
+        if _vsyncActiveCount <= 0 {
+            if host.PollIntervalMs != 0UL {
+                host.PollIntervalMs = 0UL
+            }
+            return false
+        }
+        let nowTsc = SipAbi.ReadTsc()
+        let rate = VirtioGpuDevice.RefreshMilliHz
+        let nextVblank = ComputeNextVblankTsc(nowTsc, rate)
+        var woke = false
+        var i int32 = 0
+        while i < MaxVsyncWaiters {
+            if _vsyncActive[i] != 0U && nowTsc >= _vsyncDeadlineTsc[i] {
+                if _vsyncTargetSeq[i] > _vblankSeq {
+                    _vblankSeq = _vsyncTargetSeq[i]
+                }
+                let cSlot = _vsyncClientSlot[i]
+                let rId = _vsyncReqId[i]
+                _vsyncActive[i] = 0U
+                _vsyncActiveCount = _vsyncActiveCount - 1
+                let _ = host.TrySendReply(
+                    cSlot,
+                    rId,
+                    RpcReply(SipServiceProtocol.RpcOk, _vblankSeq, nowTsc, nextVblank, uint64(rate))
+                )
+                woke = true
+            }
+            i = i + 1
+        }
+        if _vsyncActiveCount <= 0 {
+            _vsyncActiveCount = 0
+            host.PollIntervalMs = 0UL
+        }
+        return woke
     }
 
     /// Reclaims all pending waiters, registered images, timeline semaphores, and command buffers belonging to disconnected client <paramref name="clientSlot"/>.
@@ -478,11 +543,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         HardwareShutDown = true
         CancelWaitersForClient(-1)
         CancelVsyncWaitersForClient(-1)
-        var i int32 = 0
-        while i < _cmdCap {
-            CloseClientCommandBuffer(i)
-            i = i + 1
-        }
+        CloseAllCommandBuffers(-1)
         VulkanCommandProcessor.UnregisterAllForSession(-1)
         CloseAllTimelines(-1)
         VendorPcieGpuDevice.ShutdownHardware()
@@ -588,7 +649,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return true
     }
 
-    /// Ensures the dynamically growable per-client command buffer tables can index <paramref name="slot"/>.
+    /// Ensures the dynamically growable per-client fallback command-buffer ID array can index <paramref name="slot"/>.
     /// @param slot Zero-based client session slot index.
     private func EnsureCmdCapacity(slot int32) void {
         if slot < _cmdCap {
@@ -598,46 +659,117 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         while nextCap <= slot {
             nextCap = nextCap * 2
         }
-        let nextVmo = [nextCap]uint64{}
-        let nextAddr = [nextCap]uint64{}
-        let nextBytes = [nextCap]uint64{}
+        let nextLast = [nextCap]uint32{}
         var i int32 = 0
         while i < _cmdCap {
-            nextVmo[i] = _clientCmdVmo[i]
-            nextAddr[i] = _clientCmdAddr[i]
-            nextBytes[i] = _clientCmdBytes[i]
+            nextLast[i] = _clientLastCmdId[i]
             i = i + 1
         }
-        _clientCmdVmo = nextVmo
-        _clientCmdAddr = nextAddr
-        _clientCmdBytes = nextBytes
+        _clientLastCmdId = nextLast
         _cmdCap = nextCap
     }
 
-    /// Unmaps, releases VA, and revokes any registered command buffer VMO owned by <paramref name="slot"/>.
-    /// @param slot Zero-based client session slot index.
-    private func CloseClientCommandBuffer(slot int32) void {
-        if slot < 0 || slot >= _cmdCap || _clientCmdVmo[slot] == 0UL {
-            return
+    /// Resolves an explicit one-based command buffer ID (or 0 for the client's most recently registered buffer) to a validated pool slot.
+    /// @param clientSlot Owning client session slot index.
+    /// @param cmdBufId One-based command buffer ID, or 0 for legacy default slot.
+    /// @returns Zero-based pool slot index (0..127), or -1 if invalid or not owned.
+    private func ResolveCommandBufferSlot(clientSlot int32, cmdBufId uint32) int32 {
+        var effId = cmdBufId
+        if effId == 0U {
+            if clientSlot < 0 || clientSlot >= _cmdCap {
+                return -1
+            }
+            effId = _clientLastCmdId[clientSlot]
         }
-        let addr = _clientCmdAddr[slot]
-        let bytes = _clientCmdBytes[slot]
-        if addr != 0UL && bytes > 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _clientCmdVmo[slot], addr, 0UL, bytes)
-            BasaltVaAllocator.Release(addr, bytes)
+        if effId == 0U || effId > uint32(MaxCmdBuffers) {
+            return -1
         }
-        let _ = SipAbi.CapRevoke(_clientCmdVmo[slot], 1UL)
-        _clientCmdVmo[slot] = 0UL
-        _clientCmdAddr[slot] = 0UL
-        _clientCmdBytes[slot] = 0UL
+        let idx = int32(effId - 1U)
+        if _cmdActive[idx] == 0U || _cmdOwner[idx] != clientSlot {
+            return -1
+        }
+        return idx
     }
 
-    /// Maps a per-session read-only Vulkan command buffer VMO grant (4 KB to 64 KB) using <see cref="BasaltVaAllocator"/>.
+    /// Validates that command buffer pool slot <paramref name="idx"/> still has a live VMO mapping before reading it.
+    /// @param idx Zero-based command buffer pool slot index.
+    /// @returns True when live and safe to read.
+    private func ValidateCmdBufLive(idx int32) bool {
+        if idx < 0 || idx >= MaxCmdBuffers || _cmdActive[idx] == 0U || _cmdVmo[idx] == 0UL || _cmdAddr[idx] == 0UL {
+            return false
+        }
+        if SipAbi.VmoProtect(0UL, _cmdVmo[idx], _cmdAddr[idx], 0UL, 4096UL, SipAbi.ProtRead) != 0L {
+            let _ = HandleUnregisterCommandVmo(-1, uint32(idx + 1))
+            return false
+        }
+        return true
+    }
+
+    /// Unmaps, releases VA, and revokes one command buffer pool slot owned by <paramref name="slot"/>.
+    /// @param slot Calling client session index, or -1 for forced teardown.
+    /// @param cmdBufId One-based command buffer identifier (1..128).
+    /// @returns RpcOk on success, or a negative RPC error code.
+    private func HandleUnregisterCommandVmo(slot int32, cmdBufId uint32) int32 {
+        if cmdBufId == 0U || cmdBufId > uint32(MaxCmdBuffers) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let idx = int32(cmdBufId - 1U)
+        if _cmdActive[idx] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let owner = _cmdOwner[idx]
+        if slot >= 0 && owner != slot {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let addr = _cmdAddr[idx]
+        let bytes = _cmdBytes[idx]
+        if _cmdVmo[idx] != 0UL {
+            if addr != 0UL && bytes > 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, _cmdVmo[idx], addr, 0UL, bytes)
+                BasaltVaAllocator.Release(addr, bytes)
+            }
+            let _ = SipAbi.CapRevoke(_cmdVmo[idx], 1UL)
+        }
+        _cmdActive[idx] = 0U
+        _cmdOwner[idx] = -1
+        _cmdVmo[idx] = 0UL
+        _cmdAddr[idx] = 0UL
+        _cmdBytes[idx] = 0UL
+        if owner >= 0 && owner < _cmdCap && _clientLastCmdId[owner] == cmdBufId {
+            _clientLastCmdId[owner] = 0U
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Releases every command buffer owned by <paramref name="slot"/>, or all slots when negative.
+    /// @param slot Target client session slot index, or -1 for full shutdown.
+    private func CloseAllCommandBuffers(slot int32) void {
+        var i int32 = 0
+        while i < MaxCmdBuffers {
+            if _cmdActive[i] != 0U && (slot < 0 || _cmdOwner[i] == slot) {
+                let _ = HandleUnregisterCommandVmo(-1, uint32(i + 1))
+            }
+            i = i + 1
+        }
+        if slot >= 0 && slot < _cmdCap {
+            _clientLastCmdId[slot] = 0U
+        }
+    }
+
+    /// Unmaps, releases VA, and revokes all registered command buffer VMOs owned by <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    private func CloseClientCommandBuffer(slot int32) void {
+        CloseAllCommandBuffers(slot)
+    }
+
+    /// Maps a read-only Vulkan command buffer VMO grant (4 KB to 64 KB) into the multi-buffer pool using <see cref="BasaltVaAllocator"/>.
     /// @param slot Zero-based client session index.
     /// @param ep Client channel endpoint receiving the VMO grant.
     /// @param byteLen Page-aligned byte length of the command buffer VMO.
+    /// @param outCmdBufId Receives the allocated one-based command buffer identifier (1..128).
     /// @returns RpcOk on success, or a negative RPC error code.
-    private func HandleRegisterCommandVmo(slot int32, ep uint64, byteLen uint64) int32 {
+    private func HandleRegisterCommandVmo(slot int32, ep uint64, byteLen uint64, out outCmdBufId uint32) int32 {
+        outCmdBufId = 0U
         var cmdVmo uint64 = 0UL
         if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out cmdVmo) {
             return SipServiceProtocol.RpcErrInvalid
@@ -646,8 +778,24 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
             return SipServiceProtocol.RpcErrInvalid
         }
+        var ownedCount int32 = 0
+        var freeIdx int32 = -1
+        var i int32 = 0
+        while i < MaxCmdBuffers {
+            if _cmdActive[i] == 0U {
+                if freeIdx < 0 {
+                    freeIdx = i
+                }
+            } else if _cmdOwner[i] == slot {
+                ownedCount = ownedCount + 1
+            }
+            i = i + 1
+        }
+        if freeIdx < 0 || ownedCount >= MaxCmdBuffersPerClient {
+            let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
         EnsureCmdCapacity(slot)
-        CloseClientCommandBuffer(slot)
 
         let mapAddr = BasaltVaAllocator.Allocate(byteLen)
         if mapAddr == 0UL {
@@ -660,9 +808,13 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
-        _clientCmdVmo[slot] = cmdVmo
-        _clientCmdAddr[slot] = mapAddr
-        _clientCmdBytes[slot] = byteLen
+        _cmdActive[freeIdx] = 1U
+        _cmdOwner[freeIdx] = slot
+        _cmdVmo[freeIdx] = cmdVmo
+        _cmdAddr[freeIdx] = mapAddr
+        _cmdBytes[freeIdx] = byteLen
+        outCmdBufId = uint32(freeIdx + 1)
+        _clientLastCmdId[slot] = outCmdBufId
         return SipServiceProtocol.RpcOk
     }
 
@@ -853,6 +1005,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// @param waitAndSignalIds Low 32 bits wait timeline ID, high 32 bits signal timeline ID.
     /// @param waitValue Minimum counter value required on the wait timeline semaphore.
     /// @param signalValue New monotonic counter value written to the signal timeline semaphore.
+    /// @param cmdBufId Optional explicit one-based command buffer ID (0 selects client's latest registered buffer).
     /// @param outCmdCount Receives the number of executed Vulkan commands on immediate execution.
     /// @param outTargetHash Receives the 64-bit FNV-1a digest of the rendered target image, or 0 when skipped.
     /// @param outDeferred Receives true when parked awaiting <paramref name="waitValue"/>.
@@ -865,6 +1018,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         waitAndSignalIds uint64,
         waitValue uint64,
         signalValue uint64,
+        cmdBufId uint32,
         out outCmdCount uint64,
         out outTargetHash uint64,
         out outDeferred bool
@@ -872,13 +1026,14 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         outCmdCount = 0UL
         outTargetHash = 0UL
         outDeferred = false
-        if slot < 0 || slot >= _cmdCap || _clientCmdVmo[slot] == 0UL || _clientCmdAddr[slot] == 0UL {
+        let cmdSlot = ResolveCommandBufferSlot(slot, cmdBufId)
+        if cmdSlot < 0 {
             return SipServiceProtocol.RpcErrInvalid
         }
 
         let cmdOff = offsetAndLen & 0xFFFFFFFFUL
         let cmdLen = offsetAndLen >> 32
-        if cmdLen == 0UL || cmdOff > _clientCmdBytes[slot] || cmdLen > (_clientCmdBytes[slot] - cmdOff) {
+        if cmdLen == 0UL || cmdOff > _cmdBytes[cmdSlot] || cmdLen > (_cmdBytes[cmdSlot] - cmdOff) {
             return SipServiceProtocol.RpcErrInvalid
         }
 
@@ -907,6 +1062,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                 _waitSubmitFlags[wIdx] = submitFlags
                 _waitCmdOff[wIdx] = cmdOff
                 _waitCmdLen[wIdx] = cmdLen
+                _waitCmdBufId[wIdx] = uint32(cmdSlot + 1)
                 _waitSigTlId[wIdx] = sigTlId
                 _waitSigVal[wIdx] = signalValue
                 outDeferred = true
@@ -914,7 +1070,10 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             }
         }
 
-        let cmdAddr = _clientCmdAddr[slot] + cmdOff
+        if !ValidateCmdBufLive(cmdSlot) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let cmdAddr = _cmdAddr[cmdSlot] + cmdOff
         let computeHash = (submitFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
         let execSt = VulkanCommandProcessor.ExecuteCommandStream(
             slot,
@@ -972,7 +1131,8 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         let imgSlot = int32(imgId - 1U)
         if VulkanCommandProcessor.Active[imgSlot] == 0U ||
             VulkanCommandProcessor.OwnerSession[imgSlot] != slot ||
-            VulkanCommandProcessor.ImageFormat[imgSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
+            VulkanCommandProcessor.ImageFormat[imgSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm ||
+            !VulkanCommandProcessor.IsImageLive(imgSlot) {
             return SipServiceProtocol.RpcErrDenied
         }
 
@@ -1038,6 +1198,9 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(srcVaddr, hashBytes)
         }
         _presentedFrames = _presentedFrames + 1UL
+        if _presentedFrames > _vblankSeq {
+            _vblankSeq = _presentedFrames
+        }
         WakeVsyncWaiters()
 
         if sigTlId != 0U {
@@ -1078,9 +1241,22 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
 
     /// Reads the current 64-bit monotonic value published at offset 0 of timeline <paramref name="tlId"/>.
     /// @param tlId One-based active timeline semaphore identifier.
-    /// @returns Current 64-bit timeline counter value.
+    /// @returns Current 64-bit timeline counter value, or 0 if revoked.
     private func ReadTimelineValue(tlId uint32) uint64 {
-        let mapAddr = _tlAddr[int32(tlId - 1U)]
+        let idx = int32(tlId - 1U)
+        let mapAddr = _tlAddr[idx]
+        if mapAddr == 0UL || _tlVmo[idx] == 0UL {
+            return 0UL
+        }
+        let prot = if _tlWritable[idx] != 0U {
+            SipAbi.ProtReadWrite
+        } else {
+            SipAbi.ProtRead
+        }
+        if SipAbi.VmoProtect(0UL, _tlVmo[idx], mapAddr, 0UL, 4096UL, prot) != 0L {
+            let _ = HandleDestroyTimeline(-1, tlId)
+            return 0UL
+        }
         SipAbi.MemoryFence()
         return SipAbi.ReadU64(mapAddr + 0x00UL)
     }
@@ -1091,7 +1267,11 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     private func AdvanceTimeline(tlId uint32, newValue uint64) void {
         let idx = int32(tlId - 1U)
         let mapAddr = _tlAddr[idx]
-        if mapAddr == 0UL || _tlWritable[idx] == 0U {
+        if mapAddr == 0UL || _tlVmo[idx] == 0UL || _tlWritable[idx] == 0U {
+            return
+        }
+        if SipAbi.VmoProtect(0UL, _tlVmo[idx], mapAddr, 0UL, 4096UL, SipAbi.ProtReadWrite) != 0L {
+            let _ = HandleDestroyTimeline(-1, tlId)
             return
         }
         SipAbi.MemoryFence()
@@ -1153,6 +1333,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                     let sFlags = _waitSubmitFlags[i]
                     let cmdOff = _waitCmdOff[i]
                     let cmdLen = _waitCmdLen[i]
+                    let cmdBufId = _waitCmdBufId[i]
                     let sigTlId = _waitSigTlId[i]
                     let sigVal = _waitSigVal[i]
                     _waitKind[i] = WaitKindEmpty
@@ -1164,25 +1345,25 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                         var execCmds uint64 = 0UL
                         var targetHash uint64 = 0UL
                         var st int32 = SipServiceProtocol.RpcErrInvalid
-                        if cSlot >= 0 &&
-                            cSlot < _cmdCap &&
-                            _clientCmdVmo[cSlot] != 0UL &&
-                            _clientCmdAddr[cSlot] != 0UL &&
-                            cmdOff <= _clientCmdBytes[cSlot] &&
-                            cmdLen <= (_clientCmdBytes[cSlot] - cmdOff) {
-                            let computeHash = (sFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
-                            st = VulkanCommandProcessor.ExecuteCommandStream(
-                                cSlot,
-                                _clientCmdAddr[cSlot] + cmdOff,
-                                cmdLen,
-                                computeHash,
-                                out execCmds,
-                                out targetHash
-                            )
-                            if st == SipServiceProtocol.RpcOk &&
-                                sigTlId != 0U &&
-                                ValidateTimelineWritable(cSlot, sigTlId) {
-                                AdvanceTimeline(sigTlId, sigVal)
+                        let cmdSlot = ResolveCommandBufferSlot(cSlot, cmdBufId)
+                        if cmdSlot >= 0 && cmdOff <= _cmdBytes[cmdSlot] && cmdLen <= (_cmdBytes[cmdSlot] - cmdOff) {
+                            if !ValidateCmdBufLive(cmdSlot) {
+                                st = SipServiceProtocol.RpcErrDenied
+                            } else {
+                                let computeHash = (sFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
+                                st = VulkanCommandProcessor.ExecuteCommandStream(
+                                    cSlot,
+                                    _cmdAddr[cmdSlot] + cmdOff,
+                                    cmdLen,
+                                    computeHash,
+                                    out execCmds,
+                                    out targetHash
+                                )
+                                if st == SipServiceProtocol.RpcOk &&
+                                    sigTlId != 0U &&
+                                    ValidateTimelineWritable(cSlot, sigTlId) {
+                                    AdvanceTimeline(sigTlId, sigVal)
+                                }
                             }
                         }
                         let _ = host.TrySendReply(cSlot, rId, RpcReply(st, execCmds, targetHash, 0UL, 0UL))
@@ -1247,18 +1428,30 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         out outRefreshMilliHz uint64,
         out outDeferred bool
     ) int32 {
-        outSeq = _presentedFrames
+        outSeq = _vblankSeq
         let nowTsc = SipAbi.ReadTsc()
         let rate = VirtioGpuDevice.RefreshMilliHz
         outNowTsc = nowTsc
         outNextVblank = ComputeNextVblankTsc(nowTsc, rate)
         outRefreshMilliHz = uint64(rate)
         outDeferred = false
-        if minSeq == 0UL || minSeq <= _presentedFrames {
+        if minSeq == 0UL || minSeq <= _vblankSeq {
             return SipServiceProtocol.RpcOk
         }
         if _host == nil {
             return SipServiceProtocol.RpcErrInvalid
+        }
+        let rateEff = if rate > 0U {
+            uint64(rate)
+        } else {
+            60000UL
+        }
+        let period = (_tscHz * 1000UL) / rateEff
+        let delta = minSeq - _vblankSeq
+        let clampedPeriods = if delta > 60UL {
+            60UL
+        } else {
+            delta
         }
         var i int32 = 0
         while i < MaxVsyncWaiters {
@@ -1267,6 +1460,11 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                 _vsyncClientSlot[i] = slot
                 _vsyncReqId[i] = reqId
                 _vsyncTargetSeq[i] = minSeq
+                _vsyncDeadlineTsc[i] = outNextVblank + ((clampedPeriods - 1UL) * period)
+                _vsyncActiveCount = _vsyncActiveCount + 1
+                if let host = _host {
+                    host.PollIntervalMs = 8UL
+                }
                 outDeferred = true
                 return SipServiceProtocol.RpcOk
             }
@@ -1275,7 +1473,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return SipServiceProtocol.RpcErrNoSpace
     }
 
-    /// Wakes all parked `VkOpWaitVSync` waiters satisfied by <see cref="_presentedFrames"/>.
+    /// Wakes all parked `VkOpWaitVSync` waiters satisfied by <see cref="_vblankSeq"/>.
     private func WakeVsyncWaiters() void {
         if let host = _host {
             let nowTsc = SipAbi.ReadTsc()
@@ -1283,17 +1481,22 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             let nextVblank = ComputeNextVblankTsc(nowTsc, rate)
             var i int32 = 0
             while i < MaxVsyncWaiters {
-                if _vsyncActive[i] != 0U && _presentedFrames >= _vsyncTargetSeq[i] {
+                if _vsyncActive[i] != 0U && _vblankSeq >= _vsyncTargetSeq[i] {
                     let cSlot = _vsyncClientSlot[i]
                     let rId = _vsyncReqId[i]
                     _vsyncActive[i] = 0U
+                    _vsyncActiveCount = _vsyncActiveCount - 1
                     let _ = host.TrySendReply(
                         cSlot,
                         rId,
-                        RpcReply(SipServiceProtocol.RpcOk, _presentedFrames, nowTsc, nextVblank, uint64(rate))
+                        RpcReply(SipServiceProtocol.RpcOk, _vblankSeq, nowTsc, nextVblank, uint64(rate))
                     )
                 }
                 i = i + 1
+            }
+            if _vsyncActiveCount <= 0 {
+                _vsyncActiveCount = 0
+                host.PollIntervalMs = 0UL
             }
         }
     }
@@ -1305,8 +1508,15 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         while i < MaxVsyncWaiters {
             if _vsyncActive[i] != 0U && (clientSlot < 0 || _vsyncClientSlot[i] == clientSlot) {
                 _vsyncActive[i] = 0U
+                _vsyncActiveCount = _vsyncActiveCount - 1
             }
             i = i + 1
+        }
+        if _vsyncActiveCount <= 0 {
+            _vsyncActiveCount = 0
+            if let host = _host {
+                host.PollIntervalMs = 0UL
+            }
         }
     }
 

@@ -265,6 +265,10 @@ public shared class ServiceBus {
     /// Mapped readable virtual address of BasaltBootPlatformExt forwarded to FS.EXE and queried via system status.
     private var _platformExtVaddr uint64 = 0UL
 
+    /// Returns the mapped readable virtual address of the 128-byte BasaltBootPlatformExt trailer, or 0 if unavailable.
+    /// @returns Mapped virtual address of BasaltBootPlatformExt.
+    public func GetPlatformExtVaddr() uint64 -> _platformExtVaddr
+
     /// Calibrated hardware cycle frequency in Hertz captured from BasaltBootInfo.
     private var _tscHz uint64 = 2000000000UL
 

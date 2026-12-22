@@ -126,11 +126,7 @@ public shared class CompositorInputRouter {
             _altTabActive = false
             let wasCaptured = CompositorScene.ReleasePointerCapture()
             let curFocusedId = CompositorScene.FocusedWindowId
-            let curFocusedSlot = if curFocusedId > 0U && curFocusedId <= uint32(CompositorScene.MaxWindows) {
-                int32(curFocusedId - 1U)
-            } else {
-                -1
-            }
+            let curFocusedSlot = CompositorScene.FindWindowSlot(curFocusedId)
             var wasFullscreen = false
             var isStalled = false
             if curFocusedSlot >= 0 {
@@ -218,11 +214,7 @@ public shared class CompositorInputRouter {
         }
 
         let focusedId = CompositorScene.FocusedWindowId
-        let focusedSlot = if focusedId > 0U && focusedId <= uint32(CompositorScene.MaxWindows) {
-            int32(focusedId - 1U)
-        } else {
-            -1
-        }
+        let focusedSlot = CompositorScene.FindWindowSlot(focusedId)
 
         if keyCode == 0x1BU {
             if CompositorLayoutEngine.CancelActiveDrag() {

@@ -33,6 +33,18 @@ namespace Basalt.Sip.Common
         /// <summary>Byte offset of the calibrated 64-bit hardware cycle frequency in Hertz stamped by Supervisor.</summary>
         public const ulong OffTscHz = 0x28UL;
 
+        /// <summary>Byte offset of the initial Unix UTC epoch seconds stamped by Supervisor at app launch.</summary>
+        public const ulong OffBootUtcSec = 0x30UL;
+
+        /// <summary>Byte offset of the monotonic TSC timestamp paired with <see cref="OffBootUtcSec"/>.</summary>
+        public const ulong OffBootUtcTsc = 0x38UL;
+
+        /// <summary>Byte offset of the UTC wall-clock source flags bitmask stamped by Supervisor.</summary>
+        public const ulong OffUtcFlags = 0x40UL;
+
+        /// <summary>Byte offset of the 128-byte BasaltBootPlatformExt entropy and CPU-feature block stamped by Supervisor.</summary>
+        public const ulong OffPlatformExt = 0x80UL;
+
         /// <summary>Byte offset where NUL-separated UTF-8 CLI argument tokens begin (1,024 bytes max).</summary>
         public const ulong ArgsOffset = 0x100UL;
 

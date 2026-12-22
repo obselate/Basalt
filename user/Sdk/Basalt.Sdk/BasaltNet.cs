@@ -463,11 +463,11 @@ namespace Basalt.Sdk
         public int ResolveDnsIpv4(string hostname, out uint ipv4)
         {
             ipv4 = 0U;
-            if (_session == null || !_session.IsConnected || !_session.WritePath(hostname))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(hostname, out int hostBytes))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            RpcReply reply = _session.Call(InputNetworkProtocol.NetOpResolveDns, 0U, (ulong)hostname.Length);
+            RpcReply reply = _session.Call(InputNetworkProtocol.NetOpResolveDns, 0U, (ulong)hostBytes);
             if (!reply.IsOk)
             {
                 return reply.Status;
@@ -485,14 +485,14 @@ namespace Basalt.Sdk
         {
             ipv6Hi = 0UL;
             ipv6Lo = 0UL;
-            if (_session == null || !_session.IsConnected || !_session.WritePath(hostname))
+            if (_session == null || !_session.IsConnected || !_session.WritePath(hostname, out int hostBytes))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
             RpcReply reply = _session.Call(
                 InputNetworkProtocol.NetOpResolveDns,
                 InputNetworkProtocol.NetFlagResolveAaaa,
-                (ulong)hostname.Length);
+                (ulong)hostBytes);
             if (!reply.IsOk)
             {
                 return reply.Status;
@@ -549,7 +549,7 @@ namespace Basalt.Sdk
         {
             response = default;
             if (_session == null || !_session.IsConnected || bodyDestination.Length == 0 ||
-                !StageHostAndPath(hostname, path))
+                !StageHostAndPath(hostname, path, out int hostBytes, out int pathBytes))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
@@ -575,13 +575,13 @@ namespace Basalt.Sdk
                 BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrIo;
             }
-            ulong packedPortHost = (ulong)port | ((ulong)hostname.Length << 32);
+            ulong packedPortHost = (ulong)port | ((ulong)hostBytes << 32);
             RpcReply reply = _session.Call(
                 InputNetworkProtocol.NetOpHttpsGet,
                 flags,
                 ipv4Hint,
                 packedPortHost,
-                (ulong)path.Length,
+                (ulong)pathBytes,
                 vmoBytes);
             if (reply.IsOk)
             {
@@ -619,17 +619,17 @@ namespace Basalt.Sdk
             uint ipv4Hint = 0U)
         {
             stream = null;
-            if (_session == null || !_session.IsConnected || !StageHostAndPath(hostname, path))
+            if (_session == null || !_session.IsConnected || !StageHostAndPath(hostname, path, out int hostBytes, out int pathBytes))
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong packedPortHost = (ulong)port | ((ulong)hostname.Length << 32);
+            ulong packedPortHost = (ulong)port | ((ulong)hostBytes << 32);
             RpcReply reply = _session.Call(
                 InputNetworkProtocol.NetOpHttpsStreamOpen,
                 flags,
                 ipv4Hint,
                 packedPortHost,
-                (ulong)path.Length);
+                (ulong)pathBytes);
             if (!reply.IsOk)
             {
                 return reply.Status;
@@ -686,28 +686,22 @@ namespace Basalt.Sdk
             return SipServiceProtocol.RpcOk;
         }
 
-        /// <summary>Stages an ASCII hostname at `RingPathOffset` and HTTP path at `UrlPathRingOffset`.</summary>
-        /// <param name="hostname">ASCII hostname.</param>
-        /// <param name="path">ASCII HTTP path.</param>
+        /// <summary>Stages a UTF-8 hostname at `RingPathOffset` and HTTP path at `UrlPathRingOffset`.</summary>
+        /// <param name="hostname">UTF-8 hostname.</param>
+        /// <param name="path">UTF-8 HTTP path.</param>
+        /// <param name="hostBytes">Receives the encoded hostname byte length.</param>
+        /// <param name="pathBytes">Receives the encoded path byte length.</param>
         /// <returns>True when both strings fit within ring bounds.</returns>
-        private bool StageHostAndPath(string hostname, string path)
+        private bool StageHostAndPath(string hostname, string path, out int hostBytes, out int pathBytes)
         {
-            if (hostname == null || hostname.Length == 0 || (uint)hostname.Length > SipServiceProtocol.RingPathMaxBytes ||
-                path == null || path.Length == 0 || (uint)path.Length > InputNetworkProtocol.UrlPathMaxBytes)
-            {
-                return false;
-            }
-            if (!_session.WritePath(hostname))
+            hostBytes = 0;
+            pathBytes = 0;
+            if (!_session.WritePath(hostname, out hostBytes))
             {
                 return false;
             }
             ulong pathBase = _session.RingAddress + InputNetworkProtocol.UrlPathRingOffset;
-            for (int i = 0; i < path.Length; i++)
-            {
-                BasaltAbi.WriteU8(pathBase + (ulong)i, (byte)path[i]);
-            }
-            BasaltAbi.MemoryFence();
-            return true;
+            return ServiceSession.TryWriteUtf8String(pathBase, (int)InputNetworkProtocol.UrlPathMaxBytes, path, out pathBytes);
         }
 
         /// <summary>Closes the underlying `NET.IP` session if owned by this facade.</summary>

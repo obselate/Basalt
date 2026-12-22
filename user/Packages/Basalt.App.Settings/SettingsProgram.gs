@@ -54,6 +54,9 @@ public shared class SettingsProgram {
         if dir == nil {
             return 2
         }
+        if app.ArgEquals(0, "verify-desktop-v1") {
+            return RunVerifyDesktopV1(app, dir)
+        }
         var optDesktop BasaltDesktopSession? = nil
         if BasaltDesktopSession.Connect(dir, out optDesktop) != SipServiceProtocol.RpcOk || optDesktop == nil {
             return 2
@@ -110,7 +113,7 @@ public shared class SettingsProgram {
         var running = true
         var ev BasaltWindowEvent = default
         while running {
-            let st = desktop.WaitEvent(out ev, 0UL)
+            let st = desktop.WaitEvent(out ev, SipAbi.NoDeadline)
             if st == -10 {
                 break
             }
@@ -302,5 +305,28 @@ public shared class SettingsProgram {
             len = len + 1
             k = k - 1
         }
+    }
+
+    /// Invokes privileged `ShellOpVerifyDesktopV1` using `basalt.settings` (`sys.shell`) and prints the result marker.
+    /// @param app Attached `KindApp` runtime context.
+    /// @param dir Connected `SUP.DIR` session.
+    /// @returns Zero on full `0xFF` pass mask, `16` on connect failure, or `17` on verification failure.
+    private func RunVerifyDesktopV1(app BasaltApp, dir ServiceSession) int32 {
+        var shellSvc ServiceSession? = nil
+        let connSt = ServiceSession.Connect(dir, VulkanCapsuleProtocol.ServiceTagUiShell, out shellSvc)
+        if connSt != SipServiceProtocol.RpcOk || shellSvc == nil {
+            app.WriteLine("ERR: UI.SHELL connect failed")
+            return 16
+        }
+        let reply = shellSvc.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1)
+        shellSvc.Dispose()
+        if !reply.IsOk || reply.Res0 != 0xFFUL {
+            app.Write("ERR: ShellOpVerifyDesktopV1 mask=")
+            app.WriteUInt64(reply.Res0)
+            app.WriteLine("")
+            return 17
+        }
+        app.WriteLine("DESKTOP_V1_VERIFY_OK")
+        return 0
     }
 }

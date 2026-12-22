@@ -500,7 +500,7 @@ public shared class CompositorLayoutEngine {
             CompositorScene.MarkWindowDirtyPublic(slot)
             CompositorWorkspaceManager.EmitShellAction(
                 VulkanCapsuleProtocol.ShellActionWindowListChanged,
-                uint32(slot + 1),
+                CompositorScene.GetWindowId(slot),
                 0U
             )
             return SipServiceProtocol.RpcOk
@@ -909,7 +909,7 @@ public shared class CompositorLayoutEngine {
                 } else {
                     uint32(rawY)
                 }
-                let _ = CompositorScene.MoveWindow(-1, uint32(DragSlot + 1), tx, ty)
+                let _ = CompositorScene.MoveWindow(-1, CompositorScene.GetWindowId(DragSlot), tx, ty)
             }
             UpdateSnapPreview(px, py)
             return

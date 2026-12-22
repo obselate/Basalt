@@ -638,9 +638,9 @@ namespace Basalt.Desktop.Sdk
         }
 
         /// <summary>Presents the full swapchain surface to `UI.COMP` for compositing and scanout.</summary>
-        /// <param name="presentFlags">Optional `VulkanCapsuleProtocol.PresentFlag*` flags.</param>
+        /// <param name="presentFlags">Optional `VulkanCapsuleProtocol.PresentFlag*` flags (defaults to `PresentFlagSkipHash`).</param>
         /// <returns>Signed RPC status code (0 on success).</returns>
-        public int Present(uint presentFlags = 0U)
+        public int Present(uint presentFlags = VulkanCapsuleProtocol.PresentFlagSkipHash)
         {
             if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
             {
@@ -655,9 +655,9 @@ namespace Basalt.Desktop.Sdk
         /// <param name="y">Window-local dirty top Y coordinate.</param>
         /// <param name="w">Dirty width in pixels.</param>
         /// <param name="h">Dirty height in pixels.</param>
-        /// <param name="presentFlags">Optional `VulkanCapsuleProtocol.PresentFlag*` flags.</param>
+        /// <param name="presentFlags">Optional `VulkanCapsuleProtocol.PresentFlag*` flags (defaults to `PresentFlagSkipHash`).</param>
         /// <returns>Signed RPC status code (0 on success).</returns>
-        public int Present(uint x, uint y, uint w, uint h, uint presentFlags = 0U)
+        public int Present(uint x, uint y, uint w, uint h, uint presentFlags = VulkanCapsuleProtocol.PresentFlagSkipHash)
         {
             if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
             {
@@ -706,18 +706,30 @@ namespace Basalt.Desktop.Sdk
             {
                 return SipServiceProtocol.RpcErrNoSpace;
             }
-            if (VmoBuffer.CreateAndMap(vmoBytes, newVa, MapProt.ReadWrite, out VmoBuffer newVmo) != BasaltStatus.Ok)
+
+            RpcReply attachReply = _compSession.Call(
+                VulkanCapsuleProtocol.CompOpAttachSwapchainVmo,
+                VulkanCapsuleProtocol.AttachFlagServerAlloc,
+                _windowId,
+                strideBytes,
+                vmoBytes,
+                VulkanCapsuleProtocol.PackU32Pair(width, height));
+            if (!attachReply.IsOk)
             {
                 BasaltVaAllocator.Release(newVa, vmoBytes);
-                return SipServiceProtocol.RpcErrNoSpace;
+                return attachReply.Status;
             }
-
-            int attachSt = AttachSurfaceInternal(newVmo, width, height, strideBytes);
-            if (attachSt != SipServiceProtocol.RpcOk)
+            if (!SipServiceProtocol.RecvHandleBlocking(_compSession.Endpoint, out ulong clientGrant))
+            {
+                BasaltVaAllocator.Release(newVa, vmoBytes);
+                return SipServiceProtocol.RpcErrPeerClosed;
+            }
+            VmoBuffer newVmo = VmoBuffer.FromHandle(clientGrant, vmoBytes, ownsHandle: true);
+            if (newVmo.Map(newVa, MapProt.ReadWrite) != BasaltStatus.Ok)
             {
                 newVmo.Dispose();
                 BasaltVaAllocator.Release(newVa, vmoBytes);
-                return attachSt;
+                return SipServiceProtocol.RpcErrNoSpace;
             }
 
             ReleaseOwnedSurface();
@@ -1028,11 +1040,6 @@ namespace Basalt.Desktop.Sdk
             {
                 return SipServiceProtocol.RpcErrNoSpace;
             }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer vmo) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
 
             BasaltDesktopWire.PackTitleAscii(title, out ulong title0, out ulong title1);
             RpcReply createReply = _session.Call(
@@ -1046,27 +1053,14 @@ namespace Basalt.Desktop.Sdk
                 title1);
             if (!createReply.IsOk)
             {
-                vmo.Dispose();
                 BasaltVaAllocator.Release(va, vmoBytes);
                 return createReply.Status;
             }
             uint winId = (uint)createReply.Res0;
 
-            if (vmo.Grant(BasaltDesktopWire.SwapchainGrantRights, out ulong roGrant) != BasaltStatus.Ok || !_session.SendHandle(roGrant))
-            {
-                if (roGrant != 0UL)
-                {
-                    _ = BasaltAbi.CapRevoke(roGrant, 1UL);
-                }
-                _ = _session.Call(VulkanCapsuleProtocol.CompOpDestroyWindow, 0U, winId);
-                vmo.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
-                return SipServiceProtocol.RpcErrIo;
-            }
-
             RpcReply attachReply = _session.Call(
                 VulkanCapsuleProtocol.CompOpAttachSwapchainVmo,
-                0U,
+                VulkanCapsuleProtocol.AttachFlagServerAlloc,
                 winId,
                 strideBytes,
                 vmoBytes,
@@ -1074,9 +1068,22 @@ namespace Basalt.Desktop.Sdk
             if (!attachReply.IsOk)
             {
                 _ = _session.Call(VulkanCapsuleProtocol.CompOpDestroyWindow, 0U, winId);
-                vmo.Dispose();
                 BasaltVaAllocator.Release(va, vmoBytes);
                 return attachReply.Status;
+            }
+            if (!SipServiceProtocol.RecvHandleBlocking(_session.Endpoint, out ulong clientGrant))
+            {
+                _ = _session.Call(VulkanCapsuleProtocol.CompOpDestroyWindow, 0U, winId);
+                BasaltVaAllocator.Release(va, vmoBytes);
+                return SipServiceProtocol.RpcErrPeerClosed;
+            }
+            VmoBuffer vmo = VmoBuffer.FromHandle(clientGrant, vmoBytes, ownsHandle: true);
+            if (vmo.Map(va, MapProt.ReadWrite) != BasaltStatus.Ok)
+            {
+                _ = _session.Call(VulkanCapsuleProtocol.CompOpDestroyWindow, 0U, winId);
+                vmo.Dispose();
+                BasaltVaAllocator.Release(va, vmoBytes);
+                return SipServiceProtocol.RpcErrNoSpace;
             }
 
             window = new BasaltWindow(_session, winId, width, height, strideBytes, vmo, va);
@@ -1274,7 +1281,7 @@ namespace Basalt.Desktop.Sdk
 
         /// <summary>Blocks ticklessly via `WaitSetWait` until a compositor event arrives or <paramref name="deadlineTicks"/> expires.</summary>
         /// <param name="ev">Receives the next event on success.</param>
-        /// <param name="deadlineTicks">Absolute monotonic TSC deadline, or <see cref="BasaltAbi.NoDeadline"/> to wait indefinitely.</param>
+        /// <param name="deadlineTicks">Relative TSC timeout in cycles (`0` polls once without blocking), or <see cref="BasaltAbi.NoDeadline"/> to wait indefinitely.</param>
         /// <returns>Signed status code (`RpcOk` with event, `BasaltStatus.TimedOut` on timeout, or negative error code).</returns>
         public int WaitEvent(out BasaltWindowEvent ev, ulong deadlineTicks = BasaltAbi.NoDeadline)
         {

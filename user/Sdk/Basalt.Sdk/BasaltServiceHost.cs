@@ -140,6 +140,19 @@ namespace Basalt.Sdk
             IsPrivilegedCaller = isPrivilegedCaller;
         }
 
+        /// <summary>Validates that a ring-staged path slice (<paramref name="offset"/>, <paramref name="length"/>) lies strictly inside the 4 KB session ring without 64-bit wraparound.</summary>
+        /// <param name="offset">Ring byte offset (`Name0`).</param>
+        /// <param name="length">Requested path byte length (`Name1`).</param>
+        /// <returns>True when the slice is non-empty, bounded by <see cref="SipServiceProtocol.RingPathMaxBytes"/>, and fits within bytes `RingPathOffset..4095`.</returns>
+        public static bool IsValidRingPathRange(ulong offset, ulong length)
+        {
+            return offset >= SipServiceProtocol.RingPathOffset &&
+                offset < 4096UL &&
+                length > 0UL &&
+                length <= SipServiceProtocol.RingPathMaxBytes &&
+                length <= (4096UL - offset);
+        }
+
         /// <summary>Reads a UTF-8 ring path staged inside the client ring when `FsFlagRingPath` is set.</summary>
         /// <param name="destination">Target mutable byte span.</param>
         /// <param name="bytesRead">Receives exact bytes copied.</param>
@@ -147,9 +160,7 @@ namespace Basalt.Sdk
         public bool TryReadRingPath(Span<byte> destination, out int bytesRead)
         {
             bytesRead = 0;
-            if (ClientRingAddress == 0UL || Name0 < SipServiceProtocol.RingPathOffset || Name1 == 0UL ||
-                Name1 > SipServiceProtocol.RingPathMaxBytes || (Name0 + Name1) > 4096UL ||
-                (int)Name1 > destination.Length)
+            if (ClientRingAddress == 0UL || !IsValidRingPathRange(Name0, Name1) || (int)Name1 > destination.Length)
             {
                 return false;
             }
@@ -263,6 +274,12 @@ namespace Basalt.Sdk
         /// <summary>Raw Supervisor-stamped caller capability word per client slot.</summary>
         private ulong[] _clientCallerCaps;
 
+        /// <summary>Non-zero 24-bit generation tags paired with <see cref="_clientEps"/> to prevent stale Event Port key aliasing.</summary>
+        private uint[] _clientGens;
+
+        /// <summary>Monotonic generator for 24-bit client slot Event Port generations.</summary>
+        private uint _nextClientGen = 1U;
+
         /// <summary>Registered extra wait handles (IRQ events, external bridge endpoints, threads).</summary>
         private ulong[] _extraHandles;
 
@@ -328,6 +345,7 @@ namespace Basalt.Sdk
             _clientRingVmos = new ulong[initialCap];
             _clientRingAddrs = new ulong[initialCap];
             _clientCallerCaps = new ulong[initialCap];
+            _clientGens = new uint[initialCap];
             _extraHandles = new ulong[InitialExtraCapacity];
             _extraIds = new uint[InitialExtraCapacity];
             _extraHandleCount = 0;
@@ -450,6 +468,7 @@ namespace Basalt.Sdk
             {
                 UtcWallClock.AnchorFromBootstrap(bootUtcSec, bootUtcTsc, tscHz, utcFlags);
             }
+            _ = HardwareCsprng.SeedFromPlatformExt(mappedCtrl + SipServiceProtocol.PlatformExtCtrlRingOffset);
 
             if (EventPort.Create(out eventPort) != BasaltStatus.Ok ||
                 eventPort.Bind(ctrlEp, KeyCtrl) != BasaltStatus.Ok)
@@ -754,8 +773,9 @@ namespace Basalt.Sdk
                     }
                     else if ((key & KeyCategoryMask) == KeyClientBase)
                     {
-                        int slot = (int)(key & 0xFFFFFFFFUL);
-                        if (slot >= 0 && slot < _clientEps.Length && _clientEps[slot] != 0UL)
+                        int slot = (int)(key & 0xFFFFFFUL);
+                        uint gen = (uint)((key >> 24) & 0xFFFFFFUL);
+                        if (slot >= 0 && slot < _clientEps.Length && _clientEps[slot] != 0UL && _clientGens[slot] == gen)
                         {
                             if ((ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0 ||
                                 BasaltAbi.FastChannelPoll(_clientEps[slot]) == (long)BasaltStatus.PeerClosed)
@@ -893,7 +913,13 @@ namespace Basalt.Sdk
                 _ = BasaltAbi.CapRevoke(ringVmo, 1UL);
                 return SipServiceProtocol.RpcErrDenied;
             }
-            if (_eventPort.Bind(ep, KeyClientBase | (uint)slot) != BasaltStatus.Ok)
+            uint gen = _nextClientGen++ & 0xFFFFFFU;
+            if (gen == 0U)
+            {
+                gen = _nextClientGen++ & 0xFFFFFFU;
+            }
+            ulong clientKey = KeyClientBase | ((ulong)gen << 24) | ((uint)slot & 0xFFFFFFU);
+            if (_eventPort.Bind(ep, clientKey) != BasaltStatus.Ok)
             {
                 _ = BasaltAbi.VmoUnmap(0UL, ringVmo, mapped, 0UL, 4096UL);
                 BasaltVaAllocator.Release(mapped, 4096UL);
@@ -905,6 +931,7 @@ namespace Basalt.Sdk
             _clientRingVmos[slot] = ringVmo;
             _clientRingAddrs[slot] = mapped;
             _clientCallerCaps[slot] = callerCapWord;
+            _clientGens[slot] = gen;
             return SipServiceProtocol.RpcOk;
         }
 
@@ -933,17 +960,20 @@ namespace Basalt.Sdk
             ulong[] nextVmos = new ulong[nextLen];
             ulong[] nextAddrs = new ulong[nextLen];
             ulong[] nextCaps = new ulong[nextLen];
+            uint[] nextGens = new uint[nextLen];
             for (int i = 0; i < oldLen; i++)
             {
                 nextEps[i] = _clientEps[i];
                 nextVmos[i] = _clientRingVmos[i];
                 nextAddrs[i] = _clientRingAddrs[i];
                 nextCaps[i] = _clientCallerCaps[i];
+                nextGens[i] = _clientGens[i];
             }
             _clientEps = nextEps;
             _clientRingVmos = nextVmos;
             _clientRingAddrs = nextAddrs;
             _clientCallerCaps = nextCaps;
+            _clientGens = nextGens;
             return oldLen;
         }
 
@@ -1063,6 +1093,7 @@ namespace Basalt.Sdk
                 _clientRingAddrs[slot] = 0UL;
             }
             _clientCallerCaps[slot] = 0UL;
+            _clientGens[slot] = 0U;
             if (handler != null)
             {
                 handler.OnClientDisconnected(slot);

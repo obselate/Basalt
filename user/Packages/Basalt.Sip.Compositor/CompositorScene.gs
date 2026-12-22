@@ -8,6 +8,9 @@ public shared class CompositorScene {
     /// Maximum concurrently tracked compositor client windows.
     public const MaxWindows int32 = 64
 
+    /// Maximum concurrently open windows allowed for an unprivileged client session.
+    public const MaxWindowsPerClient int32 = 16
+
     /// Virtual mapping base for the 64 KB compositor Vulkan command buffer VMO.
     private const CmdBufBase uint64 = 0x0000008002100000UL
 
@@ -145,6 +148,15 @@ public shared class CompositorScene {
 
     /// Per-window active flags.
     private var _winActive[]uint32 = [64]uint32{}
+
+    /// Per-window monotonically assigned non-reused identifiers (0 when slot is inactive).
+    private var _winId[]uint32 = [64]uint32{}
+
+    /// Per-window privilege flags (1 when created by a privileged Base OS or `sys.shell` caller).
+    private var _winPrivileged[]uint8 = [64]uint8{}
+
+    /// Monotonic generator for non-zero compositor window identifiers.
+    private var _nextWindowId uint32 = 1U
 
     /// Per-window owning client session indices.
     private var _winOwner[]int32 = [64]int32{}
@@ -339,8 +351,9 @@ public shared class CompositorScene {
         return true
     }
 
-    /// Creates a positioned Z-ordered compositor client window and returns its one-based WindowId.
+    /// Creates a positioned Z-ordered compositor client window and returns its monotonic WindowId.
     /// @param sessionIdx Owning client session index.
+    /// @param isPrivileged True when created by a privileged Base OS or `sys.shell` caller.
     /// @param x Screen left X coordinate.
     /// @param y Screen top Y coordinate.
     /// @param w Window width in pixels.
@@ -349,10 +362,11 @@ public shared class CompositorScene {
     /// @param winFlags Window creation flags (such as WindowFlagChromeless).
     /// @param title0 First 8-byte ASCII title chunk.
     /// @param title1 Second 8-byte ASCII title chunk.
-    /// @param outWinId Receives the allocated one-based WindowId.
+    /// @param outWinId Receives the allocated monotonic non-zero WindowId.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func CreateWindow(
         sessionIdx int32,
+        isPrivileged bool,
         x uint32,
         y uint32,
         w uint32,
@@ -389,19 +403,39 @@ public shared class CompositorScene {
             return SipServiceProtocol.RpcErrInvalid
         }
         var slot int32 = -1
+        var ownedCount int32 = 0
         var i int32 = 0
         while i < MaxWindows {
             if _winActive[i] == 0U {
-                slot = i
-                break
+                if slot < 0 {
+                    slot = i
+                }
+            } else if _winOwner[i] == sessionIdx {
+                ownedCount = ownedCount + 1
             }
             i = i + 1
         }
-        if slot < 0 {
+        if slot < 0 || (!isPrivileged && ownedCount >= MaxWindowsPerClient) {
             return SipServiceProtocol.RpcErrNoSpace
         }
 
+        var assignedId = _nextWindowId
+        _nextWindowId = _nextWindowId + 1U
+        if _nextWindowId == 0U {
+            _nextWindowId = 1U
+        }
+        if assignedId == 0U {
+            assignedId = _nextWindowId
+            _nextWindowId = _nextWindowId + 1U
+        }
+
         _winActive[slot] = 1U
+        _winId[slot] = assignedId
+        _winPrivileged[slot] = if isPrivileged {
+            1U
+        } else {
+            0U
+        }
         _winOwner[slot] = sessionIdx
         _winX[slot] = x
         _winY[slot] = y
@@ -432,13 +466,87 @@ public shared class CompositorScene {
         CompositorLayoutEngine.InitWindow(slot, x, y, w, h)
         RebuildZOrder()
         MarkWindowChromeDirty(slot)
-        outWinId = uint32(slot + 1)
+        outWinId = assignedId
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Allocates a compositor-owned root swapchain VMO, derives a non-revocable RW client grant, and attaches it to <paramref name="winId"/>.
+    /// @param sessionIdx Owning client session index.
+    /// @param winId Monotonic window identifier.
+    /// @param strideBytes Surface row stride in bytes (4-byte aligned).
+    /// @param byteLen Page-aligned surface VMO byte length.
+    /// @param newW Optional replacement window width in pixels, or 0 to keep current width.
+    /// @param newH Optional replacement window height in pixels, or 0 to keep current height.
+    /// @param outClientGrant Receives the attenuated RW+Map+Transfer client VMO grant (without RightsManage).
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func AttachServerAllocatedSwapchain(
+        sessionIdx int32,
+        winId uint32,
+        strideBytes uint32,
+        byteLen uint64,
+        newW uint32,
+        newH uint32,
+        out outClientGrant uint64
+    ) int32 {
+        outClientGrant = 0UL
+        if winId == 0U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _winOwner[slot] != sessionIdx {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let hasNewDims = newW != 0U || newH != 0U
+        let targetW = if hasNewDims {
+            newW
+        } else {
+            _winW[slot]
+        }
+        let targetH = if hasNewDims {
+            newH
+        } else {
+            _winH[slot]
+        }
+        if targetW == 0U || targetH == 0U || targetW > ActiveWidth || targetH > ActiveHeight {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if (strideBytes & 3U) != 0U ||
+            uint64(strideBytes) < (uint64(targetW) * 4UL) ||
+            (byteLen & 4095UL) != 0UL ||
+            byteLen == 0UL ||
+            byteLen > 67108864UL {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if (uint64(strideBytes) * uint64(targetH)) > byteLen {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        var rootVmo uint64 = 0UL
+        if SipAbi.VmoCreate(byteLen, out rootVmo) != 0L || rootVmo == 0UL {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        let clientRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var clientGrant uint64 = 0UL
+        if SipAbi.VmoGrant(rootVmo, clientRights, out clientGrant) != 0L || clientGrant == 0UL {
+            let _ = SipAbi.CapRevoke(rootVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let st = AttachSwapchainVmo(sessionIdx, winId, rootVmo, strideBytes, byteLen, newW, newH)
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            let _ = SipAbi.CapRevoke(rootVmo, 1UL)
+            return st
+        }
+        outClientGrant = clientGrant
         return SipServiceProtocol.RpcOk
     }
 
     /// Attaches a client-transferred surface VMO grant to <paramref name="winId"/> and registers it zero-copy with GPU.VK atomically.
     /// @param sessionIdx Owning client session index.
-    /// @param winId One-based window identifier (1..64).
+    /// @param winId Monotonic window identifier.
     /// @param surfaceVmo Linearly transferred surface VMO grant carrying RightsGrant.
     /// @param strideBytes Surface row stride in bytes (4-byte aligned).
     /// @param byteLen Page-aligned surface VMO byte length.
@@ -454,11 +562,11 @@ public shared class CompositorScene {
         newW uint32,
         newH uint32
     ) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) || surfaceVmo == 0UL {
+        if winId == 0U || surfaceVmo == 0UL {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if _winOwner[slot] != sessionIdx {
@@ -563,11 +671,11 @@ public shared class CompositorScene {
         outDmaCmds = 0UL
         outTimelineVal = 0UL
 
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if _winOwner[slot] != sessionIdx {
@@ -603,6 +711,16 @@ public shared class CompositorScene {
             out outDmaCmds,
             out outTimelineVal
         )
+        if st == SipServiceProtocol.RpcErrDenied && PruneRevokedWindowSurfaces() {
+            MarkFullScreenDirty()
+            st = ComposeAndPresentOnce(
+                presentFlags,
+                out outFrameSeq,
+                out outFrameHash,
+                out outDmaCmds,
+                out outTimelineVal
+            )
+        }
         if st == SipServiceProtocol.RpcErrPeerClosed {
             if ConnectAndRegisterGpuResources(true) {
                 st = ComposeAndPresentOnce(
@@ -622,11 +740,11 @@ public shared class CompositorScene {
     /// @param winId One-based window identifier (1..8).
     /// @returns RpcOk on success, or a negative RPC error code.
     public func DestroyWindow(sessionIdx int32, winId uint32) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
@@ -651,7 +769,11 @@ public shared class CompositorScene {
             let isMax = CompositorLayoutEngine.GetWindowState(slot) == VulkanCapsuleProtocol.WindowStateMaximized
             CompositorLayoutEngine.RecordPlacement(memKey, _winX[slot], _winY[slot], _winW[slot], _winH[slot], isMax)
         }
+        CompositorWorkspaceManager.ResetWindow(slot)
+        CompositorLayoutEngine.ResetWindow(slot)
         _winActive[slot] = 0U
+        _winId[slot] = 0U
+        _winPrivileged[slot] = 0U
         _winOwner[slot] = -1
         _winX[slot] = 0U
         _winY[slot] = 0U
@@ -676,8 +798,6 @@ public shared class CompositorScene {
         if CapturedWinId == winId {
             let _ = ReleasePointerCapture()
         }
-        CompositorWorkspaceManager.ResetWindow(slot)
-        CompositorLayoutEngine.ResetWindow(slot)
         if _dragSlot == slot {
             _dragSlot = -1
         }
@@ -702,7 +822,7 @@ public shared class CompositorScene {
         while i < MaxWindows {
             if _winActive[i] != 0U {
                 if sessionIdx < 0 || _winOwner[i] == sessionIdx {
-                    let _ = DestroyWindow(-1, uint32(i + 1))
+                    let _ = DestroyWindow(-1, _winId[i])
                 }
             }
             i = i + 1
@@ -802,6 +922,10 @@ public shared class CompositorScene {
         }
         var tlVal uint64 = 0UL
         var st = ComposeAndPresentOnce(presentFlags, out outFrameSeq, out outFrameHash, out outDmaCmds, out tlVal)
+        if st == SipServiceProtocol.RpcErrDenied && PruneRevokedWindowSurfaces() {
+            MarkFullScreenDirty()
+            st = ComposeAndPresentOnce(presentFlags, out outFrameSeq, out outFrameHash, out outDmaCmds, out tlVal)
+        }
         if st == SipServiceProtocol.RpcErrPeerClosed {
             if ConnectAndRegisterGpuResources(true) {
                 st = ComposeAndPresentOnce(presentFlags, out outFrameSeq, out outFrameHash, out outDmaCmds, out tlVal)
@@ -828,7 +952,7 @@ public shared class CompositorScene {
         while i < MaxWindows && count < 64UL {
             if _winActive[i] != 0U {
                 let dst = ListScratchBase + (count * 64UL)
-                let winId = uint32(i + 1)
+                let winId = _winId[i]
                 SipAbi.WriteU32(dst + 0x00UL, winId)
                 SipAbi.WriteU32(dst + 0x04UL, _winX[i])
                 SipAbi.WriteU32(dst + 0x08UL, _winY[i])
@@ -884,19 +1008,19 @@ public shared class CompositorScene {
     /// @returns RpcOk on success, or a negative RPC error code.
     public func FocusWindow(sessionIdx int32, winId uint32, out outNewZ uint64) int32 {
         outNewZ = 0UL
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
             return SipServiceProtocol.RpcErrDenied
         }
-        if InteractiveMode && sessionIdx >= 0 && FocusedWindowId != 0U && FocusedWindowId <= uint32(MaxWindows) {
-            let curFocusSlot = int32(FocusedWindowId - 1U)
-            if _winActive[curFocusSlot] != 0U && _winOwner[curFocusSlot] != sessionIdx {
+        if InteractiveMode && sessionIdx >= 0 && FocusedWindowId != 0U {
+            let curFocusSlot = FindWindowSlot(FocusedWindowId)
+            if curFocusSlot >= 0 && _winOwner[curFocusSlot] != sessionIdx {
                 CompositorWorkspaceManager.SetAttention(slot, true)
                 outNewZ = uint64(_winZ[slot])
                 return SipServiceProtocol.RpcOk
@@ -933,8 +1057,8 @@ public shared class CompositorScene {
             if CapturedWinId == prevFocused {
                 let _ = ReleasePointerCapture()
             }
-            if prevFocused != 0U && prevFocused <= uint32(MaxWindows) && _winActive[int32(prevFocused - 1U)] != 0U {
-                let prevSlot = int32(prevFocused - 1U)
+            let prevSlot = FindWindowSlot(prevFocused)
+            if prevSlot >= 0 {
                 MarkWindowChromeDirty(prevSlot)
                 CompositorEventHub.Enqueue(
                     _winOwner[prevSlot],
@@ -971,11 +1095,11 @@ public shared class CompositorScene {
     /// @param newY Target top Y coordinate.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func MoveWindow(sessionIdx int32, winId uint32, newX uint32, newY uint32) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
@@ -1034,11 +1158,11 @@ public shared class CompositorScene {
     /// @param newH Requested visible height in pixels.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func ResizeWindow(sessionIdx int32, winId uint32, newW uint32, newH uint32) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) || newW < 64U || newH < 48U {
+        if winId == 0U || newW < 64U || newH < 48U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
@@ -1077,11 +1201,11 @@ public shared class CompositorScene {
     /// @param title1 Second 8-byte little-endian ASCII title word.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func SetWindowTitle(sessionIdx int32, winId uint32, title0 uint64, title1 uint64) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
@@ -1260,7 +1384,7 @@ public shared class CompositorScene {
                         true
                     )
                 }
-                let isFocused = FocusedWindowId == uint32(slot + 1)
+                let isFocused = FocusedWindowId == _winId[slot]
                 let winState = CompositorLayoutEngine.GetWindowState(slot)
                 CompositorInlineChrome.EmitInlineWindowChrome(
                     CmdBufBase,
@@ -1549,7 +1673,7 @@ public shared class CompositorScene {
             if _winActive[s] != 0U {
                 let z = _winZ[s]
                 let layer = if InteractiveMode {
-                    CompositorWorkspaceManager.ComputeWindowLayer(_winFlags[s])
+                    CompositorWorkspaceManager.ComputeWindowLayer(_winFlags[s], _winPrivileged[s] != 0U)
                 } else {
                     0U
                 }
@@ -1557,7 +1681,10 @@ public shared class CompositorScene {
                 while pos > 0 {
                     let prevSlot = _zSortedSlots[pos - 1]
                     let prevLayer = if InteractiveMode {
-                        CompositorWorkspaceManager.ComputeWindowLayer(_winFlags[prevSlot])
+                        CompositorWorkspaceManager.ComputeWindowLayer(
+                            _winFlags[prevSlot],
+                            _winPrivileged[prevSlot] != 0U
+                        )
                     } else {
                         0U
                     }
@@ -2113,6 +2240,36 @@ public shared class CompositorScene {
         return reply.Status
     }
 
+    /// Scans active windows for client-revocable surface VMOs that were revoked and detaches them cleanly.
+    /// @returns True when at least one revoked window surface was detached.
+    private func PruneRevokedWindowSurfaces() bool {
+        var pruned = false
+        var w int32 = 0
+        while w < MaxWindows {
+            if _winActive[w] != 0U && _winSurfaceVmo[w] != 0UL {
+                var probe uint64 = 0UL
+                let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+                if SipAbi.VmoGrant(_winSurfaceVmo[w], roRights, out probe) != 0L {
+                    if _winGpuImg[w] != 0U {
+                        UnregisterGpuImageBestEffort(_winGpuImg[w])
+                        _winGpuImg[w] = 0U
+                    }
+                    let _ = SipAbi.CapRevoke(_winSurfaceVmo[w], 1UL)
+                    _winSurfaceVmo[w] = 0UL
+                    _winByteLen[w] = 0UL
+                    _winStride[w] = 0U
+                    _winSurfW[w] = 0U
+                    _winSurfH[w] = 0U
+                    pruned = true
+                } else {
+                    let _ = SipAbi.CapRevoke(probe, 1UL)
+                }
+            }
+            w = w + 1
+        }
+        return pruned
+    }
+
     /// Sends VkOpUnregisterImageVmo to GPU.VK when the GPU session is alive.
     /// @param gpuImgId One-based GPU.VK image identifier.
     private func UnregisterGpuImageBestEffort(gpuImgId uint32) void {
@@ -2176,8 +2333,8 @@ public shared class CompositorScene {
         _prevPointerButtons = buttons
 
         if InteractiveMode && CapturedWinId != 0U {
-            if CapturedWinId <= uint32(MaxWindows) && _winActive[int32(CapturedWinId - 1U)] != 0U {
-                let capSlot = int32(CapturedWinId - 1U)
+            let capSlot = FindWindowSlot(CapturedWinId)
+            if capSlot >= 0 {
                 let capOwner = _winOwner[capSlot]
                 let dx = int32(CursorX) - int32(prevX)
                 let dy = int32(CursorY) - int32(prevY)
@@ -2229,7 +2386,7 @@ public shared class CompositorScene {
             outFocusedWinId = FocusedWindowId
             outTopZ = 0U
             outHitWinId = if CompositorLayoutEngine.DragSlot >= 0 {
-                uint32(CompositorLayoutEngine.DragSlot + 1)
+                _winId[CompositorLayoutEngine.DragSlot]
             } else {
                 0U
             }
@@ -2344,13 +2501,16 @@ public shared class CompositorScene {
                 outFocusedWinId = FocusedWindowId
                 return SipServiceProtocol.RpcOk
             }
-            if hitIdx >= 0 && leftNow && !leftPrev {
+            if hitIdx >= 0 {
                 let modalSlot = CompositorWorkspaceManager.GetBlockingModalSlot(hitIdx)
                 if modalSlot >= 0 {
-                    let _ = FocusWindow(-1, uint32(modalSlot + 1), out var mz)
+                    let modalId = _winId[modalSlot]
+                    if leftNow && !leftPrev {
+                        let _ = FocusWindow(-1, modalId, out var mz)
+                        outTopZ = uint32(mz)
+                        outHitWinId = modalId
+                    }
                     outFocusedWinId = FocusedWindowId
-                    outTopZ = uint32(mz)
-                    outHitWinId = uint32(modalSlot + 1)
                     return SipServiceProtocol.RpcOk
                 }
             }
@@ -2407,12 +2567,12 @@ public shared class CompositorScene {
         }
 
         if hitIdx >= 0 {
-            outHitWinId = uint32(hitIdx + 1)
+            outHitWinId = _winId[hitIdx]
         }
 
         if _hoverWinId != outHitWinId {
-            if _hoverWinId != 0U && _hoverWinId <= uint32(MaxWindows) && _winActive[int32(_hoverWinId - 1U)] != 0U {
-                let prevHoverSlot = int32(_hoverWinId - 1U)
+            let prevHoverSlot = FindWindowSlot(_hoverWinId)
+            if prevHoverSlot >= 0 {
                 CompositorEventHub.Enqueue(
                     _winOwner[prevHoverSlot],
                     _hoverWinId,
@@ -2429,7 +2589,7 @@ public shared class CompositorScene {
         if hitIdx >= 0 && leftNow && !leftPrev {
             let isChromeless = (_winFlags[hitIdx] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
             if !isChromeless {
-                let winId = uint32(hitIdx + 1)
+                let winId = _winId[hitIdx]
                 let prevFocused = FocusedWindowId
                 FocusedWindowId = winId
                 if _winZ[hitIdx] < maxZ {
@@ -2445,10 +2605,8 @@ public shared class CompositorScene {
                     if CapturedWinId == prevFocused {
                         let _ = ReleasePointerCapture()
                     }
-                    if prevFocused != 0U &&
-                        prevFocused <= uint32(MaxWindows) &&
-                        _winActive[int32(prevFocused - 1U)] != 0U {
-                        let prevSlot = int32(prevFocused - 1U)
+                    let prevSlot = FindWindowSlot(prevFocused)
+                    if prevSlot >= 0 {
                         MarkWindowChromeDirty(prevSlot)
                         CompositorEventHub.Enqueue(
                             _winOwner[prevSlot],
@@ -2540,7 +2698,7 @@ public shared class CompositorScene {
                 let localX = CursorX - wx
                 let localY = CursorY - wy
                 let hitOwner = _winOwner[hitIdx]
-                let hitWin = uint32(hitIdx + 1)
+                let hitWin = _winId[hitIdx]
                 if CursorX != prevX || CursorY != prevY {
                     CompositorEventHub.Enqueue(
                         hitOwner,
@@ -2591,11 +2749,8 @@ public shared class CompositorScene {
         if InteractiveMode && CompositorInputRouter.HandleInteractiveKey(keyCode, mods, unicodeChar, isRelease) {
             return SipServiceProtocol.RpcOk
         }
-        if FocusedWindowId == 0U || FocusedWindowId > uint32(MaxWindows) {
-            return SipServiceProtocol.RpcOk
-        }
-        let slot = int32(FocusedWindowId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(FocusedWindowId)
+        if slot < 0 {
             return SipServiceProtocol.RpcOk
         }
         let evKind = if isRelease {
@@ -2646,7 +2801,7 @@ public shared class CompositorScene {
                 }
                 CompositorEventHub.Enqueue(
                     _winOwner[s],
-                    uint32(s + 1),
+                    _winId[s],
                     VulkanCapsuleProtocol.CompEventPointerWheel,
                     deltaX,
                     deltaY,
@@ -2663,6 +2818,37 @@ public shared class CompositorScene {
     /// @param slot Zero-based window slot index.
     /// @returns True when active.
     public func IsWindowActive(slot int32) bool -> slot >= 0 && slot < MaxWindows && _winActive[slot] != 0U
+
+    /// Returns the monotonic non-zero window identifier bound to <paramref name="slot"/>, or 0 when inactive.
+    /// @param slot Zero-based window slot index.
+    /// @returns Window identifier or 0.
+    public func GetWindowId(slot int32) uint32 -> if slot >= 0 && slot < MaxWindows && _winActive[slot] != 0U {
+        _winId[slot]
+    } else {
+        0U
+    }
+
+    /// Resolves a monotonic window identifier to its active zero-based slot index, or -1 if not found.
+    /// @param winId Monotonic window identifier.
+    /// @returns Zero-based slot index (0..63), or -1.
+    public func FindWindowSlot(winId uint32) int32 {
+        if winId == 0U {
+            return -1
+        }
+        var s int32 = 0
+        while s < MaxWindows {
+            if _winActive[s] != 0U && _winId[s] == winId {
+                return s
+            }
+            s = s + 1
+        }
+        return -1
+    }
+
+    /// Returns true when window <paramref name="slot"/> was created by a privileged Base OS or `sys.shell` caller.
+    /// @param slot Zero-based window slot index.
+    /// @returns True when privileged.
+    public func IsWindowPrivileged(slot int32) bool -> slot >= 0 && slot < MaxWindows && _winPrivileged[slot] != 0U
 
     /// Returns the client left X coordinate of window <paramref name="slot"/>.
     /// @param slot Zero-based window slot index.
@@ -2718,7 +2904,7 @@ public shared class CompositorScene {
     /// @param h Target client height.
     /// @param emitEvents True to notify the owning client of move and resize events.
     public func SetWindowGeometryInternal(slot int32, x uint32, y uint32, w uint32, h uint32, emitEvents bool) void {
-        let winId = uint32(slot + 1)
+        let winId = _winId[slot]
         let moved = x != _winX[slot] || y != _winY[slot]
         let resized = w != _winW[slot] || h != _winH[slot]
         MarkWindowChromeDirty(slot)
@@ -2759,20 +2945,17 @@ public shared class CompositorScene {
     /// @param slot Zero-based window slot index.
     /// @param newState Updated `WindowState*` constant.
     public func NotifyStateChanged(slot int32, newState uint32) void {
+        let winId = _winId[slot]
         CompositorEventHub.Enqueue(
             _winOwner[slot],
-            uint32(slot + 1),
+            winId,
             VulkanCapsuleProtocol.CompEventStateChanged,
             newState,
             _winFlags[slot],
             0U,
             0U
         )
-        CompositorWorkspaceManager.EmitShellAction(
-            VulkanCapsuleProtocol.ShellActionWindowListChanged,
-            uint32(slot + 1),
-            newState
-        )
+        CompositorWorkspaceManager.EmitShellAction(VulkanCapsuleProtocol.ShellActionWindowListChanged, winId, newState)
     }
 
     /// Sends `CompEventCloseRequested` to the owner of window <paramref name="slot"/>.
@@ -2780,7 +2963,7 @@ public shared class CompositorScene {
     public func RequestCloseWindow(slot int32) void {
         CompositorEventHub.Enqueue(
             _winOwner[slot],
-            uint32(slot + 1),
+            _winId[slot],
             VulkanCapsuleProtocol.CompEventCloseRequested,
             0U,
             0U,
@@ -2792,7 +2975,7 @@ public shared class CompositorScene {
     /// Sends `CompEventWindowMenuRequested` to both the window owner and any subscribed shell.
     /// @param slot Zero-based window slot index.
     public func RequestWindowMenu(slot int32) void {
-        let winId = uint32(slot + 1)
+        let winId = _winId[slot]
         CompositorEventHub.Enqueue(
             _winOwner[slot],
             winId,
@@ -2819,11 +3002,8 @@ public shared class CompositorScene {
     /// Jumps to <paramref name="winId"/> across workspaces, unminimizes if needed, and focuses it.
     /// @param winId One-based target window identifier.
     public func FocusAndJumpToWindow(winId uint32) void {
-        if winId == 0U || winId > uint32(MaxWindows) {
-            return
-        }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return
         }
         let targetWs = CompositorWorkspaceManager.GetWindowWorkspace(slot)
@@ -2855,7 +3035,7 @@ public shared class CompositorScene {
     /// Restores keyboard focus to the highest-MRU visible window in the active workspace after closing or minimizing.
     /// @param hiddenSlot Zero-based slot that was closed or minimized.
     public func RestoreFallbackFocusAfterHide(hiddenSlot int32) void {
-        if CapturedWinId == uint32(hiddenSlot + 1) {
+        if CapturedWinId != 0U && CapturedWinId == _winId[hiddenSlot] {
             let _ = ReleasePointerCapture()
         }
         let fb = CompositorWorkspaceManager.FindFallbackFocusSlot(
@@ -2863,7 +3043,7 @@ public shared class CompositorScene {
             hiddenSlot
         )
         if fb >= 0 {
-            let _ = FocusWindow(-1, uint32(fb + 1), out var newZ)
+            let _ = FocusWindow(-1, _winId[fb], out var newZ)
             let _ = newZ
         } else {
             let _ = ReleasePointerCapture()
@@ -2883,11 +3063,11 @@ public shared class CompositorScene {
             }
             return SipServiceProtocol.RpcOk
         }
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if ownerScope >= 0 && _winOwner[slot] != ownerScope {
@@ -2921,19 +3101,17 @@ public shared class CompositorScene {
             return false
         }
         CapturedWinId = 0U
-        if prev <= uint32(MaxWindows) {
-            let slot = int32(prev - 1U)
-            if _winActive[slot] != 0U {
-                CompositorEventHub.Enqueue(
-                    _winOwner[slot],
-                    prev,
-                    VulkanCapsuleProtocol.CompEventCaptureChanged,
-                    0U,
-                    0U,
-                    0U,
-                    0U
-                )
-            }
+        let slot = FindWindowSlot(prev)
+        if slot >= 0 {
+            CompositorEventHub.Enqueue(
+                _winOwner[slot],
+                prev,
+                VulkanCapsuleProtocol.CompEventCaptureChanged,
+                0U,
+                0U,
+                0U,
+                0U
+            )
         }
         MarkRectDirty(CursorX, CursorY, CursorX + 32U, CursorY + 32U)
         return true
@@ -2944,11 +3122,11 @@ public shared class CompositorScene {
     /// @param nonce Non-zero correlation nonce (auto-assigned when 0).
     /// @returns RpcOk when queued, or a negative RPC error code.
     public func PingWindow(winId uint32, nonce uint32) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         var effNonce = nonce
@@ -2971,11 +3149,11 @@ public shared class CompositorScene {
     /// @param nonce Echoed ping nonce.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func PongWindow(ownerScope int32, winId uint32, nonce uint32) int32 {
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if ownerScope >= 0 && _winOwner[slot] != ownerScope {
@@ -3000,11 +3178,11 @@ public shared class CompositorScene {
         outIsResponsive = true
         outPendingNonce = 0U
         outElapsedCycles = 0UL
-        if winId == 0U || winId > uint32(MaxWindows) {
+        if winId == 0U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let slot = int32(winId - 1U)
-        if _winActive[slot] == 0U {
+        let slot = FindWindowSlot(winId)
+        if slot < 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         let pending = _winPingNonce[slot]

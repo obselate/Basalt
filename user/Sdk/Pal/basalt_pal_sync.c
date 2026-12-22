@@ -55,6 +55,8 @@ static uint64_t g_ctrl_ep = 0ULL;
 static volatile uint64_t g_stdio_vaddr = 0ULL;
 static uint32_t g_stdin_cursor = 0U;
 static uint64_t g_tsc_hz = 2000000000ULL;
+static uint64_t g_boot_utc_sec = 0ULL;
+static uint64_t g_boot_utc_tsc = 0ULL;
 static uint64_t g_rng_state = 0x9E3779B97F4A7C15ULL;
 
 typedef struct pal_list_entry {
@@ -110,6 +112,12 @@ void SipSetStdioAddress(uint64_t stdio_vaddr) {
         uint64_t raw_tsc = SipVolatileReadU64(stdio_vaddr + 0x28ULL);
         if (raw_tsc >= 1000000ULL) {
             g_tsc_hz = raw_tsc;
+        }
+        uint64_t utc_sec = SipVolatileReadU64(stdio_vaddr + 0x30ULL);
+        uint64_t utc_tsc = SipVolatileReadU64(stdio_vaddr + 0x38ULL);
+        if (utc_sec > 0ULL) {
+            g_boot_utc_sec = utc_sec;
+            g_boot_utc_tsc = utc_tsc;
         }
     }
 }
@@ -740,13 +748,32 @@ void GetSystemTimeAsFileTime(pal_filetime_t *ft) {
     if (ft == NULL) {
         return;
     }
-    uint64_t ticks = 0ULL;
-    QueryUnbiasedInterruptTime(&ticks);
-    uint64_t epoch_2026 = 134100000000000000ULL + ticks;
-    ft->low = (uint32_t)(epoch_2026 & 0xFFFFFFFFULL);
-    ft->high = (uint32_t)(epoch_2026 >> 32);
+    uint64_t filetime = 0ULL;
+    if (g_boot_utc_sec > 0ULL) {
+        uint64_t now_tsc = SipRdtsc();
+        uint64_t hz = g_tsc_hz != 0ULL ? g_tsc_hz : 2000000000ULL;
+        uint64_t elapsed_ticks = now_tsc >= g_boot_utc_tsc ? (now_tsc - g_boot_utc_tsc) : 0ULL;
+        uint64_t elapsed_sec = elapsed_ticks / hz;
+        uint64_t rem_ticks = elapsed_ticks % hz;
+        uint64_t elapsed_100ns = (elapsed_sec * 10000000ULL) + ((rem_ticks * 10000000ULL) / hz);
+        filetime = ((g_boot_utc_sec + 11644473600ULL) * 10000000ULL) + elapsed_100ns;
+    } else {
+        uint64_t ticks = 0ULL;
+        QueryUnbiasedInterruptTime(&ticks);
+        filetime = 134100000000000000ULL + ticks;
+    }
+    ft->low = (uint32_t)(filetime & 0xFFFFFFFFULL);
+    ft->high = (uint32_t)(filetime >> 32);
 }
 PAL_IAT_ALIAS(GetSystemTimeAsFileTime);
+
+uint32_t QueueUserAPC(void *pfn_apc, void *thread_handle, uintptr_t data) {
+    (void)pfn_apc;
+    (void)thread_handle;
+    (void)data;
+    return 0U;
+}
+PAL_IAT_ALIAS(QueueUserAPC);
 
 int32_t BCryptGenRandom(void *alg, uint8_t *buf, uint32_t len, uint32_t flags) {
     (void)alg;
@@ -938,8 +965,48 @@ int WideCharToMultiByte(
 }
 PAL_IAT_ALIAS(WideCharToMultiByte);
 
+static int pal_wstr_ieq_ascii(const uint16_t *w, const char *a) {
+    if (w == NULL || a == NULL) {
+        return 0;
+    }
+    while (*w != 0U && *a != '\0') {
+        uint16_t wc = *w++;
+        unsigned char ac = (unsigned char)*a++;
+        if (wc >= 'A' && wc <= 'Z') {
+            wc = (uint16_t)(wc + ('a' - 'A'));
+        }
+        if (ac >= 'A' && ac <= 'Z') {
+            ac = (unsigned char)(ac + ('a' - 'A'));
+        }
+        if (wc != (uint16_t)ac) {
+            return 0;
+        }
+    }
+    return (*w == 0U && *a == '\0') ? 1 : 0;
+}
+
+static int pal_str_eq(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (*a++ != *b++) {
+            return 0;
+        }
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static int pal_is_known_sys_dll(const uint16_t *name) {
+    return pal_wstr_ieq_ascii(name, "kernel32.dll") ||
+           pal_wstr_ieq_ascii(name, "kernel32") ||
+           pal_wstr_ieq_ascii(name, "kernelbase.dll") ||
+           pal_wstr_ieq_ascii(name, "api-ms-win-core-sysinfo-l1-2-0.dll") ||
+           pal_wstr_ieq_ascii(name, "ntdll.dll");
+}
+
 void *GetModuleHandleW(const uint16_t *name) {
-    if (name == NULL) {
+    if (name == NULL || pal_is_known_sys_dll(name)) {
         return (void *)__ImageBase;
     }
     return NULL;
@@ -973,9 +1040,11 @@ uint32_t GetModuleFileNameW(void *mod, uint16_t *buf, uint32_t size) {
 PAL_IAT_ALIAS(GetModuleFileNameW);
 
 void *LoadLibraryExW(const uint16_t *name, void *file, uint32_t flags) {
-    (void)name;
     (void)file;
     (void)flags;
+    if (pal_is_known_sys_dll(name)) {
+        return (void *)__ImageBase;
+    }
     return NULL;
 }
 PAL_IAT_ALIAS(LoadLibraryExW);
@@ -986,9 +1055,58 @@ int FreeLibrary(void *mod) {
 }
 PAL_IAT_ALIAS(FreeLibrary);
 
+struct pal_systemtime;
+void GetSystemTime(struct pal_systemtime *st);
+
+int32_t NtQuerySystemInformation(uint32_t info_class, void *info, uint32_t info_len, uint32_t *return_len) {
+    (void)info_class;
+    (void)info;
+    (void)info_len;
+    if (return_len != NULL) {
+        *return_len = 0U;
+    }
+    return (int32_t)0xC0000002U;
+}
+PAL_IAT_ALIAS(NtQuerySystemInformation);
+
+uint8_t RtlDllShutdownInProgress(void) {
+    return 0U;
+}
+PAL_IAT_ALIAS(RtlDllShutdownInProgress);
+
+int32_t SetThreadDescription(void *thread_handle, const uint16_t *desc) {
+    (void)thread_handle;
+    (void)desc;
+    return 0;
+}
+PAL_IAT_ALIAS(SetThreadDescription);
+
 void *GetProcAddress(void *mod, const char *name) {
-    (void)mod;
-    (void)name;
+    if (mod == NULL || name == NULL) {
+        return NULL;
+    }
+    if (pal_str_eq(name, "GetSystemTimePreciseAsFileTime") ||
+        pal_str_eq(name, "GetSystemTimeAsFileTime")) {
+        return (void *)(uintptr_t)&GetSystemTimeAsFileTime;
+    }
+    if (pal_str_eq(name, "GetSystemTime")) {
+        return (void *)(uintptr_t)&GetSystemTime;
+    }
+    if (pal_str_eq(name, "QueryUnbiasedInterruptTime")) {
+        return (void *)(uintptr_t)&QueryUnbiasedInterruptTime;
+    }
+    if (pal_str_eq(name, "QueueUserAPC")) {
+        return (void *)(uintptr_t)&QueueUserAPC;
+    }
+    if (pal_str_eq(name, "NtQuerySystemInformation")) {
+        return (void *)(uintptr_t)&NtQuerySystemInformation;
+    }
+    if (pal_str_eq(name, "RtlDllShutdownInProgress")) {
+        return (void *)(uintptr_t)&RtlDllShutdownInProgress;
+    }
+    if (pal_str_eq(name, "SetThreadDescription")) {
+        return (void *)(uintptr_t)&SetThreadDescription;
+    }
     return NULL;
 }
 PAL_IAT_ALIAS(GetProcAddress);

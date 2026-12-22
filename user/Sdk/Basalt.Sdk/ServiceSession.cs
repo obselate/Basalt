@@ -349,21 +349,105 @@ namespace Basalt.Sdk
             return true;
         }
 
-        /// <summary>Stages an ASCII string into the upper ring path area at <see cref="SipServiceProtocol.RingPathOffset"/>.</summary>
-        /// <param name="asciiPath">ASCII string to stage (1..1024 characters).</param>
-        /// <returns>True when staged cleanly.</returns>
-        public bool WritePath(string asciiPath)
+        /// <summary>UTF-8 encodes a string path or hostname into the upper ring path area at <see cref="SipServiceProtocol.RingPathOffset"/>.</summary>
+        /// <param name="path">String path or hostname to encode (non-empty, no NUL, valid UTF-16).</param>
+        /// <param name="utf8ByteLength">Receives the exact encoded UTF-8 byte length written.</param>
+        /// <returns>True when encoded cleanly within <see cref="SipServiceProtocol.RingPathMaxBytes"/>.</returns>
+        public bool WritePath(string path, out int utf8ByteLength)
         {
-            if (!IsConnected || asciiPath == null || asciiPath.Length <= 0 || (uint)asciiPath.Length > SipServiceProtocol.RingPathMaxBytes)
+            utf8ByteLength = 0;
+            if (!IsConnected || path == null || path.Length <= 0)
             {
                 return false;
             }
             ulong dst = _ringAddress + SipServiceProtocol.RingPathOffset;
-            for (int i = 0; i < asciiPath.Length; i++)
+            return TryWriteUtf8String(dst, (int)SipServiceProtocol.RingPathMaxBytes, path, out utf8ByteLength);
+        }
+
+        /// <summary>UTF-8 encodes a string path or hostname into the upper ring path area at <see cref="SipServiceProtocol.RingPathOffset"/>.</summary>
+        /// <param name="path">String path or hostname to encode (non-empty, no NUL, valid UTF-16).</param>
+        /// <returns>True when encoded cleanly within <see cref="SipServiceProtocol.RingPathMaxBytes"/>.</returns>
+        public bool WritePath(string path)
+        {
+            return WritePath(path, out _);
+        }
+
+        /// <summary>Encodes a UTF-16 string into strict UTF-8 bytes at <paramref name="dst"/>, rejecting NUL characters and unpaired surrogates.</summary>
+        /// <param name="dst">Destination virtual address.</param>
+        /// <param name="maxBytes">Maximum byte capacity available at <paramref name="dst"/>.</param>
+        /// <param name="value">Source UTF-16 string.</param>
+        /// <param name="bytesWritten">Receives the exact encoded UTF-8 byte count.</param>
+        /// <returns>True when <paramref name="value"/> was non-empty, well-formed, and fit within <paramref name="maxBytes"/>.</returns>
+        public static bool TryWriteUtf8String(ulong dst, int maxBytes, string value, out int bytesWritten)
+        {
+            bytesWritten = 0;
+            if (dst == 0UL || maxBytes <= 0 || value == null || value.Length <= 0)
             {
-                BasaltAbi.WriteU8(dst + (ulong)i, (byte)asciiPath[i]);
+                return false;
+            }
+            int pos = 0;
+            for (int i = 0; i < value.Length; i++)
+            {
+                uint c = value[i];
+                if (c == 0U)
+                {
+                    return false;
+                }
+                if (c < 0x80U)
+                {
+                    if (pos + 1 > maxBytes)
+                    {
+                        return false;
+                    }
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)c);
+                }
+                else if (c < 0x800U)
+                {
+                    if (pos + 2 > maxBytes)
+                    {
+                        return false;
+                    }
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0xC0U | (c >> 6)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | (c & 0x3FU)));
+                }
+                else if (c >= 0xD800U && c <= 0xDBFFU)
+                {
+                    if (i + 1 >= value.Length)
+                    {
+                        return false;
+                    }
+                    uint low = value[++i];
+                    if (low < 0xDC00U || low > 0xDFFFU)
+                    {
+                        return false;
+                    }
+                    uint cp = 0x10000U + (((c - 0xD800U) << 10) | (low - 0xDC00U));
+                    if (pos + 4 > maxBytes)
+                    {
+                        return false;
+                    }
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0xF0U | (cp >> 18)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | ((cp >> 12) & 0x3FU)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | ((cp >> 6) & 0x3FU)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | (cp & 0x3FU)));
+                }
+                else if (c >= 0xDC00U && c <= 0xDFFFU)
+                {
+                    return false;
+                }
+                else
+                {
+                    if (pos + 3 > maxBytes)
+                    {
+                        return false;
+                    }
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0xE0U | (c >> 12)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | ((c >> 6) & 0x3FU)));
+                    BasaltAbi.WriteU8(dst + (ulong)pos++, (byte)(0x80U | (c & 0x3FU)));
+                }
             }
             BasaltAbi.MemoryFence();
+            bytesWritten = pos;
             return true;
         }
 

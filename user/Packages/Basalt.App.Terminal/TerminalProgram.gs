@@ -118,7 +118,7 @@ public shared class TerminalProgram {
         var running = true
         var ev BasaltWindowEvent = default
         while running {
-            let st = desktop.WaitEvent(out ev, 0UL)
+            let st = desktop.WaitEvent(out ev, SipAbi.NoDeadline)
             if st == -10 {
                 break
             }

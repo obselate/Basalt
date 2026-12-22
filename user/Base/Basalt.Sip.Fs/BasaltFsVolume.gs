@@ -326,6 +326,20 @@ public class BasaltFsVolume {
         }
     }
 
+    /// Aborts one uncommitted write stream owned by <paramref name="clientSlot"/> and reclaims its deferred extents.
+    /// @param clientSlot Calling client session slot index.
+    /// @param streamId One-based write stream identifier.
+    /// @returns RpcOk when aborted cleanly, or RpcErrInvalid when the stream is not owned by the caller.
+    public func AbortWriteStream(clientSlot int32, streamId uint64) int32 {
+        let s = _streams.ValidateOwner(streamId, clientSlot)
+        if s < 0 {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        _streams.AbortSlot(s, _metaCache, _alloc)
+        let _ = CommitMetadataAtomic()
+        return SipServiceProtocol.RpcOk
+    }
+
     /// Discards all cached VMOs and metadata cache blocks, aborts uncommitted streams, and remounts strictly from disk.
     /// @returns RpcOk on success, or RpcErrIo.
     public func RemountFromDisk() int32 {
@@ -2346,9 +2360,10 @@ public class BasaltFsVolume {
         outLen = 0U
         if (flags & SipServiceProtocol.FsFlagRingPath) != 0U {
             if name0 < SipServiceProtocol.RingPathOffset ||
+                name0 >= 4096UL ||
                 name1 == 0UL ||
                 name1 > uint64(SipServiceProtocol.RingPathMaxBytes) ||
-                (name0 + name1) > 4096UL {
+                name1 > (4096UL - name0) {
                 return false
             }
             SipAbi.MemCopy(PathScratchBase, ringVaddr + name0, name1)
