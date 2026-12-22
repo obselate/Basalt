@@ -335,9 +335,7 @@ public shared class NetworkSecurityRunner {
         ) != SipServiceProtocol.RpcOk {
             return 0xDEAD9127UL
         }
-        let rngSampleA = HardwareCsprng.NextU64(0x5155414C30303031UL)
-        let rngSampleB = HardwareCsprng.NextU64(0x5155414C30303032UL)
-        if rngSampleA == 0UL || rngSampleB == 0UL || rngSampleA == rngSampleB {
+        if (r1 & 0xFFFFFFFFUL) == 0UL || HardwareCsprng.IsSeeded || HardwareCsprng.NextU64(0x5155414C30303031UL) != 0UL {
             return 0xDEAD9128UL
         }
 

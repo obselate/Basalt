@@ -110,9 +110,11 @@ namespace Basalt.Kernel.Tasks
             hdr.BootFlags = (byte)((config.AutoHalt & 1u) |
                 ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
                 ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
-                ((uint)(UefiSipImageReader.ActiveBootSlot & 1u) << 3) |
+                ((UefiSipImageReader.ActiveBootSlot == 1 ? 1u : 0u) << 3) |
                 ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4) |
-                ((uint)(config.HardwareCompat & 1u) << 5));
+                ((uint)(config.HardwareCompat & 1u) << 5) |
+                ((UefiSipImageReader.ActiveBootSlot == 2 ? 1u : 0u) << 6) |
+                ((UefiSipImageReader.SlotLifecycleState == (byte)BootSlotLifecycleState.Promoting ? 1u : 0u) << 7));
             hdr.DeviceTableOffset = deviceTableOffset;
             hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;

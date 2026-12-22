@@ -212,6 +212,7 @@ namespace Basalt.Kernel.Tests
 
             VerifyBootSetForArch(isArm64: false, expectedMachine: 0x8664u, tags);
             VerifyBootSetForArch(isArm64: true, expectedMachine: 0xAA64u, tags);
+            VerifyBasaltSlotStateMachine();
         }
 
         /// <summary>Runs valid and adversarial <see cref="BootSetAuthenticator"/> cases for one target architecture.</summary>
@@ -295,6 +296,63 @@ namespace Basalt.Kernel.Tests
             byte[] badPolicyCfg = System.Text.Encoding.ASCII.GetBytes(
                 BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=memory-caps auto_halt=1", "1.0.0", kernel, sips));
             Assert(InvokeBootSetAuth(badPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "Disallowed Base OS policy must fail");
+        }
+
+        /// <summary>Verifies <see cref="BasaltSlotState"/> CRC-32 serialization, corruption rejection, and all A/B trial/rollback/promotion transitions.</summary>
+        private static void VerifyBasaltSlotStateMachine()
+        {
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            BasaltSlotRecord rec = new BasaltSlotRecord
+            {
+                Magic = BasaltSlotState.ExpectedMagic,
+                Version = BasaltSlotState.ExpectedVersion,
+                State = BootSlotLifecycleState.TrialPending,
+                Sequence = 10UL,
+                AttemptsRemaining = 1u,
+                PendingOtaStampSec = 1800000500UL,
+                ConfirmedOtaStampSec = 1800000100UL
+            };
+            BasaltSlotState.Serialize(in rec, buf);
+            Assert(BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out BasaltSlotRecord parsed), "Valid slot state must parse");
+            Assert(parsed.State == BootSlotLifecycleState.TrialPending, "Parsed state mismatch");
+            Assert(parsed.Sequence == 10UL && parsed.AttemptsRemaining == 1u, "Parsed sequence/attempts mismatch");
+            Assert(parsed.PendingOtaStampSec == 1800000500UL && parsed.ConfirmedOtaStampSec == 1800000100UL, "Parsed stamps mismatch");
+
+            buf[20] ^= 0x01;
+            Assert(!BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out _), "Corrupt slot state CRC must be rejected");
+            buf[20] ^= 0x01;
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: false, in parsed, hasMatchingVolatileHandoff: false, out BootSlotAction act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Missing slot file must boot primary");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in parsed, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord next);
+            Assert(act == BootSlotAction.ChainloadNextAsTrial, "TrialPending with attempts must chainload NEXT");
+            Assert(next.State == BootSlotLifecycleState.TrialBooting && next.AttemptsRemaining == 0u && next.Sequence == 11UL, "TrialPending transition mismatch");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "TrialBooting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in next, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rolled);
+            Assert(act == BootSlotAction.RollbackFailedTrial, "Unconfirmed TrialBooting without handoff must roll back");
+            Assert(rolled.State == BootSlotLifecycleState.RolledBack && rolled.ConfirmedOtaStampSec == 1800000100UL && rolled.PendingOtaStampSec == 0UL, "Rollback must preserve confirmed floor and clear pending");
+
+            BasaltSlotRecord zeroAttempts = parsed;
+            zeroAttempts.AttemptsRemaining = 0u;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in zeroAttempts, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord rbZero);
+            Assert(act == BootSlotAction.RollbackFailedTrial && rbZero.State == BootSlotLifecycleState.RolledBack, "TrialPending with zero attempts must roll back");
+
+            BasaltSlotRecord promoting = parsed;
+            promoting.State = BootSlotLifecycleState.Promoting;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: false, out act, out BasaltSlotRecord promNext);
+            Assert(act == BootSlotAction.ChainloadNextForPromotion && promNext.State == BootSlotLifecycleState.Promoting && promNext.Sequence == 11UL, "Promoting without handoff must chainload NEXT to finish promotion");
+
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in promoting, hasMatchingVolatileHandoff: true, out act, out _);
+            Assert(act == BootSlotAction.BootNextSlotDirectly, "Promoting with volatile handoff must boot NEXT directly");
+
+            BasaltSlotRecord confirmed = parsed;
+            confirmed.State = BootSlotLifecycleState.Confirmed;
+            BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in confirmed, hasMatchingVolatileHandoff: false, out act, out _);
+            Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Confirmed state must boot primary");
         }
 
         /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>

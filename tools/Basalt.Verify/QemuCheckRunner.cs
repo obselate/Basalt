@@ -2183,6 +2183,7 @@ namespace Basalt.Verify
                 nvmeTargetImg: targetNvme,
                 bootFromNvme: false);
 
+            string usbLocalDevHash;
             using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
                 installPsi.ArgumentList.Add("-netdev");
@@ -2203,6 +2204,7 @@ namespace Basalt.Verify
                             qmpSock,
                             [
                                 "install status",
+                                "file hash /system/keys/local-dev.pub",
                                 "install inspect",
                                 "install run target:nvme",
                                 "net dhcp",
@@ -2240,6 +2242,8 @@ namespace Basalt.Verify
                             throw new InvalidOperationException($"USB installer expected secure_boot=1 setup_mode=0, got sb={sbEv.GetUInt64("secure_boot")} sm={sbEv.GetUInt64("setup_mode")}");
                         }
                         AssertAuditEvent(TelemetryParser.RequirePass(instEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                        usbLocalDevHash = ExtractFileHashFnv1a64(installLog, "2649");
+                        Console.WriteLine($"[VERIFY] Clean install A local-dev.pub fnv1a_64={usbLocalDevHash}");
                     }
                     finally
                     {
@@ -2256,7 +2260,21 @@ namespace Basalt.Verify
             }
 
             DualBootInstallerDiskHelper.VerifyDualBootPreservationAndInstall(targetNvme, foreignCanarySha256, isArm64: false);
-            Console.WriteLine("[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BasaltFS + A/B ESP installed)");
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint stagedState,
+                out ulong stagedSeq,
+                out uint stagedAttempts,
+                out ulong stagedPendingStamp,
+                out ulong stagedConfirmedStamp);
+            if (stagedState != 1u || stagedAttempts != 1u || stagedPendingStamp == 0UL)
+            {
+                throw new InvalidOperationException($"Expected TrialPending OTA slot after `install update`, got state={stagedState} attempts={stagedAttempts} pending={stagedPendingStamp}");
+            }
+            string stagedNvmeBackup = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-staged.img");
+            File.Copy(targetNvme, stagedNvmeBackup, overwrite: true);
+            Console.WriteLine($"[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BASALT.NEXT TrialPending seq={stagedSeq} pending={stagedPendingStamp})");
 
             if (File.Exists(serialCold))
             {
@@ -2273,7 +2291,8 @@ namespace Basalt.Verify
                 nvmeTargetImg: targetNvme,
                 bootFromNvme: true);
 
-            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) cold boot from installed NVMe alone under OVMF SMM Secure Boot...");
+            string nvmeLocalDevHash;
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) trial boot + auto-promotion from installed NVMe under OVMF SMM Secure Boot...");
             using (Process coldProc = Process.Start(coldPsi) ?? throw new InvalidOperationException("Failed to start QEMU for installed NVMe cold boot"))
             {
                 coldProc.StandardInput.Close();
@@ -2282,10 +2301,12 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 25000);
+                    Thread.Sleep(2500);
                     SendQmpCommandLines(
                         qmpSock,
                         [
                             "install status",
+                            "file hash /system/keys/local-dev.pub",
                             "file write /users/default/work/installed_ok.txt text:\"nvme_secboot_installed_ok\"",
                             "volume sync",
                             "system halt"
@@ -2309,21 +2330,26 @@ namespace Basalt.Verify
                     TelemetryEvent coldSb = TelemetryParser.RequirePass(coldEvents, "early_boot", "uefi_secboot");
                     if (coldSb.GetUInt64("secure_boot") != 1 ||
                         coldSb.GetUInt64("setup_mode") != 0 ||
-                        coldSb.GetUInt64("slot") != 0 ||
                         coldSb.GetUInt64("nvram_boot") != 1)
                     {
-                        throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 slot=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} slot={coldSb.GetUInt64("slot")} nvram={coldSb.GetUInt64("nvram_boot")}");
+                        throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} nvram={coldSb.GetUInt64("nvram_boot")}");
                     }
                     TelemetryEvent coldAuth = TelemetryParser.RequirePass(coldEvents, "early_boot", "boot_set_auth");
-                    if (coldAuth.GetUInt64("slot") != 0 || coldAuth.GetUInt64("strict") != 1 || coldAuth.GetUInt64("verified_sips") != 7)
+                    if (coldAuth.GetUInt64("slot") != 2 || coldAuth.GetUInt64("strict") != 1 || coldAuth.GetUInt64("verified_sips") != 7)
                     {
-                        throw new InvalidOperationException("Installed NVMe cold boot expected boot_set_auth slot=0 strict=1 verified_sips=7");
+                        throw new InvalidOperationException($"Installed NVMe trial boot expected boot_set_auth slot=2 strict=1 verified_sips=7, got slot={coldAuth.GetUInt64("slot")} strict={coldAuth.GetUInt64("strict")} sips={coldAuth.GetUInt64("verified_sips")}");
                     }
                     if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("Installed NVMe cold boot expected images_verified=7");
                     }
                     AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                    nvmeLocalDevHash = ExtractFileHashFnv1a64(coldLog, "2649");
+                    if (string.Equals(usbLocalDevHash, nvmeLocalDevHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"Two clean installs with identical BOOT.CFG reused local-dev.pub hash {nvmeLocalDevHash}");
+                    }
+                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub distinct fnv1a_64={nvmeLocalDevHash}");
                 }
                 finally
                 {
@@ -2337,7 +2363,79 @@ namespace Basalt.Verify
                     }
                 }
             }
-            Console.WriteLine("[VERIFY] QEMU Installed NVMe cold boot under Secure Boot + Boot005A NVRAM registration ok (sb=1, slot=0, nvram_boot=1, images=7, delta=0)");
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint promotedState,
+                out _,
+                out _,
+                out ulong promotedPending,
+                out ulong promotedConfirmed);
+            if (promotedState != 0u || promotedPending != 0UL || promotedConfirmed != stagedPendingStamp)
+            {
+                throw new InvalidOperationException($"Expected Confirmed slot after trial health check, got state={promotedState} pending={promotedPending} confirmed={promotedConfirmed} expected={stagedPendingStamp}");
+            }
+            Console.WriteLine($"[VERIFY] QEMU Installed NVMe trial boot promoted BASALT.NEXT -> BASALT (state=Confirmed, confirmed_ota={promotedConfirmed})");
+
+            string faultTamperedNext = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-next.img");
+            File.Copy(stagedNvmeBackup, faultTamperedNext, overwrite: true);
+            DualBootInstallerDiskHelper.TamperEspFileByte(faultTamperedNext, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.NEXT/CONSOLE.EXE");
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultTamperedNext, "tampered-next", expectedSlot: 0, expectedFinalState: 3u);
+
+            string faultUnconfirmed = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-unconfirmed.img");
+            File.Copy(stagedNvmeBackup, faultUnconfirmed, overwrite: true);
+            DualBootInstallerDiskHelper.WriteEspSlotState(faultUnconfirmed, DualBootInstallerDiskHelper.TargetEspFirstLba, 2u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultUnconfirmed, "unconfirmed-trial", expectedSlot: 0, expectedFinalState: 3u);
+
+            string faultPromoting = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-promoting.img");
+            File.Copy(stagedNvmeBackup, faultPromoting, overwrite: true);
+            DualBootInstallerDiskHelper.WriteEspSlotState(faultPromoting, DualBootInstallerDiskHelper.TargetEspFirstLba, 4u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
+            DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(faultPromoting);
+            RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultPromoting, "mid-promoting-recovery", expectedSlot: 2, expectedFinalState: 0u);
+            Console.WriteLine("[VERIFY] QEMU x64 A/B power-loss & failure-injection checks ok (tampered-next, unconfirmed-trial, mid-promoting-recovery)");
+
+            string serialPersist = Path.Combine(repoRoot, "artifacts", "serial-nvme-key-persist.log");
+            string varsPersist = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.keypersist.fd");
+            File.Copy(varsEnrolled, varsPersist, overwrite: true);
+            if (File.Exists(serialPersist))
+            {
+                File.Delete(serialPersist);
+            }
+            var persistPsi = BuildSecBootQemuPsi(repoRoot, secCode, varsPersist, serialPersist, qmpSock, useKvm, usbInstallerImg: null, nvmeTargetImg: targetNvme, bootFromNvme: true);
+            using (Process pProc = Process.Start(persistPsi) ?? throw new InvalidOperationException("Failed to start QEMU for local-dev key persistence check"))
+            {
+                pProc.StandardInput.Close();
+                pProc.BeginOutputReadLine();
+                pProc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(pProc, serialPersist, "[PASS] BOOT_READY", 25000);
+                    SendQmpCommandLines(qmpSock, ["file hash /system/keys/local-dev.pub", "system halt"], interCommandDelayMs: 600);
+                    if (!pProc.WaitForExit(20000))
+                    {
+                        pProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("Local-dev key persistence reboot did not halt");
+                    }
+                    pProc.WaitForExit();
+                    string persistHash = ExtractFileHashFnv1a64(File.ReadAllText(serialPersist), "2649");
+                    if (!string.Equals(nvmeLocalDevHash, persistHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"local-dev.pub changed across cold reboot: before={nvmeLocalDevHash} after={persistHash}");
+                    }
+                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub persisted across cold reboot (fnv1a_64={persistHash})");
+                }
+                finally
+                {
+                    if (!pProc.HasExited)
+                    {
+                        pProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
 
             DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(targetNvme);
             if (File.Exists(serialFallback))
@@ -2443,6 +2541,137 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Tampered-SIP Base OS ESP was not rejected before root_handoff");
             }
             Console.WriteLine("[VERIFY] QEMU x64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE halted before Supervisor)");
+        }
+
+        /// <summary>Executes one OVMF SMM Secure Boot cold boot against a fault-injected NVMe disk copy and asserts the expected active slot and resulting BASALT.SLOT state.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="secCode">Path to OVMF_CODE.secboot.4m.fd.</param>
+        /// <param name="varsEnrolled">Path to enrolled OVMF_VARS template.</param>
+        /// <param name="qmpSock">QMP socket path.</param>
+        /// <param name="useKvm">True when KVM is available.</param>
+        /// <param name="nvmeImg">Fault-injected NVMe disk image path.</param>
+        /// <param name="label">Short diagnostic label for logs and filenames.</param>
+        /// <param name="expectedSlot">Expected `boot_set_auth` slot (0=BASALT, 1=BASALT.PREV, 2=BASALT.NEXT).</param>
+        /// <param name="expectedFinalState">Expected durable `BASALT.SLOT` state after boot (0=Confirmed, 3=RolledBack).</param>
+        private static void RunNvmeSlotFaultBootCheck(
+            string repoRoot,
+            string secCode,
+            string varsEnrolled,
+            string qmpSock,
+            bool useKvm,
+            string nvmeImg,
+            string label,
+            ulong expectedSlot,
+            uint expectedFinalState)
+        {
+            string varsCopy = Path.Combine(repoRoot, "artifacts", $"OVMF_VARS.fault.{label}.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", $"serial-nvme-fault-{label}.log");
+            File.Copy(varsEnrolled, varsCopy, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            var psi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsCopy,
+                serialLog,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: null,
+                nvmeTargetImg: nvmeImg,
+                bootFromNvme: true);
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) NVMe A/B fault check '{label}'...");
+            using (Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start QEMU for NVMe fault check '{label}'"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 25000);
+                    if (expectedSlot == 2UL)
+                    {
+                        Thread.Sleep(2500);
+                    }
+                    SendQmpCommandLines(qmpSock, ["install status", "system halt"], interCommandDelayMs: 600);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException($"NVMe fault check '{label}' did not halt after `system halt`");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected exit 33, got {proc.ExitCode}");
+                    }
+                    string outLog = File.ReadAllText(serialLog);
+                    List<TelemetryEvent> events = TelemetryParser.Parse(outLog);
+                    TelemetryEvent auth = TelemetryParser.RequirePass(events, "early_boot", "boot_set_auth");
+                    if (auth.GetUInt64("slot") != expectedSlot || auth.GetUInt64("strict") != 1 || auth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected slot={expectedSlot} strict=1 sips=7, got slot={auth.GetUInt64("slot")} strict={auth.GetUInt64("strict")} sips={auth.GetUInt64("verified_sips")}");
+                    }
+                    if (TelemetryParser.RequirePass(events, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException($"NVMe fault check '{label}' expected images_verified=7");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                nvmeImg,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint finalState,
+                out _,
+                out _,
+                out _,
+                out _);
+            if (finalState != expectedFinalState)
+            {
+                throw new InvalidOperationException($"NVMe fault check '{label}' expected final BASALT.SLOT state={expectedFinalState}, got {finalState}");
+            }
+        }
+
+        /// <summary>Extracts the 16-hex-digit `fnv1a_64` value from `file hash` console UART output after confirming the reported byte count.</summary>
+        /// <param name="serialLog">Captured serial UART log text.</param>
+        /// <param name="expectedBytes">Expected decimal file byte length string.</param>
+        /// <returns>Extracted `0x...` 64-bit FNV-1a hash string.</returns>
+        private static string ExtractFileHashFnv1a64(string serialLog, string expectedBytes)
+        {
+            if (!serialLog.Contains(expectedBytes, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Expected file hash output with byte count {expectedBytes} in serial log");
+            }
+            const string marker = "fnv1a_64";
+            int idx = serialLog.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                throw new InvalidOperationException("Missing fnv1a_64 row in serial log");
+            }
+            int hexIdx = serialLog.IndexOf("0x", idx, StringComparison.Ordinal);
+            if (hexIdx < 0 || hexIdx + 18 > serialLog.Length)
+            {
+                throw new InvalidOperationException("Missing 16-digit hex fnv1a_64 digest in serial log");
+            }
+            string digest = serialLog.Substring(hexIdx, 18);
+            if (string.Equals(digest, "0x0000000000000000", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Unexpected zero fnv1a_64 digest for local-dev.pub");
+            }
+            return digest;
         }
 
         /// <summary>Executes one short OVMF SMM Secure Boot run for enrollment or tampered-image rejection checks.</summary>

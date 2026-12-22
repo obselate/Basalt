@@ -327,6 +327,7 @@ namespace Basalt.Verify
             string[] expectedFiles =
             [
                 $"EFI/BOOT/{kernName}",
+                "EFI/BOOT/BASALT.SLOT",
                 $"EFI/BASALT/{kernName}",
                 "EFI/BASALT/BOOT.CFG",
                 "EFI/BASALT/NVRAM.REQ",
@@ -335,7 +336,10 @@ namespace Basalt.Verify
                 "EFI/BASALT/FS.EXE",
                 "EFI/BASALT/CONSOLE.EXE",
                 "EFI/BASALT.PREV/SUPERVISOR.EXE",
-                "EFI/BASALT.PREV/BOOT.CFG"
+                "EFI/BASALT.PREV/BOOT.CFG",
+                $"EFI/BASALT.NEXT/{kernName}",
+                "EFI/BASALT.NEXT/SUPERVISOR.EXE",
+                "EFI/BASALT.NEXT/BOOT.CFG"
             ];
             foreach (string relPath in expectedFiles)
             {
@@ -344,6 +348,82 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"Installed target ESP missing required file '{relPath}'");
                 }
             }
+        }
+
+        /// <summary>Reads and CRC-32-validates `\EFI\BOOT\BASALT.SLOT` from Partition 1 of <paramref name="diskPath"/>.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="state">Receives lifecycle state code (0=Confirmed, 1=TrialPending, 2=TrialBooting, 3=RolledBack, 4=Promoting).</param>
+        /// <param name="seq">Receives monotonic transition sequence number.</param>
+        /// <param name="attempts">Receives remaining trial attempts.</param>
+        /// <param name="pendingStamp">Receives pending OTA timestamp.</param>
+        /// <param name="confirmedStamp">Receives confirmed OTA anti-rollback floor timestamp.</param>
+        internal static void ReadEspSlotState(
+            string diskPath,
+            ulong espFirstLba,
+            out uint state,
+            out ulong seq,
+            out uint attempts,
+            out ulong pendingStamp,
+            out ulong confirmedStamp)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            byte[] buf = ReadFileBytes(fs, fat, "EFI/BOOT/BASALT.SLOT");
+            if (buf.Length != 512)
+            {
+                throw new InvalidOperationException($"Unexpected BASALT.SLOT size: {buf.Length}");
+            }
+            uint storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(508, 4));
+            uint actualCrc = ComputeCrc32(buf.AsSpan(0, 508));
+            ulong magic = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(0, 8));
+            if (storedCrc != actualCrc || magic != 0x3154_4C53_544C_5342UL)
+            {
+                throw new InvalidOperationException("Invalid BASALT.SLOT magic or CRC-32");
+            }
+            state = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(12, 4));
+            seq = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(16, 8));
+            attempts = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(24, 4));
+            pendingStamp = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(32, 8));
+            confirmedStamp = BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(40, 8));
+        }
+
+        /// <summary>Overwrites `\EFI\BOOT\BASALT.SLOT` in place on <paramref name="diskPath"/> with a CRC-32-valid 512-byte state record for fault-injection testing.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="state">Lifecycle state code to write.</param>
+        /// <param name="seq">Monotonic sequence number to write.</param>
+        /// <param name="attempts">Remaining trial attempts to write.</param>
+        /// <param name="pendingStamp">Pending OTA timestamp to write.</param>
+        /// <param name="confirmedStamp">Confirmed OTA anti-rollback floor timestamp to write.</param>
+        internal static void WriteEspSlotState(
+            string diskPath,
+            ulong espFirstLba,
+            uint state,
+            ulong seq,
+            uint attempts,
+            ulong pendingStamp,
+            ulong confirmedStamp)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            if (!TryFindPath(fs, fat, "EFI/BOOT/BASALT.SLOT", out uint firstCl, out uint sz, out _, out _) || firstCl < 2u || sz != 512u)
+            {
+                throw new InvalidOperationException("Cannot locate valid 512-byte EFI/BOOT/BASALT.SLOT on ESP");
+            }
+            byte[] buf = new byte[512];
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), 0x3154_4C53_544C_5342UL);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(8, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), state);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(16, 8), seq);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(24, 4), attempts);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(32, 8), pendingStamp);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(40, 8), confirmedStamp);
+            uint crc = ComputeCrc32(buf.AsSpan(0, 508));
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(508, 4), crc);
+            long bytePos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(firstCl - 2u) * fat.SecPerClus)) * 512UL);
+            WriteAt(fs, bytePos, buf);
+            fs.Flush(flushToDisk: false);
         }
 
         /// <summary>Deletes \EFI\BASALT\SUPERVISOR.EXE from Partition 1 of <paramref name="diskPath"/> while preserving \EFI\BASALT.PREV\ to exercise A/B Slot B fallback.</summary>

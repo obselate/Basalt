@@ -1058,19 +1058,34 @@ namespace Basalt.Verify
             }
 
             DualBootInstallerDiskHelper.VerifyDualBootPreservationAndInstall(targetNvme, foreignCanarySha256, isArm64: true);
-            Console.WriteLine("[VERIFY] ARM64 dual-boot NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact)");
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint armStagedState,
+                out ulong armStagedSeq,
+                out uint armStagedAttempts,
+                out ulong armStagedPending,
+                out ulong armStagedConfirmed);
+            if (armStagedState != 1u || armStagedAttempts != 1u)
+            {
+                throw new InvalidOperationException($"ARM64 expected TrialPending after `install update`, got state={armStagedState} attempts={armStagedAttempts}");
+            }
+            string armStagedBackup = Path.Combine(repoRoot, "artifacts", "basalt-arm64-dualboot-nvme-staged.img");
+            File.Copy(targetNvme, armStagedBackup, overwrite: true);
+            Console.WriteLine($"[VERIFY] ARM64 dual-boot NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BASALT.NEXT TrialPending seq={armStagedSeq})");
 
             if (File.Exists(serialCold))
             {
                 File.Delete(serialCold);
             }
             List<string> coldArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialCold, qmpSock, null, targetNvme, bootFromNvme: true);
-            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) cold boot from installed NVMe alone...");
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) trial boot + auto-promotion from installed NVMe alone...");
             using (Process coldProc = StartQemu(qemuPath, coldArgs, repoRoot))
             {
                 try
                 {
                     WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 150000);
+                    Thread.Sleep(6000);
                     SendQmpCommandLines(qmpSock, ["install status", "system halt"], interCommandDelayMs: 3000);
                     if (!coldProc.WaitForExit(90000))
                     {
@@ -1086,12 +1101,17 @@ namespace Basalt.Verify
                     }
                     List<TelemetryEvent> coldEvents = TelemetryParser.Parse(coldOut);
                     AssertCommonArm64EarlyBootEvents(coldEvents, "arm64-nvme-cold");
+                    TelemetryEvent coldAuth = TelemetryParser.RequirePass(coldEvents, "early_boot", "boot_set_auth");
+                    if (coldAuth.GetUInt64("slot") != 2 || coldAuth.GetUInt64("strict") != 1 || coldAuth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException($"ARM64 trial boot expected boot_set_auth slot=2 strict=1 verified_sips=7, got slot={coldAuth.GetUInt64("slot")}");
+                    }
                     if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
                     {
                         throw new InvalidOperationException("ARM64 installed NVMe cold boot expected images_verified=7");
                     }
                     AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                    Console.WriteLine("[VERIFY] QEMU ARM64 USB-to-NVMe dual-boot install + cold NVMe boot behind SMMUv3 ok (images=7, delta=0)");
+                    Console.WriteLine("[VERIFY] QEMU ARM64 USB-to-NVMe dual-boot install + trial NVMe boot behind SMMUv3 ok (slot=2, images=7, delta=0)");
                 }
                 finally
                 {
@@ -1105,6 +1125,74 @@ namespace Basalt.Verify
                     }
                 }
             }
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint armPromotedState,
+                out _,
+                out _,
+                out _,
+                out _);
+            if (armPromotedState != 0u)
+            {
+                throw new InvalidOperationException($"ARM64 expected Confirmed slot after trial boot health check, got state={armPromotedState}");
+            }
+
+            string armFaultUnconfirmed = Path.Combine(repoRoot, "artifacts", "basalt-arm64-dualboot-nvme-unconfirmed.img");
+            string serialArmRollback = Path.Combine(repoRoot, "artifacts", "serial-arm64-nvme-rollback.log");
+            File.Copy(armStagedBackup, armFaultUnconfirmed, overwrite: true);
+            DualBootInstallerDiskHelper.WriteEspSlotState(armFaultUnconfirmed, DualBootInstallerDiskHelper.TargetEspFirstLba, 2u, armStagedSeq + 1UL, 0u, armStagedPending, armStagedConfirmed);
+            if (File.Exists(serialArmRollback))
+            {
+                File.Delete(serialArmRollback);
+            }
+            List<string> rbArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialArmRollback, qmpSock, null, armFaultUnconfirmed, bootFromNvme: true);
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) unconfirmed trial automatic rollback check...");
+            using (Process rbProc = StartQemu(qemuPath, rbArgs, repoRoot))
+            {
+                try
+                {
+                    WaitForSerialMarker(rbProc, serialArmRollback, "[PASS] BOOT_READY", 150000);
+                    SendQmpCommandLines(qmpSock, ["system halt"], interCommandDelayMs: 1000);
+                    if (!rbProc.WaitForExit(90000))
+                    {
+                        rbProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("ARM64 unconfirmed trial rollback did not power off after `system halt`");
+                    }
+                    rbProc.WaitForExit();
+                    string rbOut = File.ReadAllText(serialArmRollback);
+                    List<TelemetryEvent> rbEvents = TelemetryParser.Parse(rbOut);
+                    TelemetryEvent rbAuth = TelemetryParser.RequirePass(rbEvents, "early_boot", "boot_set_auth");
+                    if (rbAuth.GetUInt64("slot") != 0 || rbAuth.GetUInt64("strict") != 1 || rbAuth.GetUInt64("verified_sips") != 7)
+                    {
+                        throw new InvalidOperationException($"ARM64 rollback expected slot=0 strict=1 verified_sips=7, got slot={rbAuth.GetUInt64("slot")}");
+                    }
+                }
+                finally
+                {
+                    if (!rbProc.HasExited)
+                    {
+                        rbProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                armFaultUnconfirmed,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint armRbState,
+                out _,
+                out _,
+                out _,
+                out _);
+            if (armRbState != 3u)
+            {
+                throw new InvalidOperationException($"ARM64 rollback expected BASALT.SLOT state=RolledBack(3), got {armRbState}");
+            }
+            Console.WriteLine("[VERIFY] QEMU ARM64 unconfirmed trial automatic rollback ok (slot=0, state=RolledBack)");
         }
 
         /// <summary>Builds a qemu-system-aarch64 argument vector with SMMUv3, xHCI, usb-kbd, optional usb-storage live media, and dual-boot target NVMe disk.</summary>

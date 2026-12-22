@@ -484,7 +484,7 @@ public shared class PackageServiceHost {
 
         RemovePackageFilesOnFs(_idTmp, idLen, (flags & BpkgProtocol.PkgFlagPurgeAppData) != 0U)
         _pkgActive[pkgSlot] = 0U
-        SyncFsVolume()
+        let _ = SyncFsVolume()
         return SipServiceProtocol.RpcOk
     }
 
@@ -2534,31 +2534,82 @@ public shared class PackageServiceHost {
             }
         }
 
-        StopAllDynamicServicesForPkg(existingSlot, true)
-
-        if _parsed.Tier == BpkgProtocol.TierPublisher && (!hasPinnedPub || rotatedPub) {
-            BpkgArchiveAndManifest.CopySignerHybridPub(baseAddr, _parsed.SigFileOffset, _newSignerPub)
-            if !WritePublisherKeyOnFs(_parsed.Publisher, _parsed.PublisherLen, _newSignerPub) {
-                outR0 = 1UL
-                return SipServiceProtocol.RpcErrIo
-            }
-        }
-        if _parsed.Tier == BpkgProtocol.TierOfficialRelease && _parsed.TimestampUnixSec > minTier1Stamp {
-            let _ = WriteTier1StampOnFs(_parsed.TimestampUnixSec)
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        let svcRoot = LookupPathLiteral("/system/services")
+        let keysRoot = LookupPathLiteral("/system/keys")
+        if pkgsRoot == 0U || svcRoot == 0U || keysRoot == 0U {
+            return SipServiceProtocol.RpcErrIo
         }
 
-        if !ExtractArchiveToBasaltFs(baseAddr, _parsed) {
+        if !ExtractArchiveToStageDir(baseAddr, _parsed) {
+            CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, 0U)
             outR0 = 2UL
             return SipServiceProtocol.RpcErrIo
         }
 
-        StoreParsedManifestInSlot(existingSlot, _parsed)
-        SerializeGrantFromSlot(existingSlot, _grantBuf)
-        if !WriteGrantRecordOnFs(_parsed.Id, _parsed.IdLen, _grantBuf) {
+        var txFlags uint32 = 0U
+        if _parsed.Tier == BpkgProtocol.TierPublisher && (!hasPinnedPub || rotatedPub) {
+            BpkgArchiveAndManifest.CopySignerHybridPub(baseAddr, _parsed.SigFileOffset, _newSignerPub)
+            if !WritePublisherKeyOnFs(_parsed.Publisher, _parsed.PublisherLen, _newSignerPub, true) {
+                CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags | 1U)
+                outR0 = 1UL
+                return SipServiceProtocol.RpcErrIo
+            }
+            txFlags = txFlags | 1U
+        }
+        if _parsed.Tier == BpkgProtocol.TierOfficialRelease && _parsed.TimestampUnixSec > minTier1Stamp {
+            if !WriteTier1StampOnFs(_parsed.TimestampUnixSec, true) {
+                CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags | 2U)
+                outR0 = 4UL
+                return SipServiceProtocol.RpcErrIo
+            }
+            txFlags = txFlags | 2U
+        }
+
+        SerializeGrantFromParsed(_parsed, _grantBuf)
+        if !WriteGrantRecordOnFs(_parsed.Id, _parsed.IdLen, _grantBuf, true) {
+            CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags)
             outR0 = 3UL
             return SipServiceProtocol.RpcErrIo
         }
-        SyncFsVolume()
+
+        if !SyncFsVolume() {
+            CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags)
+            outR0 = 5UL
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        let txBuf = [144]uint8{}
+        BuildPackageTxRecord(
+            txBuf,
+            txFlags,
+            _parsed.TimestampUnixSec,
+            _parsed.Id,
+            _parsed.IdLen,
+            _parsed.Publisher,
+            _parsed.PublisherLen
+        )
+        var txWriteOk = WritePkgTxJournal(svcRoot, txBuf)
+        SipHeap.Release(txBuf)
+        if !txWriteOk {
+            CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags)
+            outR0 = 6UL
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        StopAllDynamicServicesForPkg(existingSlot, true)
+
+        if !ApplyPendingPackageTransaction(
+            txFlags,
+            _parsed.Id,
+            _parsed.IdLen,
+            _parsed.Publisher,
+            _parsed.PublisherLen
+        ) {
+            outR0 = 7UL
+            return SipServiceProtocol.RpcErrIo
+        }
+        StoreParsedManifestInSlot(existingSlot, _parsed)
 
         if (_parsed.Kind == BpkgProtocol.KindService || _parsed.Kind == BpkgProtocol.KindBundle) &&
             _parsed.AutoStart != 0U {
@@ -3127,6 +3178,7 @@ public shared class PackageServiceHost {
 
     /// Scans `/system/services/*.grant` on cold boot, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and auto-starts verified services.
     private func DiscoverInstalledPackagesOnFs() void {
+        RecoverPendingPackageTransactionOnFs()
         var p int32 = 0
         while p < _pkgCap {
             if !IsPackageReferencedByActiveService(p) {
@@ -3559,7 +3611,7 @@ public shared class PackageServiceHost {
             _localDevError = SipServiceProtocol.RpcErrKeyPersistFailed
             return
         }
-        SyncFsVolume()
+        let _ = SyncFsVolume()
 
         let checkSeedIno = LookupChildLiteral(keysIno, "local-dev.seed")
         let checkPubIno = LookupChildLiteral(keysIno, "local-dev.pub")
@@ -3592,17 +3644,27 @@ public shared class PackageServiceHost {
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
     /// @param parsed Validated manifest metadata.
     /// @returns True when all files were written to BasaltFS v2.
-    private func ExtractArchiveToBasaltFs(baseAddr uint64, parsed BpkgParsedManifest) bool {
+    /// Extracts <paramref name="parsed"/> into staging directory `/pkgs/.stage.<id>/`, verifies manifest and signature files, and leaves any active `/pkgs/<id>/` untouched.
+    /// @param baseAddr Mapped `.bpkg` archive base address.
+    /// @param parsed Validated archive manifest header.
+    /// @returns True when all archive files and `/apps/<id>/` were staged cleanly.
+    private func ExtractArchiveToStageDir(baseAddr uint64, parsed BpkgParsedManifest) bool {
         let pkgsRoot = LookupPathLiteral("/pkgs")
         if pkgsRoot == 0U {
             return false
         }
-        let existingPkgDir = LookupChildSlice(pkgsRoot, parsed.Id, 0, parsed.IdLen)
-        if existingPkgDir != 0U {
-            ClearDirectoryRecursive(existingPkgDir, 4)
+        let stageName = [64]uint8{}
+        var sLen int32 = 0
+        AppendLiteral(stageName, ref sLen, 64, ".stage.")
+        AppendSlice(stageName, ref sLen, 64, parsed.Id, 0, parsed.IdLen)
+        let oldStage = LookupChildSlice(pkgsRoot, stageName, 0, sLen)
+        if oldStage != 0U {
+            ClearDirectoryRecursive(oldStage, 4)
+            let _ = FsRmdirSlice(pkgsRoot, stageName, 0, sLen)
         }
-        let pkgDir = EnsureChildDir(pkgsRoot, parsed.Id, 0, parsed.IdLen)
-        if pkgDir == 0U {
+        let stageDir = EnsureChildDir(pkgsRoot, stageName, 0, sLen)
+        SipHeap.Release(stageName)
+        if stageDir == 0U {
             return false
         }
 
@@ -3618,7 +3680,7 @@ public shared class PackageServiceHost {
                 j = j + 1
             }
 
-            var curDir = pkgDir
+            var curDir = stageDir
             var segStart int32 = 0
             var k int32 = 0
             while k < pLen {
@@ -3638,7 +3700,455 @@ public shared class PackageServiceHost {
             i = i + 1U
         }
 
+        if LookupChildLiteral(stageDir, "manifest.json") == 0U ||
+            LookupChildLiteral(stageDir, "signature.sig") == 0U {
+            return false
+        }
         return EnsureAppDirTree(parsed.Id, 0, parsed.IdLen) != 0U
+    }
+
+    /// Computes IEEE 802.3 CRC-32 over <paramref name="byteLen"/> bytes in <paramref name="buf"/>.
+    /// @param buf Source byte array.
+    /// @param byteLen Exact byte length to checksum.
+    /// @returns Computed 32-bit CRC-32 checksum.
+    private func ComputeCrc32Arr(buf[]uint8, byteLen int32) uint32 {
+        var crc uint32 = 0xFFFFFFFFU
+        var i int32 = 0
+        while i < byteLen {
+            crc = crc ^ uint32(buf[i])
+            var bit int32 = 0
+            while bit < 8 {
+                if (crc & 1U) != 0U {
+                    crc = (crc >> 1) ^ 0xEDB88320U
+                } else {
+                    crc = crc >> 1
+                }
+                bit = bit + 1
+            }
+            i = i + 1
+        }
+        return ~crc
+    }
+
+    /// Encodes the 144-byte CRC-32-protected `/system/services/.pkgtx.bin` commit record.
+    /// @param dst144 Destination 144-byte buffer.
+    /// @param txFlags Bitmask (`1` = publisher key staged, `2` = tier1 stamp staged).
+    /// @param tier1Stamp Staged Tier-1 UNIX timestamp.
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
+    /// @param pub Publisher prefix bytes.
+    /// @param pubLen Publisher prefix byte length.
+    private func BuildPackageTxRecord(
+        dst144[]uint8,
+        txFlags uint32,
+        tier1Stamp uint64,
+        id[]uint8,
+        idLen int32,
+        pub[]uint8,
+        pubLen int32
+    ) void {
+        var i int32 = 0
+        while i < 144 {
+            dst144[i] = 0U
+            i = i + 1
+        }
+        BpkgProtocol.WriteU64Le(dst144, 0, 0x3130305854474B50UL)
+        WriteU32LeArr(dst144, 8, 1U)
+        WriteU32LeArr(dst144, 12, txFlags)
+        BpkgProtocol.WriteU64Le(dst144, 16, tier1Stamp)
+        WriteU32LeArr(dst144, 24, uint32(idLen))
+        WriteU32LeArr(dst144, 28, uint32(pubLen))
+        i = 0
+        while i < idLen && i < 48 {
+            dst144[32 + i] = id[i]
+            i = i + 1
+        }
+        i = 0
+        while i < pubLen && i < 48 {
+            dst144[80 + i] = pub[i]
+            i = i + 1
+        }
+        let crc = ComputeCrc32Arr(dst144, 128)
+        WriteU32LeArr(dst144, 128, crc)
+    }
+
+    /// Writes `.pkgtx.tmp`, syncs, atomically renames to `/system/services/.pkgtx.bin`, and syncs the journal commit point.
+    /// @param svcRoot Inode ID of `/system/services`.
+    /// @param tx144 144-byte encoded transaction record.
+    /// @returns True when the journal record was durably committed.
+    private func WritePkgTxJournal(svcRoot uint32, tx144[]uint8) bool {
+        if !FsWriteBytesFile(svcRoot, ".pkgtx.tmp", tx144, 144) {
+            return false
+        }
+        if !SyncFsVolume() {
+            return false
+        }
+        let tmpIno = LookupChildLiteral(svcRoot, ".pkgtx.tmp")
+        if tmpIno == 0U {
+            return false
+        }
+        var nLen int32 = 0
+        AppendLiteral(_pathBuf2, ref nLen, 128, ".pkgtx.bin")
+        if !FsRenameSlice(tmpIno, svcRoot, _pathBuf2, 0, nLen, true) {
+            return false
+        }
+        return SyncFsVolume()
+    }
+
+    /// Applies a committed package transaction by swapping `/pkgs/.stage.<id>` into `/pkgs/<id>` and atomically promoting staged trust files.
+    /// @param txFlags Bitmask (`1` = publisher key staged, `2` = tier1 stamp staged).
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
+    /// @param pub Publisher prefix bytes.
+    /// @param pubLen Publisher prefix byte length.
+    /// @returns True when the package directory, trust metadata, and journal cleanup completed cleanly.
+    private func ApplyPendingPackageTransaction(
+        txFlags uint32,
+        id[]uint8,
+        idLen int32,
+        pub[]uint8,
+        pubLen int32
+    ) bool {
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        let svcRoot = LookupPathLiteral("/system/services")
+        let keysRoot = LookupPathLiteral("/system/keys")
+        if pkgsRoot == 0U || svcRoot == 0U || keysRoot == 0U {
+            return false
+        }
+
+        let stageName = [64]uint8{}
+        var sLen int32 = 0
+        AppendLiteral(stageName, ref sLen, 64, ".stage.")
+        AppendSlice(stageName, ref sLen, 64, id, 0, idLen)
+
+        let oldName = [64]uint8{}
+        var oLen int32 = 0
+        AppendLiteral(oldName, ref oLen, 64, ".old.")
+        AppendSlice(oldName, ref oLen, 64, id, 0, idLen)
+
+        let stageIno = LookupChildSlice(pkgsRoot, stageName, 0, sLen)
+        if stageIno != 0U {
+            let activeIno = LookupChildSlice(pkgsRoot, id, 0, idLen)
+            if activeIno != 0U {
+                let staleOld = LookupChildSlice(pkgsRoot, oldName, 0, oLen)
+                if staleOld != 0U {
+                    ClearDirectoryRecursive(staleOld, 4)
+                    let _ = FsRmdirSlice(pkgsRoot, oldName, 0, oLen)
+                }
+                if !FsRenameSlice(activeIno, pkgsRoot, oldName, 0, oLen, false) {
+                    SipHeap.Release(oldName)
+                    SipHeap.Release(stageName)
+                    return false
+                }
+            }
+            if !FsRenameSlice(stageIno, pkgsRoot, id, 0, idLen, false) {
+                SipHeap.Release(oldName)
+                SipHeap.Release(stageName)
+                return false
+            }
+        }
+
+        if (txFlags & 1U) != 0U && pubLen > 0 {
+            var tmpLen int32 = 0
+            AppendLiteral(_pathBuf2, ref tmpLen, 128, "pub-")
+            AppendSlice(_pathBuf2, ref tmpLen, 128, pub, 0, pubLen)
+            AppendLiteral(_pathBuf2, ref tmpLen, 128, ".key.tmp")
+            let pubTmpIno = LookupChildSlice(keysRoot, _pathBuf2, 0, tmpLen)
+            if pubTmpIno != 0U {
+                var dstLen int32 = 0
+                AppendLiteral(_pathBuf, ref dstLen, 128, "pub-")
+                AppendSlice(_pathBuf, ref dstLen, 128, pub, 0, pubLen)
+                AppendLiteral(_pathBuf, ref dstLen, 128, ".key")
+                if !FsRenameSlice(pubTmpIno, keysRoot, _pathBuf, 0, dstLen, true) {
+                    SipHeap.Release(oldName)
+                    SipHeap.Release(stageName)
+                    return false
+                }
+            }
+        }
+
+        if (txFlags & 2U) != 0U {
+            let stampTmpIno = LookupChildLiteral(keysRoot, "tier1.stamp.tmp")
+            if stampTmpIno != 0U {
+                var dstLen int32 = 0
+                AppendLiteral(_pathBuf, ref dstLen, 128, "tier1.stamp")
+                if !FsRenameSlice(stampTmpIno, keysRoot, _pathBuf, 0, dstLen, true) {
+                    SipHeap.Release(oldName)
+                    SipHeap.Release(stageName)
+                    return false
+                }
+            }
+        }
+
+        var gTmpLen int32 = 0
+        AppendSlice(_pathBuf2, ref gTmpLen, 128, id, 0, idLen)
+        AppendLiteral(_pathBuf2, ref gTmpLen, 128, ".grant.tmp")
+        let grantTmpIno = LookupChildSlice(svcRoot, _pathBuf2, 0, gTmpLen)
+        if grantTmpIno != 0U {
+            var gDstLen int32 = 0
+            AppendSlice(_pathBuf, ref gDstLen, 128, id, 0, idLen)
+            AppendLiteral(_pathBuf, ref gDstLen, 128, ".grant")
+            if !FsRenameSlice(grantTmpIno, svcRoot, _pathBuf, 0, gDstLen, true) {
+                SipHeap.Release(oldName)
+                SipHeap.Release(stageName)
+                return false
+            }
+        }
+
+        if !SyncFsVolume() {
+            SipHeap.Release(oldName)
+            SipHeap.Release(stageName)
+            return false
+        }
+
+        var txNameLen int32 = 0
+        AppendLiteral(_pathBuf2, ref txNameLen, 128, ".pkgtx.bin")
+        let _ = FsUnlinkSlice(svcRoot, _pathBuf2, 0, txNameLen)
+
+        let leftoverOld = LookupChildSlice(pkgsRoot, oldName, 0, oLen)
+        if leftoverOld != 0U {
+            ClearDirectoryRecursive(leftoverOld, 4)
+            let _ = FsRmdirSlice(pkgsRoot, oldName, 0, oLen)
+        }
+        SipHeap.Release(oldName)
+        SipHeap.Release(stageName)
+        return SyncFsVolume()
+    }
+
+    /// Removes temporary staging directory and trust `.tmp` files after an aborted pre-commit installation.
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
+    /// @param pub Publisher prefix bytes.
+    /// @param pubLen Publisher prefix byte length.
+    /// @param txFlags Bitmask of staged optional trust files (`1` = publisher key, `2` = tier1 stamp).
+    private func CleanupStageArtifacts(
+        id[]uint8,
+        idLen int32,
+        pub[]uint8,
+        pubLen int32,
+        txFlags uint32
+    ) void {
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        if pkgsRoot != 0U {
+            var sLen int32 = 0
+            AppendLiteral(_pathBuf2, ref sLen, 128, ".stage.")
+            AppendSlice(_pathBuf2, ref sLen, 128, id, 0, idLen)
+            let stageIno = LookupChildSlice(pkgsRoot, _pathBuf2, 0, sLen)
+            if stageIno != 0U {
+                ClearDirectoryRecursive(stageIno, 4)
+                let _ = FsRmdirSlice(pkgsRoot, _pathBuf2, 0, sLen)
+            }
+        }
+        let svcRoot = LookupPathLiteral("/system/services")
+        if svcRoot != 0U {
+            var gLen int32 = 0
+            AppendSlice(_pathBuf2, ref gLen, 128, id, 0, idLen)
+            AppendLiteral(_pathBuf2, ref gLen, 128, ".grant.tmp")
+            let _ = FsUnlinkSlice(svcRoot, _pathBuf2, 0, gLen)
+            var txLen int32 = 0
+            AppendLiteral(_pathBuf2, ref txLen, 128, ".pkgtx.tmp")
+            let _ = FsUnlinkSlice(svcRoot, _pathBuf2, 0, txLen)
+        }
+        let keysRoot = LookupPathLiteral("/system/keys")
+        if keysRoot != 0U {
+            if (txFlags & 1U) != 0U && pubLen > 0 {
+                var pLen int32 = 0
+                AppendLiteral(_pathBuf2, ref pLen, 128, "pub-")
+                AppendSlice(_pathBuf2, ref pLen, 128, pub, 0, pubLen)
+                AppendLiteral(_pathBuf2, ref pLen, 128, ".key.tmp")
+                let _ = FsUnlinkSlice(keysRoot, _pathBuf2, 0, pLen)
+            }
+            if (txFlags & 2U) != 0U {
+                var stLen int32 = 0
+                AppendLiteral(_pathBuf2, ref stLen, 128, "tier1.stamp.tmp")
+                let _ = FsUnlinkSlice(keysRoot, _pathBuf2, 0, stLen)
+            }
+        }
+        let _ = SyncFsVolume()
+    }
+
+    /// Replays any valid committed `/system/services/.pkgtx.bin` at boot or cleans stray pre-commit `.stage.*`, `.old.*`, and `.tmp` artifacts.
+    private func RecoverPendingPackageTransactionOnFs() void {
+        let svcRoot = LookupPathLiteral("/system/services")
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        let keysRoot = LookupPathLiteral("/system/keys")
+        if svcRoot == 0U || pkgsRoot == 0U || keysRoot == 0U {
+            return
+        }
+        let txIno = LookupChildLiteral(svcRoot, ".pkgtx.bin")
+        if txIno != 0U {
+            let txBuf = [144]uint8{}
+            var rLen int32 = 0
+            if FsReadSmallFileByInode(txIno, txBuf, 144, out rLen) && rLen == 144 {
+                let magic = BpkgProtocol.ReadU64Le(txBuf, 0)
+                let state = ReadU32LeArr(txBuf, 8)
+                let txFlags = ReadU32LeArr(txBuf, 12)
+                let idLen = int32(ReadU32LeArr(txBuf, 24))
+                let pubLen = int32(ReadU32LeArr(txBuf, 28))
+                let storedCrc = ReadU32LeArr(txBuf, 128)
+                let actualCrc = ComputeCrc32Arr(txBuf, 128)
+                if magic == 0x3130305854474B50UL &&
+                    state == 1U &&
+                    storedCrc == actualCrc &&
+                    idLen > 0 &&
+                    idLen <= 48 &&
+                    pubLen >= 0 &&
+                    pubLen <= 48 {
+                    let idBuf = [48]uint8{}
+                    let pubBuf = [48]uint8{}
+                    var k int32 = 0
+                    while k < idLen {
+                        idBuf[k] = txBuf[32 + k]
+                        k = k + 1
+                    }
+                    k = 0
+                    while k < pubLen {
+                        pubBuf[k] = txBuf[80 + k]
+                        k = k + 1
+                    }
+                    let _ = ApplyPendingPackageTransaction(txFlags, idBuf, idLen, pubBuf, pubLen)
+                    SipHeap.Release(pubBuf)
+                    SipHeap.Release(idBuf)
+                    SipHeap.Release(txBuf)
+                    return
+                }
+            }
+            SipHeap.Release(txBuf)
+            var txNameLen int32 = 0
+            AppendLiteral(_pathBuf2, ref txNameLen, 128, ".pkgtx.bin")
+            let _ = FsUnlinkSlice(svcRoot, _pathBuf2, 0, txNameLen)
+        }
+        CleanupStrayDirEntries(pkgsRoot, ".stage.", "", true)
+        CleanupStrayDirEntries(pkgsRoot, ".old.", "", true)
+        CleanupStrayDirEntries(svcRoot, "", ".tmp", false)
+        CleanupStrayDirEntries(keysRoot, "", ".tmp", false)
+        let _ = SyncFsVolume()
+    }
+
+    /// Removes stray entries inside <paramref name="parentInode"/> matching an optional prefix and suffix.
+    /// @param parentInode Directory inode to scan.
+    /// @param prefix Required filename prefix (empty matches all).
+    /// @param suffix Required filename suffix (empty matches all).
+    /// @param isDir True to remove subdirectories recursively, false to unlink regular files.
+    private func CleanupStrayDirEntries(
+        parentInode uint32,
+        prefix string,
+        suffix string,
+        isDir bool
+    ) void {
+        let listBytes uint64 = 16384UL
+        var outVmo uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, outGrant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpListDirUtf8,
+            0U,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            listBytes,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) == 0L {
+            let delNames = [4096]uint8{}
+            let delOffs = [32]int32{}
+            let delLens = [32]int32{}
+            let delInos = [32]uint32{}
+            var delCount int32 = 0
+            var poolPos int32 = 0
+            var off uint64 = 0UL
+            var i uint64 = 0UL
+            while i < r0 && off < listBytes && delCount < 32 {
+                let rec = PkgScratchSmallBase + off
+                let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+                if recLen < 32UL || (off + recLen) > listBytes {
+                    break
+                }
+                let ino = SipAbi.ReadU32(rec + 0x00UL)
+                let kind = SipAbi.ReadU32(rec + 0x04UL)
+                let nLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
+                let wantKind = if isDir {
+                    1U
+                } else {
+                    2U
+                }
+                if kind == wantKind && nLen > 0 && nLen <= 120 && (poolPos + nLen) <= 4096 {
+                    var okMatch = nLen >= (prefix.Length + suffix.Length)
+                    var c int32 = 0
+                    while okMatch && c < prefix.Length {
+                        if SipAbi.ReadU8(rec + 0x20UL + uint64(c)) != uint8(prefix[c]) {
+                            okMatch = false
+                        }
+                        c = c + 1
+                    }
+                    c = 0
+                    while okMatch && c < suffix.Length {
+                        let idx = (nLen - suffix.Length) + c
+                        if SipAbi.ReadU8(rec + 0x20UL + uint64(idx)) != uint8(suffix[c]) {
+                            okMatch = false
+                        }
+                        c = c + 1
+                    }
+                    if okMatch {
+                        delOffs[delCount] = poolPos
+                        delLens[delCount] = nLen
+                        delInos[delCount] = ino
+                        c = 0
+                        while c < nLen {
+                            delNames[poolPos + c] = SipAbi.ReadU8(rec + 0x20UL + uint64(c))
+                            c = c + 1
+                        }
+                        poolPos = poolPos + nLen
+                        delCount = delCount + 1
+                    }
+                }
+                off = off + recLen
+                i = i + 1UL
+            }
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes)
+            var d int32 = 0
+            while d < delCount {
+                if isDir {
+                    ClearDirectoryRecursive(delInos[d], 4)
+                    let _ = FsRmdirSlice(parentInode, delNames, delOffs[d], delLens[d])
+                } else {
+                    let _ = FsUnlinkSlice(parentInode, delNames, delOffs[d], delLens[d])
+                }
+                d = d + 1
+            }
+            SipHeap.Release(delInos)
+            SipHeap.Release(delLens)
+            SipHeap.Release(delOffs)
+            SipHeap.Release(delNames)
+        }
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
     /// Removes `/pkgs/<id>/`, `/system/services/<id>.grant`, and optionally `/apps/<id>/` from BasaltFS v2.
@@ -4224,6 +4734,80 @@ public shared class PackageServiceHost {
         CopyFromPool(dst256, 0xD0, _pkgEntryArm64, slot * 48, _pkgEntryArm64Lens[slot])
     }
 
+    /// Serializes validated <paramref name="parsed"/> manifest metadata directly into a 256-byte `PKGGRNT1` grant buffer without mutating installed table slots.
+    /// @param parsed Validated package manifest metadata.
+    /// @param dst256 Destination 256-byte array.
+    private func SerializeGrantFromParsed(parsed BpkgParsedManifest, dst256[]uint8) void {
+        var i int32 = 0
+        while i < 256 {
+            dst256[i] = 0U
+            i = i + 1
+        }
+        let pubCopy = if parsed.PublisherLen > 24 {
+            24
+        } else {
+            parsed.PublisherLen
+        }
+        let x64Copy = if parsed.EntryX64Len > 48 {
+            48
+        } else {
+            parsed.EntryX64Len
+        }
+        let armCopy = if parsed.EntryArm64Len > 48 {
+            48
+        } else {
+            parsed.EntryArm64Len
+        }
+        BpkgProtocol.WriteU64Le(dst256, 0x00, BpkgProtocol.GrantRecordMagic)
+        WriteU32LeArr(dst256, 0x08, parsed.Tier)
+        WriteU32LeArr(dst256, 0x0C, parsed.Kind)
+        BpkgProtocol.WriteU64Le(dst256, 0x10, parsed.ServiceTag)
+        WriteU32LeArr(dst256, 0x18, parsed.AutoStart)
+        WriteU32LeArr(dst256, 0x1C, parsed.Capabilities)
+        BpkgProtocol.WriteU64Le(dst256, 0x20, parsed.SignerFingerprint64)
+        WriteU16LeArr(dst256, 0x28, uint16(parsed.IdLen))
+        WriteU16LeArr(dst256, 0x2A, uint16(pubCopy))
+        WriteU16LeArr(dst256, 0x2C, uint16(parsed.VersionLen))
+        WriteU16LeArr(dst256, 0x2E, uint16(parsed.MediaFormatCount))
+        WriteU16LeArr(dst256, 0x30, uint16(x64Copy))
+        WriteU16LeArr(dst256, 0x32, uint16(armCopy))
+        var m int32 = 0
+        while m < 4 {
+            let fmt = if m < parsed.MediaFormatCount {
+                parsed.MediaFormats[m]
+            } else {
+                0U
+            }
+            WriteU16LeArr(dst256, 0x34 + (m * 2), uint16(fmt))
+            m = m + 1
+        }
+        i = 0
+        while i < parsed.IdLen && i < 48 {
+            dst256[0x40 + i] = parsed.Id[i]
+            i = i + 1
+        }
+        i = 0
+        while i < pubCopy {
+            dst256[0x70 + i] = parsed.Publisher[i]
+            i = i + 1
+        }
+        i = 0
+        while i < parsed.VersionLen && i < 24 {
+            dst256[0x88 + i] = parsed.Version[i]
+            i = i + 1
+        }
+        i = 0
+        while i < x64Copy {
+            dst256[0xA0 + i] = parsed.EntryX64[i]
+            i = i + 1
+        }
+        i = 0
+        while i < armCopy {
+            dst256[0xD0 + i] = parsed.EntryArm64[i]
+            i = i + 1
+        }
+    }
+
     /// Deserializes a 256-byte `PKGGRNT1` grant buffer into package table <paramref name="slot"/>.
     /// @param slot Destination package table slot index.
     /// @param src256 Source 256-byte grant buffer.
@@ -4295,17 +4879,23 @@ public shared class PackageServiceHost {
         return val
     }
 
-    /// Persists the updated Tier-1 anti-rollback snapshot timestamp into `/system/keys/tier1.stamp`.
+    /// Persists the updated Tier-1 anti-rollback snapshot timestamp into `/system/keys/tier1.stamp` (or `.tmp` when staged).
     /// @param stamp New monotonic UNIX timestamp.
+    /// @param isTmp True to write `tier1.stamp.tmp` prior to transactional commit.
     /// @returns True when written to BasaltFS v2.
-    private func WriteTier1StampOnFs(stamp uint64) bool {
+    private func WriteTier1StampOnFs(stamp uint64, isTmp bool) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
             return false
         }
         let buf = [8]uint8{}
         BpkgProtocol.WriteU64Le(buf, 0, stamp)
-        let ok = FsWriteBytesFile(keysIno, "tier1.stamp", buf, 8)
+        let targetName = if isTmp {
+            "tier1.stamp.tmp"
+        } else {
+            "tier1.stamp"
+        }
+        let ok = FsWriteBytesFile(keysIno, targetName, buf, 8)
         SipHeap.Release(buf)
         return ok
     }
@@ -4329,12 +4919,13 @@ public shared class PackageServiceHost {
             rLen == BpkgProtocol.HybridPubKeyBytes
     }
 
-    /// Persists a pinned or rotated 2,649-byte publisher hybrid public key into `/system/keys/pub-<publisher>.key`.
+    /// Persists a pinned or rotated 2,649-byte publisher hybrid public key into `/system/keys/pub-<publisher>.key` (or `.tmp` when staged).
     /// @param pub Publisher prefix bytes.
     /// @param pubLen Publisher byte length.
     /// @param key2649 2,649-byte hybrid public key bytes.
+    /// @param isTmp True to write `pub-<publisher>.key.tmp` prior to transactional commit.
     /// @returns True when written to BasaltFS v2.
-    private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key2649[]uint8) bool {
+    private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key2649[]uint8, isTmp bool) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
             return false
@@ -4342,23 +4933,42 @@ public shared class PackageServiceHost {
         var nLen int32 = 0
         AppendLiteral(_pathBuf2, ref nLen, 128, "pub-")
         AppendSlice(_pathBuf2, ref nLen, 128, pub, 0, pubLen)
-        AppendLiteral(_pathBuf2, ref nLen, 128, ".key")
+        AppendLiteral(
+            _pathBuf2,
+            ref nLen,
+            128,
+            if isTmp {
+                ".key.tmp"
+            } else {
+                ".key"
+            }
+        )
         return FsWriteBytesFileSlice(keysIno, _pathBuf2, 0, nLen, key2649, BpkgProtocol.HybridPubKeyBytes)
     }
 
-    /// Persists a 256-byte grant record to `/system/services/<id>.grant`.
+    /// Persists a 256-byte grant record to `/system/services/<id>.grant` (or `.tmp` when staged).
     /// @param id Package ID bytes.
     /// @param idLen Package ID byte length.
     /// @param grant256 256-byte serialized grant record.
+    /// @param isTmp True to write `<id>.grant.tmp` prior to transactional commit.
     /// @returns True when written to BasaltFS v2.
-    private func WriteGrantRecordOnFs(id[]uint8, idLen int32, grant256[]uint8) bool {
+    private func WriteGrantRecordOnFs(id[]uint8, idLen int32, grant256[]uint8, isTmp bool) bool {
         let svcRoot = LookupPathLiteral("/system/services")
         if svcRoot == 0U {
             return false
         }
         var nLen int32 = 0
         AppendSlice(_pathBuf2, ref nLen, 128, id, 0, idLen)
-        AppendLiteral(_pathBuf2, ref nLen, 128, ".grant")
+        AppendLiteral(
+            _pathBuf2,
+            ref nLen,
+            128,
+            if isTmp {
+                ".grant.tmp"
+            } else {
+                ".grant"
+            }
+        )
         return FsWriteBytesFileSlice(svcRoot, _pathBuf2, 0, nLen, grant256, 256)
     }
 
@@ -4983,16 +5593,63 @@ public shared class PackageServiceHost {
         ) == SipServiceProtocol.RpcOk
     }
 
-    /// Flushes any pending BasaltFS v2 Copy-on-Write package transaction cleanly to disk.
-    private func SyncFsVolume() void {
-        if _fsClientEp == 0UL {
-            return
+    /// Atomically renames or moves <paramref name="srcInode"/> into <paramref name="dstParentInode"/> under the slice name in <paramref name="dstBuf"/>.
+    /// @param srcInode Existing file or directory inode ID.
+    /// @param dstParentInode Destination parent directory inode ID.
+    /// @param dstBuf Destination leaf name buffer.
+    /// @param dstOff Starting offset of leaf name.
+    /// @param dstLen Byte length of leaf name.
+    /// @param replaceExisting True to set `FsFlagReplaceExisting` when overwriting a regular file.
+    /// @returns True on success.
+    private func FsRenameSlice(
+        srcInode uint32,
+        dstParentInode uint32,
+        dstBuf[]uint8,
+        dstOff int32,
+        dstLen int32,
+        replaceExisting bool
+    ) bool {
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, dstBuf, dstOff, dstLen) {
+            return false
+        }
+        var flags = SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync
+        if replaceExisting {
+            flags = flags | SipServiceProtocol.FsFlagReplaceExisting
         }
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
-        let _ = SipServiceProtocol.CallSessionBlocking(
+        return SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpRename,
+            flags,
+            NextFsReqId(),
+            uint64(srcInode),
+            uint64(dstParentInode),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Flushes any pending BasaltFS v2 Copy-on-Write package transaction cleanly to disk.
+    /// @returns True when FsOpSyncVolume succeeded.
+    private func SyncFsVolume() bool {
+        if _fsClientEp == 0UL {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
             _fsClientEp,
             SupFsClientRingBase,
             SipServiceProtocol.FsOpSyncVolume,
@@ -5008,7 +5665,7 @@ public shared class PackageServiceHost {
             out r1,
             out r2,
             out r3
-        )
+        ) == SipServiceProtocol.RpcOk
     }
 
     /// Releases partially created control/directory VMOs and endpoints if dynamic service launch aborts early.

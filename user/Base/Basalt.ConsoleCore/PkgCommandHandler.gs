@@ -1205,6 +1205,7 @@ public shared class PkgCommandHandler {
     /// @param exec Owning CommandExecutor.
     /// @returns Persisted UNIX timestamp in seconds, or 0.
     private func ReadCatalogStampSec(exec CommandExecutor) uint64 {
+        RecoverPendingCatalogTransaction(exec)
         let pBuf = [32]uint8{}
         var pLen int32 = 0
         TextBuf.AppendLiteral(pBuf, ref pLen, 32, "/system/keys/catalog.stamp")
@@ -1238,12 +1239,12 @@ public shared class PkgCommandHandler {
         return ts
     }
 
-    /// Persists verified catalog TSV bytes to `/system/catalog/index.tsv` and updates `/system/keys/catalog.stamp`.
+    /// Persists verified catalog TSV bytes to `/system/catalog/index.tsv` and `/system/keys/catalog.stamp` via a CRC-32-protected transaction journal.
     /// @param exec Owning CommandExecutor.
     /// @param tsvAddr Mapped readable address of `assets/catalog.tsv`.
     /// @param tsvLen Exact byte length of `assets/catalog.tsv`.
     /// @param stampSec Verified Tier-1 snapshot UNIX timestamp.
-    /// @returns True when both files were written cleanly.
+    /// @returns True when both files and the transaction commit completed durably.
     private func PersistCatalogIndexAndStamp(
         exec CommandExecutor,
         tsvAddr uint64,
@@ -1280,12 +1281,13 @@ public shared class PkgCommandHandler {
         SipAbi.MemCopy(PkgScratchVaddr, tsvAddr, tsvLen)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, vmo, PkgScratchVaddr, 0UL, vmoBytes)
-        let idxName = [16]uint8{}
-        var idxLen int32 = 0
-        TextBuf.AppendLiteral(idxName, ref idxLen, 16, "index.tsv")
-        let okIdx = exec.WriteExistingVmoUtf8(catDir, idxName, 0, idxLen, vmo, tsvLen)
+        let idxTmp = [24]uint8{}
+        var idxTmpLen int32 = 0
+        TextBuf.AppendLiteral(idxTmp, ref idxTmpLen, 24, "index.tsv.tmp")
+        let okIdx = exec.WriteExistingVmoUtf8(catDir, idxTmp, 0, idxTmpLen, vmo, tsvLen)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         if !okIdx {
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
             return false
         }
 
@@ -1302,17 +1304,322 @@ public shared class PkgCommandHandler {
             if stVmo != 0UL {
                 let _ = SipAbi.CapRevoke(stVmo, 1UL)
             }
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
             return false
         }
         SipAbi.WriteU64(PkgScratchVaddr, stampSec)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, stVmo, PkgScratchVaddr, 0UL, 4096UL)
-        let stName = [16]uint8{}
-        var stLen int32 = 0
-        TextBuf.AppendLiteral(stName, ref stLen, 16, "catalog.stamp")
-        let okStamp = exec.WriteExistingVmoUtf8(keysDir, stName, 0, stLen, stVmo, 8UL)
+        let stTmp = [24]uint8{}
+        var stTmpLen int32 = 0
+        TextBuf.AppendLiteral(stTmp, ref stTmpLen, 24, "catalog.stamp.tmp")
+        let okStamp = exec.WriteExistingVmoUtf8(keysDir, stTmp, 0, stTmpLen, stVmo, 8UL)
         let _ = SipAbi.CapRevoke(stVmo, 1UL)
-        return okStamp
+        if !okStamp || !FsSyncVolume(exec) {
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+
+        var txVmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out txVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            txVmo,
+            PkgScratchVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if txVmo != 0UL {
+                let _ = SipAbi.CapRevoke(txVmo, 1UL)
+            }
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+        let txBytes = [32]uint8{}
+        BpkgProtocol.WriteU64Le(txBytes, 0, 0x3130305854544143UL)
+        BpkgProtocol.WriteU64Le(txBytes, 8, stampSec)
+        BpkgProtocol.WriteU64Le(txBytes, 16, tsvLen)
+        let txCrc = ComputeCatalogCrc32(txBytes, 24)
+        SipAbi.WriteU64(PkgScratchVaddr + 0UL, BpkgProtocol.ReadU64Le(txBytes, 0))
+        SipAbi.WriteU64(PkgScratchVaddr + 8UL, stampSec)
+        SipAbi.WriteU64(PkgScratchVaddr + 16UL, tsvLen)
+        SipAbi.WriteU32(PkgScratchVaddr + 24UL, txCrc)
+        SipAbi.WriteU32(PkgScratchVaddr + 28UL, 0U)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, txVmo, PkgScratchVaddr, 0UL, 4096UL)
+        let txTmp = [16]uint8{}
+        var txTmpLen int32 = 0
+        TextBuf.AppendLiteral(txTmp, ref txTmpLen, 16, ".cattx.tmp")
+        let okTxWrite = exec.WriteExistingVmoUtf8(catDir, txTmp, 0, txTmpLen, txVmo, 32UL)
+        let _ = SipAbi.CapRevoke(txVmo, 1UL)
+        if !okTxWrite || !FsSyncVolume(exec) || !FsRenameChildByName(exec, catDir, ".cattx.tmp", ".cattx.bin") ||
+            !FsSyncVolume(exec) {
+            let _ = FsUnlinkChild(exec, catDir, ".cattx.tmp")
+            let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+            let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+            let _ = FsSyncVolume(exec)
+            return false
+        }
+
+        return ApplyPendingCatalogTransaction(exec, catDir, keysDir)
+    }
+
+    /// Applies a committed catalog transaction by atomically renaming `index.tsv.tmp` and `catalog.stamp.tmp` and clearing `.cattx.bin`.
+    /// @param exec Owning CommandExecutor.
+    /// @param catDir Inode ID of `/system/catalog`.
+    /// @param keysDir Inode ID of `/system/keys`.
+    /// @returns True when both files were promoted and synced cleanly.
+    private func ApplyPendingCatalogTransaction(exec CommandExecutor, catDir uint32, keysDir uint32) bool {
+        if LookupChildInode(exec, catDir, "index.tsv.tmp") != 0U {
+            if !FsRenameChildByName(exec, catDir, "index.tsv.tmp", "index.tsv") {
+                return false
+            }
+        }
+        if LookupChildInode(exec, keysDir, "catalog.stamp.tmp") != 0U {
+            if !FsRenameChildByName(exec, keysDir, "catalog.stamp.tmp", "catalog.stamp") {
+                return false
+            }
+        }
+        if !FsSyncVolume(exec) {
+            return false
+        }
+        let _ = FsUnlinkChild(exec, catDir, ".cattx.bin")
+        return FsSyncVolume(exec)
+    }
+
+    /// Replays a committed `/system/catalog/.cattx.bin` record or removes stray pre-commit catalog `.tmp` files.
+    /// @param exec Owning CommandExecutor.
+    private func RecoverPendingCatalogTransaction(exec CommandExecutor) void {
+        let catPath = [24]uint8{}
+        var cLen int32 = 0
+        TextBuf.AppendLiteral(catPath, ref cLen, 24, "/system/catalog")
+        var pIno uint32 = 0U
+        var catDir uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(catPath, 0, cLen, out pIno, out catDir, out k, out b, out lOff, out lLen) ||
+            catDir == 0U ||
+            k != 1U {
+            return
+        }
+        let keysPath = [16]uint8{}
+        var kLen int32 = 0
+        TextBuf.AppendLiteral(keysPath, ref kLen, 16, "/system/keys")
+        var keysDir uint32 = 0U
+        if !exec.ResolvePathUtf8(keysPath, 0, kLen, out pIno, out keysDir, out k, out b, out lOff, out lLen) ||
+            keysDir == 0U ||
+            k != 1U {
+            return
+        }
+        let txIno = LookupChildInode(exec, catDir, ".cattx.bin")
+        if txIno != 0U {
+            var roVmo uint64 = 0UL
+            var fBytes uint64 = 0UL
+            var valid = false
+            if PicoProcessLauncher.FsReadRoVmo(exec.Ctx, txIno, out roVmo, out fBytes) &&
+                roVmo != 0UL &&
+                fBytes == 32UL {
+                var mapped uint64 = 0UL
+                if SipAbi.VmoMap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+                    let txBytes = [24]uint8{}
+                    var i int32 = 0
+                    while i < 24 {
+                        txBytes[i] = SipAbi.ReadU8(PkgScratchVaddr + uint64(i))
+                        i = i + 1
+                    }
+                    let magic = SipAbi.ReadU64(PkgScratchVaddr + 0UL)
+                    let storedCrc = SipAbi.ReadU32(PkgScratchVaddr + 24UL)
+                    if magic == 0x3130305854544143UL && storedCrc == ComputeCatalogCrc32(txBytes, 24) {
+                        valid = true
+                    }
+                    let _ = SipAbi.VmoUnmap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL)
+                }
+            }
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            if valid {
+                let _ = ApplyPendingCatalogTransaction(exec, catDir, keysDir)
+                return
+            }
+            let _ = FsUnlinkChild(exec, catDir, ".cattx.bin")
+        }
+        let _ = FsUnlinkChild(exec, catDir, ".cattx.tmp")
+        let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")
+        let _ = FsUnlinkChild(exec, keysDir, "catalog.stamp.tmp")
+        let _ = FsSyncVolume(exec)
+    }
+
+    /// Computes IEEE 802.3 CRC-32 over <paramref name="len"/> bytes in <paramref name="buf"/>.
+    /// @param buf Source byte array.
+    /// @param len Exact byte length to checksum.
+    /// @returns Computed 32-bit CRC-32 value.
+    private func ComputeCatalogCrc32(buf[]uint8, len int32) uint32 {
+        var crc uint32 = 0xFFFFFFFFU
+        var i int32 = 0
+        while i < len {
+            crc = crc ^ uint32(buf[i])
+            var bit int32 = 0
+            while bit < 8 {
+                if (crc & 1U) != 0U {
+                    crc = (crc >> 1) ^ 0xEDB88320U
+                } else {
+                    crc = crc >> 1
+                }
+                bit = bit + 1
+            }
+            i = i + 1
+        }
+        return ~crc
+    }
+
+    /// Looks up a child entry inode inside <paramref name="parentIno"/> without creating it.
+    /// @param exec Owning CommandExecutor.
+    /// @param parentIno Parent directory inode ID.
+    /// @param name Child filename literal.
+    /// @returns Inode ID when present, or 0.
+    private func LookupChildInode(exec CommandExecutor, parentIno uint32, name string) uint32 {
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, name)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, nameBuf, 0, nLen) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            exec.Ctx.AllocReqId(),
+            uint64(parentIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return if st == SipServiceProtocol.RpcOk {
+            uint32(r0)
+        } else {
+            0U
+        }
+    }
+
+    /// Atomically renames <paramref name="srcName"/> to <paramref name="dstName"/> inside <paramref name="dirIno"/> replacing any existing regular file.
+    /// @param exec Owning CommandExecutor.
+    /// @param dirIno Parent directory inode ID.
+    /// @param srcName Existing source filename.
+    /// @param dstName Destination filename.
+    /// @returns True on success.
+    private func FsRenameChildByName(exec CommandExecutor, dirIno uint32, srcName string, dstName string) bool {
+        let srcIno = LookupChildInode(exec, dirIno, srcName)
+        if srcIno == 0U {
+            return false
+        }
+        let dstBuf = [32]uint8{}
+        var dLen int32 = 0
+        TextBuf.AppendLiteral(dstBuf, ref dLen, 32, dstName)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, dstBuf, 0, dLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagReplaceExisting | SipServiceProtocol.FsFlagNoSync,
+            exec.Ctx.AllocReqId(),
+            uint64(srcIno),
+            uint64(dirIno),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Unlinks <paramref name="name"/> under <paramref name="dirIno"/> if present.
+    /// @param exec Owning CommandExecutor.
+    /// @param dirIno Parent directory inode ID.
+    /// @param name Filename literal to remove.
+    /// @returns True on success.
+    private func FsUnlinkChild(exec CommandExecutor, dirIno uint32, name string) bool {
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, name)
+        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.FsRingVaddr, nameBuf, 0, nLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            exec.Ctx.AllocReqId(),
+            uint64(dirIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Flushes BasaltFS v2 pending transactions cleanly to disk.
+    /// @param exec Owning CommandExecutor.
+    /// @returns True when FsOpSyncVolume succeeded.
+    private func FsSyncVolume(exec CommandExecutor) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.FsEp,
+            exec.Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            exec.Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
     }
 
     /// Looks up or creates a child subdirectory named <paramref name="name"/> under <paramref name="parentIno"/>.
@@ -1380,6 +1687,7 @@ public shared class PkgCommandHandler {
     /// @param outBytes Receives exact file byte length.
     /// @returns True when present and readable.
     private func ReadCatalogIndexVmo(exec CommandExecutor, out outVmo uint64, out outBytes uint64) bool {
+        RecoverPendingCatalogTransaction(exec)
         outVmo = 0UL
         outBytes = 0UL
         let pBuf = [32]uint8{}

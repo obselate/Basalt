@@ -188,6 +188,11 @@ namespace Basalt.Kernel
                 systemTable,
                 UefiBootVariables.SecureBootActive != 0,
                 out _bootConfig);
+            Telemetry.Begin("early_boot", "ab_slot_select", "pass");
+            Telemetry.FieldDec("state", UefiSipImageReader.SlotLifecycleState);
+            Telemetry.FieldDec("action", UefiSipImageReader.SlotActionCode);
+            Telemetry.FieldDec("seq", UefiSipImageReader.SlotSequence);
+            Telemetry.End();
             Telemetry.Begin("early_boot", "boot_set_auth", bootSetOk ? "pass" : "fail");
             Telemetry.FieldDec("slot", UefiSipImageReader.ActiveBootSlot);
             Telemetry.FieldDec("strict", UefiSipImageReader.BootSetStrictAuth ? 1UL : 0UL);

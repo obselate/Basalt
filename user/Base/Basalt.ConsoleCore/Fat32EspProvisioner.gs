@@ -501,6 +501,89 @@ public class Fat32EspProvisioner {
         return FlushFatCache()
     }
 
+    /// Writes a new payload chain first, flushes FAT metadata, atomically swaps the directory entry, and only then releases the replaced cluster chain.
+    /// @param dirCluster Starting cluster of the target FAT32 directory.
+    /// @param name Target filename (8.3 or VFAT LFN).
+    /// @param srcVaddr Readable Ring-3 virtual address of file payload bytes.
+    /// @param fileSize Exact file byte length.
+    /// @returns True when the new chain, directory pointer update, and old chain reclamation succeeded.
+    public func WriteFileAtomicReplace(dirCluster uint32, name string, srcVaddr uint64, fileSize uint32) bool {
+        var eCl uint32 = 0U
+        var eOff uint32 = 0U
+        var oldFirstCl uint32 = 0U
+        var oldSize uint32 = 0U
+        var isDir = false
+        let exists = FindEntryInDirectory(dirCluster, name, out eCl, out eOff, out oldFirstCl, out oldSize, out isDir)
+        if exists && isDir {
+            return false
+        }
+
+        var firstCl uint32 = 0U
+        if fileSize > 0U {
+            let clBytes = uint64(_secPerClus) * 512UL
+            let clCount = uint32((uint64(fileSize) + clBytes - 1UL) / clBytes)
+            if !AllocateClusterChain(clCount, out firstCl) {
+                return false
+            }
+            if !WritePayloadToChain(firstCl, srcVaddr, uint64(fileSize)) {
+                let _ = FreeClusterChain(firstCl)
+                let _ = FlushFatCache()
+                return false
+            }
+            if !FlushFatCache() {
+                return false
+            }
+        }
+
+        if exists {
+            if !ReadCluster(eCl, DirBufOff) {
+                if firstCl >= 2U {
+                    let _ = FreeClusterChain(firstCl)
+                    let _ = FlushFatCache()
+                }
+                return false
+            }
+            let ent = DmaStagingBase + DirBufOff + uint64(eOff)
+            SipAbi.WriteU16(ent + 20UL, uint16(firstCl >> 16))
+            SipAbi.WriteU16(ent + 26UL, uint16(firstCl & 0xFFFFU))
+            SipAbi.WriteU32(ent + 28UL, fileSize)
+            if !WriteCluster(eCl, DirBufOff) {
+                if firstCl >= 2U {
+                    let _ = FreeClusterChain(firstCl)
+                    let _ = FlushFatCache()
+                }
+                return false
+            }
+        } else {
+            if !AppendDirectoryEntry(dirCluster, name, 0x20U, firstCl, fileSize) {
+                if firstCl >= 2U {
+                    let _ = FreeClusterChain(firstCl)
+                    let _ = FlushFatCache()
+                }
+                return false
+            }
+        }
+
+        if !FlushFatCache() {
+            return false
+        }
+        if exists && oldFirstCl >= 2U && oldFirstCl != firstCl {
+            if !FreeClusterChain(oldFirstCl) {
+                return false
+            }
+            if !FlushFatCache() {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Computes IEEE 802.3 CRC-32 over <paramref name="len"/> bytes at <paramref name="srcVaddr"/> using the initialized table.
+    /// @param srcVaddr Readable Ring-3 virtual address.
+    /// @param len Exact byte length to checksum.
+    /// @returns Computed 32-bit CRC-32 value.
+    public func ComputeCrc32Bytes(srcVaddr uint64, len uint64) uint32 -> ComputeCrc32Mem(srcVaddr, len)
+
     /// Reads an existing file from <paramref name="dirCluster"/> into <paramref name="dstVaddr"/>.
     /// @param dirCluster Starting cluster of the source FAT32 directory.
     /// @param name Source filename to look up.

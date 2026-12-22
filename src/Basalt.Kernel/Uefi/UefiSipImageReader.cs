@@ -25,6 +25,12 @@ namespace Basalt.Kernel.Uefi
         /// <summary>UEFI file open mode flag for read-only access.</summary>
         private const ulong EfiFileModeRead = 0x0000000000000001UL;
 
+        /// <summary>UEFI file open mode creating or overwriting a file for slot state persistence.</summary>
+        private const ulong EfiFileModeReadWriteCreate = 0x8000000000000003UL;
+
+        /// <summary>UEFI non-volatile attribute bit omitted for volatile boot-services-only handoff variables.</summary>
+        private const uint EfiVarAttrBsOnly = 0x00000002u;
+
         /// <summary>UEFI EFI_FILE_INFO attribute bit indicating a directory entry.</summary>
         private const ulong EfiFileDirectory = 0x0000000000000010UL;
 
@@ -52,8 +58,17 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Count of binaries currently staged in the dynamic descriptor table.</summary>
         internal static uint StagedCount;
 
-        /// <summary>Active boot directory slot (0 for primary \EFI\BASALT, 1 for fallback \EFI\BASALT.PREV).</summary>
+        /// <summary>Active boot directory slot (0 for primary \EFI\BASALT, 1 for fallback \EFI\BASALT.PREV, 2 for trial/promoting \EFI\BASALT.NEXT).</summary>
         internal static byte ActiveBootSlot;
+
+        /// <summary>Last observed durable <see cref="BootSlotLifecycleState"/> value from `\EFI\BOOT\BASALT.SLOT`.</summary>
+        internal static byte SlotLifecycleState;
+
+        /// <summary>Last computed <see cref="BootSlotAction"/> code recorded during pre-execution slot selection.</summary>
+        internal static byte SlotActionCode;
+
+        /// <summary>Last observed monotonic slot state sequence number.</summary>
+        internal static ulong SlotSequence;
 
         /// <summary>4 KB-aligned physical address below 4 GB holding the staged kernel EFI binary for Ring-3 installer handoff.</summary>
         internal static ulong StagedKernelPhys;
@@ -220,6 +235,9 @@ namespace Basalt.Kernel.Uefi
             resolvedConfig = BootOptions.CreateDefault();
             StagedCount = 0;
             ActiveBootSlot = 0;
+            SlotLifecycleState = 0;
+            SlotActionCode = 0;
+            SlotSequence = 0UL;
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
             StagedBootCfgPhys = 0UL;
@@ -270,10 +288,124 @@ namespace Basalt.Kernel.Uefi
                 return false;
             }
 
+            BasaltSlotRecord slotRec = default;
+            bool hasSlotFile = TryReadSlotStateFile(rootDir, out slotRec);
+            if (hasSlotFile)
+            {
+                SlotLifecycleState = (byte)slotRec.State;
+                SlotSequence = slotRec.Sequence;
+            }
+
+            bool hasMatchingHandoff = false;
+            if (systemTable->RuntimeServices != null && systemTable->RuntimeServices->GetVariable != null)
+            {
+                hasMatchingHandoff = ConsumeTrialHandoffVariable(systemTable->RuntimeServices, hasSlotFile ? slotRec.Sequence : 0UL);
+            }
+
+            BasaltSlotState.EvaluateBootAction(
+                hasSlotFile,
+                in slotRec,
+                hasMatchingHandoff,
+                out BootSlotAction slotAction,
+                out BasaltSlotRecord nextSlotRec);
+            SlotActionCode = (byte)slotAction;
+
+            if (slotAction == BootSlotAction.BootNextSlotDirectly)
+            {
+                bool nextDirectOk = TryStageAndVerifySlot(
+                    rootDir,
+                    "\\EFI\\BASALT.NEXT",
+                    allowBootDirKernelFallback: false,
+                    secureBootActive,
+                    hasLoadOptions,
+                    in loadOptsCfg,
+                    systemTable->BootServices,
+                    out BootConfig nextCfg,
+                    out bool nextStrict,
+                    out BootSetAuthResult nextErr);
+                PrimaryAuthError = nextErr;
+                if (nextDirectOk)
+                {
+                    ActiveBootSlot = 2;
+                    SlotLifecycleState = (byte)slotRec.State;
+                    SlotSequence = slotRec.Sequence;
+                    BootSetStrictAuth = nextStrict;
+                    resolvedConfig = nextCfg;
+                    rootDir->Close(rootDir);
+                    return true;
+                }
+                ReleaseSlotResourcesBeforeExitBootServices(systemTable->BootServices);
+                BasaltSlotRecord rbRec = BasaltSlotState.CreateRolledBackRecord(in slotRec);
+                _ = TryWriteSlotStateFile(rootDir, in rbRec);
+                SlotLifecycleState = (byte)rbRec.State;
+                SlotSequence = rbRec.Sequence;
+                SlotActionCode = (byte)BootSlotAction.RollbackFailedTrial;
+            }
+            else if (slotAction == BootSlotAction.ChainloadNextAsTrial || slotAction == BootSlotAction.ChainloadNextForPromotion)
+            {
+                bool nextAuthOk = TryStageAndVerifySlot(
+                    rootDir,
+                    "\\EFI\\BASALT.NEXT",
+                    allowBootDirKernelFallback: false,
+                    secureBootActive,
+                    hasLoadOptions,
+                    in loadOptsCfg,
+                    systemTable->BootServices,
+                    out _,
+                    out _,
+                    out BootSetAuthResult nextErr);
+                PrimaryAuthError = nextErr;
+                if (nextAuthOk &&
+                    TryWriteSlotStateFile(rootDir, in nextSlotRec) &&
+                    TryChainloadNextKernel(
+                        imageHandle,
+                        loadedImage,
+                        systemTable,
+                        sfs,
+                        ref rootDir,
+                        nextSlotRec.Sequence,
+                        GetKernelImagePtr(),
+                        StagedKernelBytes))
+                {
+                    return false;
+                }
+                ReleaseSlotResourcesBeforeExitBootServices(systemTable->BootServices);
+                if (systemTable->RuntimeServices != null && systemTable->RuntimeServices->SetVariable != null)
+                {
+                    DeleteTrialHandoffVariable(systemTable->RuntimeServices);
+                }
+                if (rootDir == null)
+                {
+                    EfiFileProtocol* reopened = null;
+                    if (sfs->OpenVolume(sfs, &reopened) == 0 && reopened != null)
+                    {
+                        rootDir = reopened;
+                    }
+                }
+                BasaltSlotRecord rbRec = BasaltSlotState.CreateRolledBackRecord(in slotRec);
+                if (rootDir != null)
+                {
+                    _ = TryWriteSlotStateFile(rootDir, in rbRec);
+                }
+                SlotLifecycleState = (byte)rbRec.State;
+                SlotSequence = rbRec.Sequence;
+                SlotActionCode = (byte)BootSlotAction.RollbackFailedTrial;
+                if (rootDir == null)
+                {
+                    return false;
+                }
+            }
+            else if (slotAction == BootSlotAction.RollbackFailedTrial)
+            {
+                _ = TryWriteSlotStateFile(rootDir, in nextSlotRec);
+                SlotLifecycleState = (byte)nextSlotRec.State;
+                SlotSequence = nextSlotRec.Sequence;
+            }
+
             bool primaryOk = TryStageAndVerifySlot(
                 rootDir,
                 "\\EFI\\BASALT",
-                isRecovery: false,
+                allowBootDirKernelFallback: true,
                 secureBootActive,
                 hasLoadOptions,
                 in loadOptsCfg,
@@ -295,7 +427,7 @@ namespace Basalt.Kernel.Uefi
             bool recoveryOk = TryStageAndVerifySlot(
                 rootDir,
                 "\\EFI\\BASALT.PREV",
-                isRecovery: true,
+                allowBootDirKernelFallback: false,
                 secureBootActive,
                 hasLoadOptions,
                 in loadOptsCfg,
@@ -329,8 +461,8 @@ namespace Basalt.Kernel.Uefi
 
         /// <summary>Attempts to stage one boot slot directory, read its `BOOT.CFG`, stage its kernel, and verify the complete boot set when strict authentication applies.</summary>
         /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
-        /// <param name="slotDirPath">Slot directory path (`\EFI\BASALT` or `\EFI\BASALT.PREV`).</param>
-        /// <param name="isRecovery">True for the recovery slot (`\EFI\BASALT.PREV`).</param>
+        /// <param name="slotDirPath">Slot directory path (`\EFI\BASALT`, `\EFI\BASALT.PREV`, or `\EFI\BASALT.NEXT`).</param>
+        /// <param name="allowBootDirKernelFallback">True only for primary `\EFI\BASALT` to allow loading `\EFI\BOOT\BOOT{X64,AA64}.EFI` when absent from the slot.</param>
         /// <param name="secureBootActive">True when UEFI Secure Boot is enabled.</param>
         /// <param name="hasLoadOptions">True when UEFI LoadOptions supplied recognized boot options.</param>
         /// <param name="loadOptsCfg">Parsed UEFI LoadOptions configuration.</param>
@@ -342,7 +474,7 @@ namespace Basalt.Kernel.Uefi
         private static bool TryStageAndVerifySlot(
             EfiFileProtocol* rootDir,
             string slotDirPath,
-            bool isRecovery,
+            bool allowBootDirKernelFallback,
             bool secureBootActive,
             bool hasLoadOptions,
             in BootConfig loadOptsCfg,
@@ -362,7 +494,7 @@ namespace Basalt.Kernel.Uefi
             }
 
             TryStageSlotBootCfg(rootDir, slotDirPath, bootServices);
-            StageKernelForSlot(rootDir, isRecovery, bootServices);
+            StageKernelForSlot(rootDir, slotDirPath, allowBootDirKernelFallback, bootServices);
 
             byte* cfgPtr = GetBootCfgPtr();
             int cfgLen = (int)StagedBootCfgBytes;
@@ -659,26 +791,322 @@ namespace Basalt.Kernel.Uefi
             StagedBootCfgBytes = 0;
         }
 
+        /// <summary>Reads and validates the 512-byte `\EFI\BOOT\BASALT.SLOT` A/B lifecycle record.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="record">Receives the parsed and CRC-validated slot record.</param>
+        /// <returns>True when the slot state file existed and passed validation.</returns>
+        private static bool TryReadSlotStateFile(EfiFileProtocol* rootDir, out BasaltSlotRecord record)
+        {
+            record = default;
+            EfiFileProtocol* slotFile = null;
+            ulong openSt;
+            fixed (char* pathPtr = "\\EFI\\BOOT\\BASALT.SLOT")
+            {
+                openSt = rootDir->Open(rootDir, &slotFile, pathPtr, EfiFileModeRead, 0);
+            }
+            if (openSt != 0 || slotFile == null)
+            {
+                return false;
+            }
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            nuint totalRead = 0;
+            while (totalRead < BasaltSlotState.SlotRecordBytes)
+            {
+                nuint chunk = (nuint)(BasaltSlotState.SlotRecordBytes - (int)totalRead);
+                if (slotFile->Read(slotFile, &chunk, buf + totalRead) != 0)
+                {
+                    totalRead = 0;
+                    break;
+                }
+                if (chunk == 0)
+                {
+                    break;
+                }
+                totalRead += chunk;
+            }
+            slotFile->Close(slotFile);
+            return BasaltSlotState.TryParse(buf, (int)totalRead, out record);
+        }
+
+        /// <summary>Writes and flushes a 512-byte CRC-32-protected `\EFI\BOOT\BASALT.SLOT` record prior to ExitBootServices.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="record">Slot record to persist.</param>
+        /// <returns>True when the file was written and flushed cleanly.</returns>
+        private static bool TryWriteSlotStateFile(EfiFileProtocol* rootDir, in BasaltSlotRecord record)
+        {
+            EfiFileProtocol* slotFile = null;
+            ulong openSt;
+            fixed (char* pathPtr = "\\EFI\\BOOT\\BASALT.SLOT")
+            {
+                openSt = rootDir->Open(rootDir, &slotFile, pathPtr, EfiFileModeReadWriteCreate, 0);
+            }
+            if (openSt != 0 || slotFile == null || slotFile->Write == null)
+            {
+                if (slotFile != null)
+                {
+                    slotFile->Close(slotFile);
+                }
+                return false;
+            }
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            BasaltSlotState.Serialize(in record, buf);
+            slotFile->SetPosition(slotFile, 0UL);
+            nuint toWrite = (nuint)BasaltSlotState.SlotRecordBytes;
+            ulong writeSt = slotFile->Write(slotFile, &toWrite, buf);
+            ulong flushSt = 0UL;
+            if (writeSt == 0 && slotFile->Flush != null)
+            {
+                flushSt = slotFile->Flush(slotFile);
+            }
+            slotFile->Close(slotFile);
+            return writeSt == 0 && toWrite == (nuint)BasaltSlotState.SlotRecordBytes && flushSt == 0;
+        }
+
+        /// <summary>Reads and immediately deletes the volatile boot-services-only `BasaltTrialHandoff` sequence variable.</summary>
+        /// <param name="rt">Active UEFI Runtime Services table.</param>
+        /// <param name="expectedSequence">Sequence number from `\EFI\BOOT\BASALT.SLOT`.</param>
+        /// <returns>True when the variable existed with an exact matching sequence number.</returns>
+        private static bool ConsumeTrialHandoffVariable(EfiRuntimeServices* rt, ulong expectedSequence)
+        {
+            EfiGuid vendorGuid = EfiGuids.BasaltVendor;
+            ulong value = 0UL;
+            uint attr = 0u;
+            nuint sz = 8;
+            ulong getSt;
+            fixed (char* varName = "BasaltTrialHandoff")
+            {
+                getSt = rt->GetVariable(varName, &vendorGuid, &attr, &sz, &value);
+                if (getSt == 0)
+                {
+                    rt->SetVariable(varName, &vendorGuid, 0u, 0, null);
+                }
+            }
+            return getSt == 0 && sz == 8 && expectedSequence != 0UL && value == expectedSequence;
+        }
+
+        /// <summary>Deletes the volatile boot-services-only `BasaltTrialHandoff` variable if present.</summary>
+        /// <param name="rt">Active UEFI Runtime Services table.</param>
+        private static void DeleteTrialHandoffVariable(EfiRuntimeServices* rt)
+        {
+            EfiGuid vendorGuid = EfiGuids.BasaltVendor;
+            fixed (char* varName = "BasaltTrialHandoff")
+            {
+                rt->SetVariable(varName, &vendorGuid, 0u, 0, null);
+            }
+        }
+
+        /// <summary>Sets the volatile boot-services-only `BasaltTrialHandoff` variable, loads the authenticated `\EFI\BASALT.NEXT` kernel via `LoadImage`, and transfers execution via `StartImage`.</summary>
+        /// <param name="imageHandle">Parent UEFI image handle.</param>
+        /// <param name="parentLoadedImage">Loaded image protocol for the parent image.</param>
+        /// <param name="systemTable">UEFI system table.</param>
+        /// <param name="sfs">ESP Simple File System protocol used to reopen <paramref name="rootDir"/> if `StartImage` fails.</param>
+        /// <param name="rootDir">Open UEFI ESP root directory handle (closed before `StartImage`, reopened on failure).</param>
+        /// <param name="sequence">Sequence number to pass in the volatile handoff variable.</param>
+        /// <param name="kernelPtr">Readable pointer to the authenticated `\EFI\BASALT.NEXT` kernel binary.</param>
+        /// <param name="kernelBytes">Exact byte length of the kernel binary.</param>
+        /// <returns>True only if chainload succeeded and returned cleanly (normally `StartImage` does not return).</returns>
+        private static bool TryChainloadNextKernel(
+            void* imageHandle,
+            EfiLoadedImageProtocol* parentLoadedImage,
+            EfiSystemTable* systemTable,
+            EfiSimpleFileSystemProtocol* sfs,
+            ref EfiFileProtocol* rootDir,
+            ulong sequence,
+            byte* kernelPtr,
+            nuint kernelBytes)
+        {
+            EfiBootServices* bs = systemTable->BootServices;
+            EfiRuntimeServices* rt = systemTable->RuntimeServices;
+            if (bs->LoadImage == null || bs->StartImage == null || kernelPtr == null || kernelBytes < 512)
+            {
+                return false;
+            }
+
+            if (rt != null && rt->SetVariable != null)
+            {
+                EfiGuid vendorGuid = EfiGuids.BasaltVendor;
+                ulong seqCopy = sequence;
+                ulong setSt;
+                fixed (char* varName = "BasaltTrialHandoff")
+                {
+                    setSt = rt->SetVariable(varName, &vendorGuid, EfiVarAttrBsOnly, 8, &seqCopy);
+                }
+                if (setSt != 0)
+                {
+                    return false;
+                }
+            }
+
+            bool isArm64 = ArchHal.ExpectedPeMachine == 0xAA64u;
+            string nextKernelPath = isArm64 ? "\\EFI\\BASALT.NEXT\\BOOTAA64.EFI" : "\\EFI\\BASALT.NEXT\\BOOTX64.EFI";
+            byte* dpBuf = stackalloc byte[1024];
+            if (!TryBuildChildKernelDevicePath(bs, parentLoadedImage->DeviceHandle, nextKernelPath, dpBuf, 1024))
+            {
+                return false;
+            }
+
+            void* childHandle = null;
+            ulong loadSt = bs->LoadImage(0, imageHandle, dpBuf, kernelPtr, kernelBytes, &childHandle);
+            ReleaseSlotResourcesBeforeExitBootServices(bs);
+            if (loadSt != 0 || childHandle == null)
+            {
+                return false;
+            }
+
+            EfiGuid loadedGuid = EfiGuids.LoadedImageProtocol;
+            void* childLiPtr = null;
+            if (bs->HandleProtocol(childHandle, &loadedGuid, &childLiPtr) == 0 && childLiPtr != null)
+            {
+                EfiLoadedImageProtocol* childLi = (EfiLoadedImageProtocol*)childLiPtr;
+                if (childLi->DeviceHandle == null)
+                {
+                    childLi->DeviceHandle = parentLoadedImage->DeviceHandle;
+                }
+            }
+
+            rootDir->Close(rootDir);
+            rootDir = null;
+            ulong startSt = bs->StartImage(childHandle, null, null);
+            if (startSt != 0)
+            {
+                if (bs->UnloadImage != null)
+                {
+                    bs->UnloadImage(childHandle);
+                }
+                EfiFileProtocol* reopened = null;
+                if (sfs != null && sfs->OpenVolume(sfs, &reopened) == 0 && reopened != null)
+                {
+                    rootDir = reopened;
+                }
+            }
+            return startSt == 0;
+        }
+
+        /// <summary>Constructs a concatenated UEFI device path combining <paramref name="deviceHandle"/> and a `MEDIA_FILEPATH_DP` node for <paramref name="filePath"/>.</summary>
+        /// <param name="bs">Active UEFI Boot Services table.</param>
+        /// <param name="deviceHandle">Parent ESP volume device handle.</param>
+        /// <param name="filePath">Backslash-delimited UEFI file path.</param>
+        /// <param name="dst">Destination byte buffer for the constructed device path.</param>
+        /// <param name="dstCapacity">Capacity of <paramref name="dst"/> in bytes.</param>
+        /// <returns>True when the device path fit within <paramref name="dstCapacity"/> and was constructed cleanly.</returns>
+        private static bool TryBuildChildKernelDevicePath(
+            EfiBootServices* bs,
+            void* deviceHandle,
+            string filePath,
+            byte* dst,
+            int dstCapacity)
+        {
+            EfiGuid dpGuid = EfiGuids.DevicePathProtocol;
+            void* devDpPtr = null;
+            if (bs->HandleProtocol(deviceHandle, &dpGuid, &devDpPtr) != 0 || devDpPtr == null)
+            {
+                return false;
+            }
+            byte* src = (byte*)devDpPtr;
+            int prefixLen = 0;
+            while (prefixLen <= 768)
+            {
+                byte dpType = src[prefixLen];
+                byte dpSubType = src[prefixLen + 1];
+                ushort nodeLen = (ushort)(src[prefixLen + 2] | (src[prefixLen + 3] << 8));
+                if (nodeLen < 4 || (prefixLen + nodeLen) > 768)
+                {
+                    return false;
+                }
+                if (dpType == 0x7F && dpSubType == 0xFF)
+                {
+                    break;
+                }
+                prefixLen += nodeLen;
+            }
+            int pathChars = filePath.Length;
+            int fileNodeBytes = 4 + ((pathChars + 1) * 2);
+            int totalBytes = prefixLen + fileNodeBytes + 4;
+            if (totalBytes > dstCapacity)
+            {
+                return false;
+            }
+            for (int i = 0; i < prefixLen; i++)
+            {
+                dst[i] = src[i];
+            }
+            dst[prefixLen + 0] = 0x04;
+            dst[prefixLen + 1] = 0x04;
+            dst[prefixLen + 2] = (byte)(fileNodeBytes & 0xFF);
+            dst[prefixLen + 3] = (byte)((fileNodeBytes >> 8) & 0xFF);
+            fixed (char* fp = filePath)
+            {
+                for (int i = 0; i < pathChars; i++)
+                {
+                    ushort ch = fp[i];
+                    dst[prefixLen + 4 + (i * 2)] = (byte)(ch & 0xFF);
+                    dst[prefixLen + 5 + (i * 2)] = (byte)((ch >> 8) & 0xFF);
+                }
+            }
+            dst[prefixLen + 4 + (pathChars * 2)] = 0;
+            dst[prefixLen + 5 + (pathChars * 2)] = 0;
+            int endOff = prefixLen + fileNodeBytes;
+            dst[endOff + 0] = 0x7F;
+            dst[endOff + 1] = 0xFF;
+            dst[endOff + 2] = 0x04;
+            dst[endOff + 3] = 0x00;
+            return true;
+        }
+
         /// <summary>Stages the target slot's signed UEFI kernel image for pre-execution verification and Ring-3 installer handoff.</summary>
         /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
-        /// <param name="isRecovery">True when staging the recovery `\EFI\BASALT.PREV` slot.</param>
+        /// <param name="slotDirPath">Candidate slot directory path (`\EFI\BASALT`, `\EFI\BASALT.PREV`, or `\EFI\BASALT.NEXT`).</param>
+        /// <param name="allowBootDirKernelFallback">True to fall back to `\EFI\BOOT\BOOT{X64,AA64}.EFI` when absent from the slot directory.</param>
         /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
-        private static void StageKernelForSlot(EfiFileProtocol* rootDir, bool isRecovery, EfiBootServices* bootServices)
+        private static void StageKernelForSlot(EfiFileProtocol* rootDir, string slotDirPath, bool allowBootDirKernelFallback, EfiBootServices* bootServices)
         {
             bool isArm64 = ArchHal.ExpectedPeMachine == 0xAA64u;
-            string pPrimary = isArm64 ? "\\EFI\\BASALT\\BOOTAA64.EFI" : "\\EFI\\BASALT\\BOOTX64.EFI";
             string pFallbackBoot = isArm64 ? "\\EFI\\BOOT\\BOOTAA64.EFI" : "\\EFI\\BOOT\\BOOTX64.EFI";
-            string pRecovery = isArm64 ? "\\EFI\\BASALT.PREV\\BOOTAA64.EFI" : "\\EFI\\BASALT.PREV\\BOOTX64.EFI";
-            if (isRecovery)
+            string slotKernelPath;
+            if (EqualsExactAscii(slotDirPath, "\\EFI\\BASALT.NEXT"))
             {
-                _ = TryStageSingleKernelPath(rootDir, pRecovery, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, pFallbackBoot, bootServices);
+                slotKernelPath = isArm64 ? "\\EFI\\BASALT.NEXT\\BOOTAA64.EFI" : "\\EFI\\BASALT.NEXT\\BOOTX64.EFI";
+            }
+            else if (EqualsExactAscii(slotDirPath, "\\EFI\\BASALT.PREV"))
+            {
+                slotKernelPath = isArm64 ? "\\EFI\\BASALT.PREV\\BOOTAA64.EFI" : "\\EFI\\BASALT.PREV\\BOOTX64.EFI";
             }
             else
             {
-                _ = TryStageSingleKernelPath(rootDir, pPrimary, bootServices) ||
-                    TryStageSingleKernelPath(rootDir, pFallbackBoot, bootServices);
+                slotKernelPath = isArm64 ? "\\EFI\\BASALT\\BOOTAA64.EFI" : "\\EFI\\BASALT\\BOOTX64.EFI";
             }
+            if (TryStageSingleKernelPath(rootDir, slotKernelPath, bootServices))
+            {
+                return;
+            }
+            if (allowBootDirKernelFallback)
+            {
+                _ = TryStageSingleKernelPath(rootDir, pFallbackBoot, bootServices);
+            }
+        }
+
+        /// <summary>Compares two short ASCII strings for exact equality without managed string helper dependencies.</summary>
+        /// <param name="left">First string literal.</param>
+        /// <param name="right">Second string literal.</param>
+        /// <returns>True when lengths and characters match identically.</returns>
+        private static bool EqualsExactAscii(string left, string right)
+        {
+            if (left.Length != right.Length)
+            {
+                return false;
+            }
+            fixed (char* lPtr = left)
+            fixed (char* rPtr = right)
+            {
+                for (int i = 0; i < left.Length; i++)
+                {
+                    if (lPtr[i] != rPtr[i])
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
 
         /// <summary>Attempts to read one candidate UEFI kernel binary path into dedicated EfiLoaderData pages.</summary>

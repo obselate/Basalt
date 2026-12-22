@@ -252,6 +252,21 @@ public shared class ConsoleProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
+        if bootInfoBase != 0UL {
+            let bFlags = SipAbi.ReadU8(bootInfoBase + 0x1FUL)
+            if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U {
+                var confirmMsg = ""
+                if InstallCommandHandler.TryConfirmPendingTrialBoot(exec, out confirmMsg) {
+                    log.PushLiteral(confirmMsg, 0xFF34D399U)
+                } else {
+                    log.PushLiteral(confirmMsg, 0xFFF87171U)
+                }
+                if _hasGop {
+                    RenderAndBlit(exec, log)
+                }
+            }
+        }
+
         _uartEmittedLines = if iommuDisabled {
             1
         } else {

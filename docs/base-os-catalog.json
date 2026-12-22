@@ -591,15 +591,20 @@
       "title": "Signed Base OS OTA Bundle Update",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "CONSOLE.EXE",
-      "currentState": "The updater checks the Tier-1 signature, timestamp and eight image signatures, backs up BASALT to BASALT.PREV and replaces active files in sequence. Interrupted updates, durable rollback state and ARM64 HTTPS delivery remain unqualified.",
+      "currentState": "Updates stage all eight verified images and a signed BOOT.CFG into BASALT.NEXT with SHA-256 readback verification and flush before committing TrialPending in BASALT.SLOT. Confirmed first boot promotes BASALT.NEXT into BASALT and persists ota.stamp while failed or unconfirmed trials roll back automatically.",
       "requirement": "Write and verify a complete inactive slot, commit activation once and recover the last known good slot on failure. Make rollback state durable and test interrupted updates on both architectures.",
       "files": [
+        "src/Basalt.Kernel/Uefi/BasaltSlotState.cs",
         "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs"
       ],
       "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Uefi/BasaltSlotState.cs",
+          "text": "internal static void EvaluateBootAction("
+        },
         {
           "file": "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
           "text": "private func ExecuteOtaBundleUpdate("
@@ -615,17 +620,26 @@
       "title": "Recoverable package upgrades",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "SUPERVISOR.EXE",
-      "currentState": "Package extraction replaces the contents of the active directory. Recovery after an interrupted upgrade or a failed write remains unqualified.",
+      "currentState": "Package upgrades extract into .stage.<id>, stage grant, publisher pin, and Tier-1 stamp temp files, sync a CRC-32 .pkgtx.bin journal, and swap atomically via FsOpRename. Catalog updates use a matching .cattx.bin commit journal with boot-time replay and stray artifact cleanup.",
       "requirement": "Stage upgrades separately and commit package contents and trust records together. Preserve a complete old or new package through failed writes and cold restart.",
       "files": [
-        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+        "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs"
       ],
       "codeAnchors": [
         {
           "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
-          "text": "ClearDirectoryRecursive(existingPkgDir, 4)"
+          "text": "private func ExtractArchiveToStageDir("
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "private func RecoverPendingPackageTransactionOnFs("
+        },
+        {
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "private func RecoverPendingCatalogTransaction("
         }
       ]
     },

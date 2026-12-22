@@ -190,6 +190,18 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(152)]
         internal delegate* unmanaged<void*, EfiGuid*, void**, ulong> HandleProtocol;
 
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.LoadImage loading a PE32+ EFI image from buffer or device path.</summary>
+        [FieldOffset(200)]
+        internal delegate* unmanaged<byte, void*, void*, void*, nuint, void**, ulong> LoadImage;
+
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.StartImage transferring UEFI execution to a loaded image handle.</summary>
+        [FieldOffset(208)]
+        internal delegate* unmanaged<void*, nuint*, char**, ulong> StartImage;
+
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.UnloadImage releasing a loaded UEFI image handle.</summary>
+        [FieldOffset(224)]
+        internal delegate* unmanaged<void*, ulong> UnloadImage;
+
         /// <summary>Function pointer for EFI_BOOT_SERVICES.ExitBootServices.</summary>
         [FieldOffset(232)]
         internal delegate* unmanaged<void*, nuint, ulong> ExitBootServices;
@@ -260,6 +272,10 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Function pointer that sets the current byte position of a file or resets a directory iterator to 0.</summary>
         [FieldOffset(56)]
         internal delegate* unmanaged<EfiFileProtocol*, ulong, ulong> SetPosition;
+
+        /// <summary>Function pointer that flushes buffered data and metadata associated with this file handle.</summary>
+        [FieldOffset(80)]
+        internal delegate* unmanaged<EfiFileProtocol*, ulong> Flush;
     }
 
     /// <summary>Represents a physical memory map entry returned by UEFI GetMemoryMap.</summary>
@@ -460,6 +476,16 @@ namespace Basalt.Kernel.Uefi
             Data3 = 0x4F53,
             D0 = 0x80, D1 = 0x00, D2 = 0x42, D3 = 0x41,
             D4 = 0x53, D5 = 0x41, D6 = 0x4C, D7 = 0x54
+        };
+
+        /// <summary>Gets the UEFI Device Path Protocol GUID (09576E91-6D3F-11D2-8E39-00A0C969723B).</summary>
+        internal static EfiGuid DevicePathProtocol => new EfiGuid
+        {
+            Data1 = 0x09576E91,
+            Data2 = 0x6D3F,
+            Data3 = 0x11D2,
+            D0 = 0x8E, D1 = 0x39, D2 = 0x00, D3 = 0xA0,
+            D4 = 0xC9, D5 = 0x69, D6 = 0x72, D7 = 0x3B
         };
 
         /// <summary>Gets the UEFI Random Number Generator Protocol GUID (3152BCA5-EADE-433D-862E-C01CDC291F44).</summary>
