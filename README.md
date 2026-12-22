@@ -33,9 +33,9 @@ Basalt boots through UEFI to a text console. The kernel is written in C# and the
 
 See the [v1.0 roadmap](docs/roadmap.md) for the remaining release work.
 
-## How Basalt works
+## How Basalt reads a file
 
-![An application requests a file. User-space services fetch the data while the kernel checks access and the IOMMU restricts device memory.](docs/images/basalt-architecture.svg)
+![Exploded view of a file read. The shell requests a file, the filesystem and storage driver fetch the data, the kernel checks access rights and the IOMMU limits where the device can write.](docs/images/basalt-file-read.svg)
 
 [Follow a file read](docs/architecture.md#reading-a-file) or [see what each service does](docs/architecture.md#system-services).
 

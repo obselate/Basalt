@@ -4,6 +4,8 @@ Basalt separates the code that controls access to hardware from the services tha
 
 ## Reading a file
 
+![Exploded view of a file read. The shell requests a file, the filesystem and storage driver fetch the data, the kernel checks access rights and the IOMMU limits where the device can write.](images/basalt-file-read.svg)
+
 1. An application asks the filesystem service for a file through a directory session. The session limits which paths the application can reach.
 2. The filesystem checks the request. If it needs data from disk, it asks a block driver to read the relevant blocks.
 3. The driver can use only the memory granted to its device through the IOMMU, the hardware that controls direct memory access.
