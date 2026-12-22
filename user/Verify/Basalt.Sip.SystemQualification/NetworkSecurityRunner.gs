@@ -1013,10 +1013,22 @@ public shared class NetworkSecurityRunner {
     private func RunHttpsStream5MbCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
         WriteLiteralToRing(NetSecRingBase + SipServiceProtocol.RingPathOffset, "pkg.basalt.os")
         WriteLiteralToRing(NetSecRingBase + InputNetworkProtocol.UrlPathRingOffset, "/v1/stream5m.bin")
-        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
-        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
-        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
-        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
+            InputNetworkProtocol.DefaultRootCaPub0
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
+            InputNetworkProtocol.DefaultRootCaPub1
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
+            InputNetworkProtocol.DefaultRootCaPub2
+        )
+        SipAbi.WriteU64(
+            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
+            InputNetworkProtocol.DefaultRootCaPub3
+        )
         SipAbi.MemoryFence()
 
         var r0 uint64 = 0UL
@@ -1535,10 +1547,22 @@ public shared class NetworkSecurityRunner {
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, 0x0102030405060708UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, 0x090A0B0C0D0E0F10UL)
         } else if (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U {
-            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
-            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
-            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
-            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
+                InputNetworkProtocol.DefaultRootCaPub0
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
+                InputNetworkProtocol.DefaultRootCaPub1
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
+                InputNetworkProtocol.DefaultRootCaPub2
+            )
+            SipAbi.WriteU64(
+                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
+                InputNetworkProtocol.DefaultRootCaPub3
+            )
         }
         SipAbi.MemoryFence()
 

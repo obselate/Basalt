@@ -487,9 +487,9 @@ public shared class AhciController {
             return true
         }
 
-        if totalSectors >= 64UL &&
-            SipAbi.ReadU16(scratchVaddr + 510UL) == 0xAA55U &&
-            SipAbi.ReadU32(scratchVaddr + 82UL) == 0x33544146U &&
+        if totalSectors >= 64UL && SipAbi.ReadU16(scratchVaddr + 510UL) == 0xAA55U && SipAbi.ReadU32(
+            scratchVaddr + 82UL
+        ) == 0x33544146U &&
             SipAbi.ReadU8(scratchVaddr + 86UL) == 0x32U {
             outPartBaseLba = 0UL
             outVisibleBlocks = totalSectors
