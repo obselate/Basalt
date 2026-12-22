@@ -20,10 +20,10 @@ public class DiskProvisionGuard {
     /// Inclusive ending 512-byte LBA of the active EFI System Partition, or 0 when none is present.
     public var EspLast uint64
 
-    /// Starting 512-byte LBA of the active BasaltFS v2 partition, or 0 when none is present.
+    /// Starting 512-byte LBA of the active BasaltFS partition, or 0 when none is present.
     public var BasaltFirst uint64
 
-    /// Inclusive ending 512-byte LBA of the active BasaltFS v2 partition, or 0 when none is present.
+    /// Inclusive ending 512-byte LBA of the active BasaltFS partition, or 0 when none is present.
     public var BasaltLast uint64
 
     /// True once pre-existing foreign partition intervals have been locked from initial discovery.

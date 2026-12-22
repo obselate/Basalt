@@ -2,7 +2,7 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Manages shared immutable PICOHOST.EXE section VMOs, BasaltFS v2 file staging, isolated Pico-process sandbox launches, and teardown.
+/// Manages shared immutable PICOHOST.EXE section VMOs, BasaltFS file staging, isolated Pico-process sandbox launches, and teardown.
 public shared class PicoProcessLauncher {
     /// Virtual mapping base for mapping raw PICOHOST.EXE read-only while constructing shared immutable section VMOs.
     private const RawPicoBase uint64 = 0x0000008007000000UL
@@ -115,7 +115,7 @@ public shared class PicoProcessLauncher {
         return false
     }
 
-    /// Persists an existing read-only VMO image into BasaltFS v2 under <paramref name="dirInode"/> via FsOpWriteFile.
+    /// Persists an existing read-only VMO image into BasaltFS under <paramref name="dirInode"/> via FsOpWriteFile.
     /// @param ctx Active shell execution context.
     /// @param dirInode Target parent directory inode identifier.
     /// @param name0 First 8-byte ASCII filename chunk.
@@ -171,7 +171,7 @@ public shared class PicoProcessLauncher {
         return true
     }
 
-    /// Writes a 16-byte four-word binary configuration file into BasaltFS v2 under <paramref name="dirInode"/>.
+    /// Writes a 16-byte four-word binary configuration file into BasaltFS under <paramref name="dirInode"/>.
     /// @param ctx Active shell execution context.
     /// @param dirInode Target directory inode identifier.
     /// @param name0 First 8-byte ASCII filename chunk.
@@ -221,7 +221,7 @@ public shared class PicoProcessLauncher {
         return ok
     }
 
-    /// Re-opens a persisted BasaltFS v2 file as a zero-copy attenuated read-only VMO grant via FsOpReadFileRoVmo.
+    /// Re-opens a persisted BasaltFS file as a zero-copy attenuated read-only VMO grant via FsOpReadFileRoVmo.
     /// @param ctx Active shell execution context.
     /// @param inodeId Persisted file inode identifier.
     /// @param outRoVmo Receives the zero-copy read-only VMO grant handle.
@@ -403,7 +403,7 @@ public shared class PicoProcessLauncher {
     /// @param guestKind Guest personality selector (1=Linux ELF64, 2=Win64 PE32+).
     /// @param tscHz Platform calibrated TSC frequency in Hz.
     /// @param guestImgBytes Exact byte length of the guest binary.
-    /// @param scopedRootInode Capability-scoped BasaltFS v2 directory inode identifier.
+    /// @param scopedRootInode Capability-scoped BasaltFS directory inode identifier.
     /// @param winXY Packed window origin ((y << 32) | x).
     /// @param winWH Packed window dimensions ((h << 32) | w).
     /// @param winZOrder Compositor Z-order priority.
@@ -439,7 +439,7 @@ public shared class PicoProcessLauncher {
     /// @param ctx Active shell execution context.
     /// @param launchTag Correlation tag bound to the child task.
     /// @param ctrlVmo Launcher-owned 4 KB control VMO handle.
-    /// @param guestFsRoVmo Zero-copy read-only guest binary VMO from BasaltFS v2 (consumed on success).
+    /// @param guestFsRoVmo Zero-copy read-only guest binary VMO from BasaltFS (consumed on success).
     /// @param privVmos Output array receiving created private writable section VMOs.
     /// @param outTask Receives the child Task capability handle.
     /// @param outThread Receives the child main Thread capability handle.

@@ -2067,7 +2067,7 @@ public class CommandExecutor {
             CwdPath[0] = 47U
             CwdPathLen = 1
             SeedDefaultVolumeIfEmpty()
-            result.SetText("BasaltFS v2 formatted cleanly (/system, /pkgs, /apps, /users, /volumes)")
+            result.SetText("BasaltFS formatted cleanly (/system, /pkgs, /apps, /users, /volumes)")
             return
         }
 
@@ -3881,7 +3881,7 @@ public class CommandExecutor {
         return found
     }
 
-    /// Reads a BasaltFS v2 file at <paramref name="pathBuf"/> directly into <paramref name="outBuf"/> up to <paramref name="outCap"/> bytes.
+    /// Reads a BasaltFS file at <paramref name="pathBuf"/> directly into <paramref name="outBuf"/> up to <paramref name="outCap"/> bytes.
     /// @param pathBuf Absolute or CWD-relative UTF-8 path buffer.
     /// @param pathLen Valid byte length of <paramref name="pathBuf"/>.
     /// @param outBuf Destination byte buffer.
@@ -3970,7 +3970,7 @@ public class CommandExecutor {
         TextBuf.AppendSlice(dst, ref outLen, 255, src, off, len)
     }
 
-    /// Writes a byte slice into BasaltFS v2 under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
+    /// Writes a byte slice into BasaltFS under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
     /// @param dirInode Parent directory inode identifier.
     /// @param nameBuf Source buffer containing the leaf filename bytes.
     /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
@@ -4022,7 +4022,7 @@ public class CommandExecutor {
         return ok
     }
 
-    /// Writes an existing readable VMO into BasaltFS v2 under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
+    /// Writes an existing readable VMO into BasaltFS under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
     /// @param dirInode Parent directory inode identifier.
     /// @param nameBuf Source buffer containing the leaf filename bytes.
     /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
@@ -4472,7 +4472,7 @@ public class CommandExecutor {
         return "unavailable"
     }
 
-    /// Queries BasaltFS v2 created and modified UTC timestamps for <paramref name="ino"/> and appends rows to <paramref name="tbl"/>.
+    /// Queries BasaltFS created and modified UTC timestamps for <paramref name="ino"/> and appends rows to <paramref name="tbl"/>.
     /// @param tbl Target key-value table.
     /// @param ino Target inode identifier.
     private func AppendInodeTimestamps(tbl ConsoleTable, ino uint32) void {

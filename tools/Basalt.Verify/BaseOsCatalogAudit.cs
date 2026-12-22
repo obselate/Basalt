@@ -640,10 +640,6 @@ namespace Basalt.Verify
                 {
                     errors.Add("[CATALOG] README.md must reference docs/base-os-catalog.json");
                 }
-                if (readmeText.Contains("BasaltFS v1", StringComparison.Ordinal))
-                {
-                    errors.Add("[CATALOG] README.md still references outdated BasaltFS v1");
-                }
             }
 
             if (!File.Exists(archPath))

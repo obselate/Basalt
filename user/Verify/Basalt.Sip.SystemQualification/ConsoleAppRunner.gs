@@ -3,7 +3,7 @@ package Basalt.Sip.SystemQualification
 import Basalt.Sip.Common
 import Basalt.Sip.Shell
 
-/// Runs unmodified C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) console tools over BasaltFS v2 and verifies outputs across cold NVMe remount.
+/// Runs unmodified C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) console tools over BasaltFS and verifies outputs across cold NVMe remount.
 public shared class ConsoleAppRunner {
     /// Virtual mapping base for the 4 KB third-party sandbox launcher control VMO.
     private const CliCtrlBase uint64 = 0x0000008008200000UL
@@ -337,7 +337,7 @@ public shared class ConsoleAppRunner {
     /// @param ctx Active shell execution context.
     /// @param tscHz Platform calibrated TSC frequency in Hz.
     /// @param ctrlVmo Launcher-owned 4 KB control VMO handle mapped at CliCtrlBase.
-    /// @param binInode BasaltFS v2 inode identifier of the executable binary.
+    /// @param binInode BasaltFS inode identifier of the executable binary.
     /// @param binBytes Exact valid byte length of the executable binary.
     /// @param codecDir Capability-scoped working directory inode identifier.
     /// @param launchTag Correlation tag bound to the child Pico-process task.

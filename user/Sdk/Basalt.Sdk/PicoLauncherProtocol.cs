@@ -75,7 +75,7 @@ namespace Basalt.Sip.Common
         /// <summary>Control VMO byte offset storing exact byte length of the raw guest executable VMO.</summary>
         public const ulong OffGuestImageBytes = 0x18UL;
 
-        /// <summary>Control VMO byte offset storing the capability-scoped BasaltFS v2 directory inode identifier.</summary>
+        /// <summary>Control VMO byte offset storing the capability-scoped BasaltFS directory inode identifier.</summary>
         public const ulong OffScopedFsRootInode = 0x20UL;
 
         /// <summary>Control VMO byte offset storing packed default window origin ((y &lt;&lt; 32) | x).</summary>
@@ -120,7 +120,7 @@ namespace Basalt.Sip.Common
         /// <summary>Control VMO byte offset storing magic signature for bootstrap verification.</summary>
         public const ulong OffMagic = 0x90UL;
 
-        /// <summary>Control VMO byte offset storing count of writable files persisted to BasaltFS v2 by the sandbox.</summary>
+        /// <summary>Control VMO byte offset storing count of writable files persisted to BasaltFS by the sandbox.</summary>
         public const ulong OffWrittenFiles = 0x98UL;
 
         /// <summary>Control VMO byte offset storing the System V CLI argument count.</summary>

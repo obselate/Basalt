@@ -71,7 +71,7 @@
       "path": "user/Base/Basalt.BaseInternal/Basalt.BaseInternal.gsproj",
       "tier": "base",
       "baseEspBinary": "",
-      "role": "Private Base OS internals (DiskProvisionGuard, Authenticode, .bpkg v2 signing/verification, Ed448, ML-DSA-87, KeyboardLayouts)"
+      "role": "Private Base OS internals (DiskProvisionGuard, Authenticode, .bpkg signing/verification, Ed448, ML-DSA-87, KeyboardLayouts)"
     },
     {
       "path": "user/Base/Basalt.ConsoleCore/Basalt.ConsoleCore.gsproj",
@@ -95,7 +95,7 @@
       "path": "user/Base/Basalt.Sip.Fs/Basalt.Sip.Fs.gsproj",
       "tier": "base",
       "baseEspBinary": "FS.EXE",
-      "role": "Crash-consistent BasaltFS v2 Copy-on-Write root filesystem service serving FS.ROOT"
+      "role": "Crash-consistent BasaltFS Copy-on-Write root filesystem service serving FS.ROOT"
     },
     {
       "path": "user/Base/Basalt.Sip.Network/Basalt.Sip.Network.gsproj",
@@ -310,7 +310,7 @@
       "status": "verified",
       "owner": "BOOT*.EFI + NET.EXE + FS.EXE",
       "currentState": "Ring 0 captures UEFI GetTime UTC anchor into BasaltBootPlatformExt, NET.EXE provides RFC 4330 SNTPv4 UDP port 123 sync and X.509 notBefore/notAfter UTC validation, FS.EXE persists 40-bit createdUtcSec and modifiedUtcSec inode timestamps, and CONSOLE.EXE surfaces system status, net time, and file stat UTC fields.",
-      "requirement": "Maintain monotonic UTC wall-clock tracking from UEFI GetTime and SNTPv4 with X.509 expiry enforcement and BasaltFS v2 inode timestamp persistence.",
+      "requirement": "Maintain monotonic UTC wall-clock tracking from UEFI GetTime and SNTPv4 with X.509 expiry enforcement and BasaltFS inode timestamp persistence.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
         "user/Sdk/Basalt.Sdk/UtcWallClock.cs",
@@ -370,7 +370,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "FS.EXE + CONSOLE.EXE",
-      "currentState": "FS.EXE routes up to 4 secondary BasaltFS v2, read-only FAT32 (8.3 and VFAT LFN), and external KindFsDriver mounts under /volumes/<label> via VolumeMountTable with admin-gated FsOpMountVolume, FsOpUnmountVolume, and FsOpListMounts exposed through volume list, mount, and unmount.",
+      "currentState": "FS.EXE routes up to 4 secondary BasaltFS, read-only FAT32 (8.3 and VFAT LFN), and external KindFsDriver mounts under /volumes/<label> via VolumeMountTable with admin-gated FsOpMountVolume, FsOpUnmountVolume, and FsOpListMounts exposed through volume list, mount, and unmount.",
       "requirement": "Add volume list, mount, and unmount routing under /volumes/<label> for secondary disks, removable USB FAT32 drives, and KindFsDriver packages.",
       "files": [
         "user/Base/Basalt.Sip.Fs/FsProgram.gs",
@@ -401,7 +401,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "CONSOLE.EXE + SUPERVISOR.EXE",
-      "currentState": "CONSOLE.EXE provides pkg sync (verifying Tier-1 BSLTSIG2 Ed448 + ML-DSA-87 signed catalog.bpkg with /system/keys/catalog.stamp anti-rollback), pkg search over /system/catalog/index.tsv, and pkg install <publisher>.<name> catalog lookup over streamed TLS 1.3 HTTPS.",
+      "currentState": "CONSOLE.EXE provides pkg sync (verifying Tier-1 Ed448 + ML-DSA-87 signed catalog.bpkg with /system/keys/catalog.stamp anti-rollback), pkg search over /system/catalog/index.tsv, and pkg install <publisher>.<name> catalog lookup over streamed TLS 1.3 HTTPS.",
       "requirement": "Add signed Tier-1 and Tier-2 catalog index sync and lookup (pkg sync, pkg search, pkg install <publisher>.<name>).",
       "files": [
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
@@ -452,7 +452,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "CONSOLE.EXE + XHCI.EXE",
-      "currentState": "CONSOLE.EXE provides a 512-character multi-line wrapping prompt, built-in GOP and UART file view pager and file edit text editor with BasaltFS v2 save, 6 live USB HID keyboard layout tables (us, uk, de, fr, colemak, dvorak) persisted in /system/config/keymap.cfg, multi-user /users/<account>/ workspaces via system user, and strict UI.COMP gating for window commands.",
+      "currentState": "CONSOLE.EXE provides a 512-character multi-line wrapping prompt, built-in GOP and UART file view pager and file edit text editor with BasaltFS save, 6 live USB HID keyboard layout tables (us, uk, de, fr, colemak, dvorak) persisted in /system/config/keymap.cfg, multi-user /users/<account>/ workspaces via system user, and strict UI.COMP gating for window commands.",
       "requirement": "Add a built-in file pager and text editor, keyboard layout tables, multi-user workspaces, and gate window verbs on UI.COMP availability.",
       "files": [
         "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
@@ -516,7 +516,7 @@
       "status": "verified",
       "owner": "NET.EXE",
       "currentState": "TcpConnection runs an 8-slot concurrent dual-stack IPv4/IPv6 client and passive listener/accept engine with global RX demultiplexing, HttpsClient streams unlimited > 4 MB Content-Length and chunked transfers via NetOpHttpsStreamOpen/Read/Close, and IpStackState performs RFC 2131 DHCPv4 T1 unicast and T2 broadcast lease renewals.",
-      "requirement": "Support concurrent client and listener TCP/TLS sockets, stream large HTTPS downloads directly to BasaltFS v2 write streams, and renew DHCPv4 leases.",
+      "requirement": "Support concurrent client and listener TCP/TLS sockets, stream large HTTPS downloads directly to BasaltFS write streams, and renew DHCPv4 leases.",
       "files": [
         "user/Base/Basalt.Sip.Network/TcpConnection.gs",
         "user/Base/Basalt.Sip.Network/HttpsClient.gs",
@@ -570,7 +570,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "SUPERVISOR.EXE",
-      "currentState": "PackageServiceHost grows installed package tables dynamically on SipHeap up to 256 entries and dynamic service tables up to 64 concurrent slots, and extracts verified .bpkg v2 archives up to 32 MB via BasaltFS v2 256 KB write streams.",
+      "currentState": "PackageServiceHost grows installed package tables dynamically on SipHeap up to 256 entries and dynamic service tables up to 64 concurrent slots, and extracts verified .bpkg archives up to 32 MB via BasaltFS 256 KB write streams.",
       "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MB.",
       "files": [
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
@@ -901,13 +901,13 @@
     },
     {
       "id": "pkg-ed448-mldsa87",
-      "title": "Hybrid Ed448 + ML-DSA-87 (BSLTSIG2) Package Signing Upgrade",
+      "title": "Hybrid Ed448 + ML-DSA-87 Package Signing",
       "area": "Packages & Updates",
       "tier": "base",
       "status": "verified",
       "owner": "SUPERVISOR.EXE + Basalt.BaseInternal + Basalt.ImageBuilder",
-      "currentState": "Packages enforce BSLTBPKG v2 (96-byte header) and BSLTSIG2 (14,848 bytes) with constant-time cofactored RFC 8032 Ed448 and FIPS 204 ML-DSA-87 over the shared Shake256AndCrypto engine, 64-byte SHAKE256-512 payload roots and Tier-1 Offline Root anchor, OpenSSL 4.1.1 KAT verification, and zero BSLTSIG1 legacy fallback.",
-      "requirement": "Stage B (strictly after Stage A1..A6 kernel upgrades): replace Ed25519 + ML-DSA-65 with cofactored RFC 8032 Ed448 + NIST FIPS 204 ML-DSA-87 (BSLTSIG2, 14,848 bytes) over one shared constant-time SHAKE256 engine with 64-byte SHA-512 or SHAKE256-512 payload roots and Tier-1 trust anchor and zero legacy fallback.",
+      "currentState": "Packages use BSLTBPKG (96-byte header) and hybrid Ed448 + ML-DSA-87 signatures (14,848 bytes) over the shared Shake256AndCrypto engine, with 64-byte SHAKE256-512 payload roots, Tier-1 Offline Root anchor, and OpenSSL 4.1.1 KAT verification.",
+      "requirement": "Sign and verify packages with cofactored RFC 8032 Ed448 and NIST FIPS 204 ML-DSA-87 (14,848-byte signature block) over one shared constant-time SHAKE256 engine with 64-byte SHAKE256-512 payload roots and a Tier-1 trust anchor.",
       "files": [
         "user/Base/Basalt.BaseInternal/BpkgProtocol.gs",
         "user/Base/Basalt.BaseInternal/Ed448.gs",
@@ -996,8 +996,8 @@
       "codeAnchors": []
     },
     {
-      "id": "fs-basaltfs-v2",
-      "title": "BasaltFS v2 Copy-on-Write Root Filesystem",
+      "id": "fs-basaltfs",
+      "title": "BasaltFS Copy-on-Write Root Filesystem",
       "area": "Storage & Volumes",
       "tier": "base",
       "status": "verified",

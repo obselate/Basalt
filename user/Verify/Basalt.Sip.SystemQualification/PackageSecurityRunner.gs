@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import Basalt.Sip.Shell
 
-/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` v2 (`BSLTSIG2`) tamper/legacy/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS v2, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
+/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` (`BSLTSIG1`) tamper/magic/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
 public shared class PackageSecurityRunner {
     /// Disjoint 4 KB NET.IP client session ring base.
     private const PkgNetRingBase uint64 = 0x0000008020830000UL
@@ -677,7 +677,7 @@ public shared class PackageSecurityRunner {
         dst[12] = uint8(48 + (idx % 10))
     }
 
-    /// Verifies that tampering 1 bit in payload bytes, legacy BSLTSIG1 downgrade, Ed448 signature, or ML-DSA-87 signature (even with recomputed file SHAKE256) is rejected.
+    /// Verifies that tampering 1 bit in payload bytes, invalid signature magic, Ed448 signature, or ML-DSA-87 signature (even with recomputed file SHAKE256) is rejected.
     /// @param ctx Active shell IPC context.
     /// @param dlVmo Mapped RW `.bpkg` archive VMO at <see cref="PkgDlBufBase"/>.
     /// @param bpkgBytes Exact `.bpkg` archive byte length.
@@ -725,7 +725,7 @@ public shared class PackageSecurityRunner {
             b = b + 1
         }
 
-        SipAbi.WriteU64(PkgDlBufBase + sigDataOff, 0x31474953544C5342UL)
+        SipAbi.WriteU64(PkgDlBufBase + sigDataOff, 0x30474953544C5342UL)
         Shake256AndCrypto.Shake256MappedOnce(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpHash, 0, 32)
         b = 0
         while b < 32 {
@@ -782,7 +782,7 @@ public shared class PackageSecurityRunner {
         return 0UL
     }
 
-    /// Exercises `SVC.KV` v1 scoped storage persistence, `NET.IP` denial, controlled hardware fault injection, live respawn from BasaltFS v2, and persisted record survival.
+    /// Exercises `SVC.KV` v1 scoped storage persistence, `NET.IP` denial, controlled hardware fault injection, live respawn from BasaltFS, and persisted record survival.
     /// @param ctx Active shell IPC context.
     /// @returns 0 on pass, or a `0xDEAD922x` diagnostic error code.
     private func VerifyKvServiceV1AndCrashRespawn(ctx ShellContext) uint64 {

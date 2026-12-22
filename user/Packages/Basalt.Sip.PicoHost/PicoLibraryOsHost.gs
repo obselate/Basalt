@@ -7,7 +7,7 @@ public shared class PicoLibraryOsHost {
     /// Virtual base address for the 4 KB launcher control VMO.
     private const CtrlRingBase uint64 = 0x0000007001000000UL
 
-    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v2 (disjoint from 64 MB OpenFileMapBase and PrivateStageBase).
+    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS (disjoint from 64 MB OpenFileMapBase and PrivateStageBase).
     private const RawGuestImageBase uint64 = 0x0000007009000000UL
 
     /// Maximum supported foreign executable size in bytes (4 MB).

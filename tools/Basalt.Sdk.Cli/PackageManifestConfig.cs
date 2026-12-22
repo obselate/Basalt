@@ -186,7 +186,7 @@ namespace Basalt.Sdk.Cli
             }
         }
 
-        /// <summary>Serializes this configuration into a strict `.bpkg` v2 `manifest.json` UTF-8 byte array.</summary>
+        /// <summary>Serializes this configuration into a strict `.bpkg` `manifest.json` UTF-8 byte array.</summary>
         /// <param name="includeX64">True when `bin/x64/` binaries are packaged.</param>
         /// <param name="includeArm64">True when `bin/arm64/` binaries are packaged.</param>
         /// <returns>Canonical UTF-8 bytes of `.bpkg` `manifest.json`.</returns>

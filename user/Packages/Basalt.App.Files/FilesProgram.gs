@@ -5,7 +5,7 @@ import Basalt.Sdk
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Standalone Ring-3 graphical file browser package (`basalt.files`) scoped to its own `/apps/basalt.files` BasaltFS v2 subtree.
+/// Standalone Ring-3 graphical file browser package (`basalt.files`) scoped to its own `/apps/basalt.files` BasaltFS subtree.
 public shared class FilesProgram {
     /// Maximum cached directory entries shown in the list pane.
     private const MaxEntries int32 = 24

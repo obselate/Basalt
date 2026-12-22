@@ -137,7 +137,7 @@ public class AllocationGroupAllocator {
         return true
     }
 
-    /// Loads existing allocator geometry from a validated mounted BasaltFS v2 superblock.
+    /// Loads existing allocator geometry from a validated mounted BasaltFS superblock.
     /// @param totalBlocks4K Total 4 KB blocks recorded in the superblock.
     /// @param groupCount Number of allocation groups recorded in the superblock.
     /// @param groupDescRootBlk Root 4 KB block index of the 2-level group descriptor tree.

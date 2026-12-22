@@ -3,9 +3,9 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Crash-consistent BasaltFS v2 volume manager with A/B Copy-on-Write superblocks, 128 MB allocation groups up to 16 TB, 3-level CoW inode radix trees, inline+tree extents, 255-byte UTF-8 directories, scoped directory containment, bounded VMO page cache, and multi-GB chunked streaming I/O.
+/// Crash-consistent BasaltFS volume manager with A/B Copy-on-Write superblocks, 128 MB allocation groups up to 16 TB, 3-level CoW inode radix trees, inline+tree extents, 255-byte UTF-8 directories, scoped directory containment, bounded VMO page cache, and multi-GB chunked streaming I/O.
 public class BasaltFsVolume {
-    /// Magic signature identifying a formatted BasaltFS v2 superblock.
+    /// Magic signature identifying a formatted BasaltFS superblock.
     public const SuperblockMagic uint64 = SipServiceProtocol.BasaltFsSuperblockMagic
 
     /// Pinned root directory inode identifier ("/").
@@ -140,7 +140,7 @@ public class BasaltFsVolume {
     /// Next circular FIFO eviction cursor inside <see cref="_cacheInode"/>.
     private var _cacheFifoNext int32
 
-    /// Initializes a new unmounted root BasaltFS v2 volume manager bound to the Supervisor directory channel.
+    /// Initializes a new unmounted root BasaltFS volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
     /// @param preferredBackendTag Preferred block service tag (BLK.AHCI, BLK.USB, or 0 for BLK.NVME).
@@ -180,7 +180,7 @@ public class BasaltFsVolume {
         _cacheFifoNext = 0
     }
 
-    /// Initializes a secondary mounted BasaltFS v2 volume manager isolated at slot offset <paramref name="slotIndex"/> (`1..4`).
+    /// Initializes a secondary mounted BasaltFS volume manager isolated at slot offset <paramref name="slotIndex"/> (`1..4`).
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
     /// @param preferredBackendTag Preferred block service tag (BLK.NVME, BLK.AHCI, BLK.USB, or 0 for RAM VMO).
@@ -233,12 +233,12 @@ public class BasaltFsVolume {
         _cacheFifoNext = 0
     }
 
-    /// Allocates internal VMOs, connects to the authorized block driver, and mounts or auto-formats BasaltFS v2.
+    /// Allocates internal VMOs, connects to the authorized block driver, and mounts or auto-formats BasaltFS.
     /// @returns True when the volume is mounted and ready for filesystem operations.
     public func InitializeAndMount() bool -> InitializeSecondaryMount(true)
 
-    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS v2 with optional initial format.
-    /// @param allowFormat True to format a clean BasaltFS v2 volume when neither superblock is valid and the mount is writable.
+    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS with optional initial format.
+    /// @param allowFormat True to format a clean BasaltFS volume when neither superblock is valid and the mount is writable.
     /// @returns True when the volume is mounted and ready for filesystem operations.
     public func InitializeSecondaryMount(allowFormat bool) bool {
         var mapped uint64 = 0UL
@@ -395,7 +395,7 @@ public class BasaltFsVolume {
         outSerial = _backendSerial
     }
 
-    /// Formats a clean BasaltFS v2 volume with the 5 protected root directories after verifying confirmation magic.
+    /// Formats a clean BasaltFS volume with the 5 protected root directories after verifying confirmation magic.
     /// @param confirmMagic Must equal SipServiceProtocol.FormatConfirmMagic.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func FormatVolume(confirmMagic uint64) int32 {
@@ -2026,8 +2026,8 @@ public class BasaltFsVolume {
         SipHeap.Release(_cacheHash)
     }
 
-    /// Reads Superblocks A and B, mounts the highest valid BasaltFS v2 generation, or formats a fresh volume if <paramref name="allowFormat"/> is true.
-    /// @param allowFormat True to format a clean BasaltFS v2 volume when neither superblock is valid.
+    /// Reads Superblocks A and B, mounts the highest valid BasaltFS generation, or formats a fresh volume if <paramref name="allowFormat"/> is true.
+    /// @param allowFormat True to format a clean BasaltFS volume when neither superblock is valid.
     /// @returns True when the volume is mounted cleanly.
     private func MountOrFormatInternal(allowFormat bool) bool {
         if !ReadBlocks4K(0UL, 0UL, 2U) {
@@ -2071,7 +2071,7 @@ public class BasaltFsVolume {
         return FormatFreshVolume()
     }
 
-    /// Initializes a clean BasaltFS v2 volume with the 5 protected top-level directories (/system, /pkgs, /apps, /users, /volumes) plus standard bootstrap subdirectories and commits Generation 1.
+    /// Initializes a clean BasaltFS volume with the 5 protected top-level directories (/system, /pkgs, /apps, /users, /volumes) plus standard bootstrap subdirectories and commits Generation 1.
     /// @returns True when the formatted volume committed durably to disk.
     private func FormatFreshVolume() bool {
         _metaCache.Reset()
@@ -2312,7 +2312,7 @@ public class BasaltFsVolume {
         return true
     }
 
-    /// Validates magic, generation, geometry, root pointers, and 64-bit FNV-1a checksum of a 4 KB BasaltFS v2 superblock page.
+    /// Validates magic, generation, geometry, root pointers, and 64-bit FNV-1a checksum of a 4 KB BasaltFS superblock page.
     /// @param sbVaddr Mapped virtual base address of the 4 KB superblock page.
     /// @returns True when the superblock is intact and valid.
     private func IsValidSuperblock(sbVaddr uint64) bool {

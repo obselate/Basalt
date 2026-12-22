@@ -3,7 +3,7 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Multi-volume mount table routing `/volumes/<label>` across up to 4 secondary `BasaltFS v2`, read-only `FAT32`, and external `KindFsDriver` mounts.
+/// Multi-volume mount table routing `/volumes/<label>` across up to 4 secondary `BasaltFS`, read-only `FAT32`, and external `KindFsDriver` mounts.
 public class VolumeMountTable {
     /// Maximum concurrently mounted secondary volumes under `/volumes/<label>`.
     public const MaxMounts int32 = 4
@@ -14,7 +14,7 @@ public class VolumeMountTable {
     /// Disjoint 4 KB internal path scratch VMO base used to forward sub-paths into mounted volumes.
     private const MountScratchBase uint64 = 0x0000008003100000UL
 
-    /// Disjoint 8 KB probe window for auto-detecting BasaltFS v2 superblocks vs FAT32 BPB on RAM VMOs.
+    /// Disjoint 8 KB probe window for auto-detecting BasaltFS superblocks vs FAT32 BPB on RAM VMOs.
     private const MountProbeBase uint64 = 0x0000008003102000UL
 
     /// Disjoint 16 KB window for up to 4 external `KindFsDriver` 4 KB session rings (`0x110000..0x113FFF`).
@@ -131,7 +131,7 @@ public class VolumeMountTable {
         SipHeap.Release(_extRingVmo)
     }
 
-    /// Aborts any uncommitted write streams owned by disconnected <paramref name="clientSlot"/> across all mounted `BasaltFS v2` volumes.
+    /// Aborts any uncommitted write streams owned by disconnected <paramref name="clientSlot"/> across all mounted `BasaltFS` volumes.
     /// @param clientSlot Disconnected client session slot index.
     public func OnClientDisconnected(clientSlot int32) void {
         var s int32 = 0
@@ -143,7 +143,7 @@ public class VolumeMountTable {
         }
     }
 
-    /// Flushes all active writable secondary `BasaltFS v2` volumes.
+    /// Flushes all active writable secondary `BasaltFS` volumes.
     public func SyncAll() void {
         var s int32 = 0
         while s < MaxMounts {
@@ -154,14 +154,14 @@ public class VolumeMountTable {
         }
     }
 
-    /// Handles `FsOpMountVolume`, mounting a secondary `BasaltFS v2`, read-only `FAT32`, or external `KindFsDriver` at `/volumes/<label>`.
+    /// Handles `FsOpMountVolume`, mounting a secondary `BasaltFS`, read-only `FAT32`, or external `KindFsDriver` at `/volumes/<label>`.
     /// @param ep Caller client channel endpoint handle (for receiving optional RAM VMO or external session handles).
     /// @param ringAddr Mapped 4 KB caller session ring base address carrying the mount label at `RingPathOffset`.
     /// @param isAdminRoot True only when called on a full-rights root session (`rootIno == 1 && isAdmin`).
     /// @param flags Mount flags (`FsFlagRingPath`, `FsFlagMountReadOnly`, `FsFlagMountRamVmo`).
     /// @param arg0 Block service tag (`BLK.NVME`, `BLK.AHCI`, `BLK.USB`) or RAM VMO byte length when `FsFlagMountRamVmo` is set.
     /// @param arg1 Requested filesystem kind (`MountFsKindAuto`, `MountFsKindBasaltFs`, `MountFsKindFat32`, `MountFsKindExternal`).
-    /// @param arg2 Optional `FormatConfirmMagic` authorizing initial BasaltFS v2 format on an unformatted secondary disk/RAM VMO.
+    /// @param arg2 Optional `FormatConfirmMagic` authorizing initial BasaltFS format on an unformatted secondary disk/RAM VMO.
     /// @param name0 Ring offset of mount label.
     /// @param name1 Byte length of mount label.
     /// @param outR0 Receives encoded mount root inode (`EncodeMountedInode(slot, 1U)`).
@@ -1316,7 +1316,7 @@ public class VolumeMountTable {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Probes the first 8 KB of a RAM block VMO to distinguish BasaltFS v2 superblocks from a FAT32 BPB.
+    /// Probes the first 8 KB of a RAM block VMO to distinguish BasaltFS superblocks from a FAT32 BPB.
     /// @param ramVmo Transferred RAM block VMO handle.
     /// @param ramBytes Byte length of <paramref name="ramVmo"/>.
     /// @returns Detected `MountFsKind*` code, or 0 if unrecognized.

@@ -3,7 +3,7 @@ package Basalt.Sip.Supervisor
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Dynamic `.bpkg` v2 package installer, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) trust-store manager, and Ring-3 service host for Supervisor.
+/// Dynamic `.bpkg` package installer, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) trust-store manager, and Ring-3 service host for Supervisor.
 public shared class PackageServiceHost {
     /// Virtual base address for Supervisor's dedicated 4 KB FS.ROOT client session ring.
     private const SupFsClientRingBase uint64 = 0x00000080200F0000UL
@@ -20,10 +20,10 @@ public shared class PackageServiceHost {
     /// Byte size of the tracked PE section-VMO handle table VMO (32 KB for 64 dynamic services).
     private const DynTrackedVmoBytes uint64 = 32768UL
 
-    /// Virtual base address for 256 KB streamed BasaltFS v2 extraction chunk VMO mappings.
+    /// Virtual base address for 256 KB streamed BasaltFS extraction chunk VMO mappings.
     private const PkgStreamChunkBase uint64 = 0x0000008024300000UL
 
-    /// Chunk byte size for streaming large extracted `.bpkg` files (> 256 KB) directly into BasaltFS v2 write streams.
+    /// Chunk byte size for streaming large extracted `.bpkg` files (> 256 KB) directly into BasaltFS write streams.
     private const StreamExtractChunkBytes uint64 = 262144UL
 
     /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KB).
@@ -404,7 +404,7 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Handles `DirOpPkgInstall`, copying the caller `.bpkg` v2 VMO into a private read-only snapshot before verifying integrity, hybrid Ed448 + ML-DSA-87 trust chain, capability-diff gate, single-folder extraction, and service activation.
+    /// Handles `DirOpPkgInstall`, copying the caller `.bpkg` VMO into a private read-only snapshot before verifying integrity, hybrid Ed448 + ML-DSA-87 trust chain, capability-diff gate, single-folder extraction, and service activation.
     /// @param callerDirEp Calling privileged client's SUP.DIR channel endpoint handle.
     /// @param flags Request flags (`PkgFlagApproveCapDiff` bit 0).
     /// @param archiveBytes Exact `.bpkg` archive byte length passed in `arg0`.
@@ -1663,7 +1663,7 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcErrInvalid
     }
 
-    /// Handles a Ring-0 fault notification for a dynamic packaged service by tearing it down and respawning from `/pkgs/<id>/` on BasaltFS v2.
+    /// Handles a Ring-0 fault notification for a dynamic packaged service by tearing it down and respawning from `/pkgs/<id>/` on BasaltFS.
     /// @param faultingTag 64-bit launch correlation tag read from FaultRecord.FaultingTask.
     /// @returns True when <paramref name="faultingTag"/> matched an active dynamic service.
     public func TryHandleServiceFault(faultingTag uint64) bool {
@@ -2705,7 +2705,7 @@ public shared class PackageServiceHost {
         )
     }
 
-    /// Launches a dynamic Ring-3 PE32+ service directly from `/pkgs/<id>/<host_entry>` on BasaltFS v2 with filtered SUP.DIR and optional scoped `/apps/<id>` storage session.
+    /// Launches a dynamic Ring-3 PE32+ service directly from `/pkgs/<id>/<host_entry>` on BasaltFS with filtered SUP.DIR and optional scoped `/apps/<id>` storage session.
     /// @param pkgSlot Installed package table index.
     /// @param initialRestarts Cumulative restart count recorded for this service instance.
     /// @returns True when the dynamic service initialized and signaled ready on its control ring.
@@ -3500,7 +3500,7 @@ public shared class PackageServiceHost {
         Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
     }
 
-    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and unique hardware-entropy `/system/keys/local-dev.{seed,pub}` exist on BasaltFS v2.
+    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and unique hardware-entropy `/system/keys/local-dev.{seed,pub}` exist on BasaltFS.
     private func EnsureSystemKeysOnFs() void {
         if _fsClientEp == 0UL {
             _localDevReady = false
@@ -3643,7 +3643,7 @@ public shared class PackageServiceHost {
     /// Extracts all files from a validated `.bpkg` archive into a single clean `/pkgs/<id>/` folder and ensures `/apps/<id>/{config,data,cache}` exists.
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
     /// @param parsed Validated manifest metadata.
-    /// @returns True when all files were written to BasaltFS v2.
+    /// @returns True when all files were written to BasaltFS.
     /// Extracts <paramref name="parsed"/> into staging directory `/pkgs/.stage.<id>/`, verifies manifest and signature files, and leaves any active `/pkgs/<id>/` untouched.
     /// @param baseAddr Mapped `.bpkg` archive base address.
     /// @param parsed Validated archive manifest header.
@@ -4133,7 +4133,7 @@ public shared class PackageServiceHost {
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
-    /// Removes `/pkgs/<id>/`, `/system/services/<id>.grant`, and optionally `/apps/<id>/` from BasaltFS v2.
+    /// Removes `/pkgs/<id>/`, `/system/services/<id>.grant`, and optionally `/apps/<id>/` from BasaltFS.
     /// @param id Package ID byte buffer.
     /// @param idLen Byte length of <paramref name="id"/>.
     /// @param purgeAppData True to also delete `/apps/<id>/` mutable state.
@@ -4864,7 +4864,7 @@ public shared class PackageServiceHost {
     /// Persists the updated Tier-1 anti-rollback snapshot timestamp into `/system/keys/tier1.stamp` (or `.tmp` when staged).
     /// @param stamp New monotonic UNIX timestamp.
     /// @param isTmp True to write `tier1.stamp.tmp` prior to transactional commit.
-    /// @returns True when written to BasaltFS v2.
+    /// @returns True when written to BasaltFS.
     private func WriteTier1StampOnFs(stamp uint64, isTmp bool) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
@@ -4906,7 +4906,7 @@ public shared class PackageServiceHost {
     /// @param pubLen Publisher byte length.
     /// @param key2649 2,649-byte hybrid public key bytes.
     /// @param isTmp True to write `pub-<publisher>.key.tmp` prior to transactional commit.
-    /// @returns True when written to BasaltFS v2.
+    /// @returns True when written to BasaltFS.
     private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key2649[]uint8, isTmp bool) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
@@ -4933,7 +4933,7 @@ public shared class PackageServiceHost {
     /// @param idLen Package ID byte length.
     /// @param grant256 256-byte serialized grant record.
     /// @param isTmp True to write `<id>.grant.tmp` prior to transactional commit.
-    /// @returns True when written to BasaltFS v2.
+    /// @returns True when written to BasaltFS.
     private func WriteGrantRecordOnFs(id[]uint8, idLen int32, grant256[]uint8, isTmp bool) bool {
         let svcRoot = LookupPathLiteral("/system/services")
         if svcRoot == 0U {
@@ -5216,7 +5216,7 @@ public shared class PackageServiceHost {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Writes a file directly from mapped virtual memory (streaming via BasaltFS v2 write streams for files > 256 KB, supporting up to 32 MB) into <paramref name="parentInode"/>.
+    /// Writes a file directly from mapped virtual memory (streaming via BasaltFS write streams for files > 256 KB, supporting up to 32 MB) into <paramref name="parentInode"/>.
     /// @param parentInode Parent directory inode.
     /// @param nameBuf Filename byte buffer.
     /// @param nameOff Starting offset of filename.
@@ -5299,7 +5299,7 @@ public shared class PackageServiceHost {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Streams a large file (> 256 KB, up to 32 MB) from mapped archive memory into BasaltFS v2 using bounded 256 KB `FsOpWriteStreamChunk` batches.
+    /// Streams a large file (> 256 KB, up to 32 MB) from mapped archive memory into BasaltFS using bounded 256 KB `FsOpWriteStreamChunk` batches.
     /// @param parentInode Parent directory inode.
     /// @param nameBuf Filename byte buffer.
     /// @param nameOff Starting offset of filename.
@@ -5621,7 +5621,7 @@ public shared class PackageServiceHost {
         ) == SipServiceProtocol.RpcOk
     }
 
-    /// Flushes any pending BasaltFS v2 Copy-on-Write package transaction cleanly to disk.
+    /// Flushes any pending BasaltFS Copy-on-Write package transaction cleanly to disk.
     /// @returns True when FsOpSyncVolume succeeded.
     private func SyncFsVolume() bool {
         if _fsClientEp == 0UL {

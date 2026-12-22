@@ -354,7 +354,7 @@ public shared class SystemPerfBenchRunner {
         return true
     }
 
-    /// Times end-to-end file write + cat + rm console command cycle over BasaltFS v2.
+    /// Times end-to-end file write + cat + rm console command cycle over BasaltFS.
     /// @param ctx Active shell IPC context.
     /// @param exec Live ConsoleCore command executor.
     /// @param parsed Reusable parsed command line object.
@@ -617,7 +617,7 @@ public shared class SystemPerfBenchRunner {
         return true
     }
 
-    /// Times 64 KB BasaltFS v2 VMO write latency and calculates effective write throughput in KB/s.
+    /// Times 64 KB BasaltFS VMO write latency and calculates effective write throughput in KB/s.
     /// @param ctx Active shell IPC context.
     /// @param ioBufVmo 64 KB staging VMO handle.
     /// @param tier Active load tier (0..2).

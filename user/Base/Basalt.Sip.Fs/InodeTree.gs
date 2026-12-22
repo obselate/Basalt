@@ -75,7 +75,7 @@ public class InodeTree {
         return true
     }
 
-    /// Loads existing inode tree state from a validated mounted BasaltFS v2 superblock.
+    /// Loads existing inode tree state from a validated mounted BasaltFS superblock.
     /// @param rootBlk Level-2 inode radix root block index.
     /// @param nextInodeId Next monotonic inode identifier recorded in the superblock.
     /// @param liveInodeCount Live inode count recorded in the superblock.

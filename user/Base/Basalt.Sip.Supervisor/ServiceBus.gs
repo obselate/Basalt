@@ -284,7 +284,7 @@ public shared class ServiceBus {
     /// @param seed Deterministic 64-bit boot seed.
     /// @param resultVaddr Root supervisor result telemetry VMO virtual base address for live progress breadcrumbs.
     /// @param outSvcBusOk Receives 1 when service bus brokering and driver respawns succeeded, or an error diagnostic.
-    /// @param outFsPersistedOk Receives 1 when BasaltFS v2 persisted across NVMe driver respawn, or 0.
+    /// @param outFsPersistedOk Receives 1 when BasaltFS persisted across NVMe driver respawn, or 0.
     /// @param outShellPipesOk Receives 1 when all structured G# shell capability pipelines passed, or 0.
     /// @param outGpuVkOk Receives 1 when GPU.VK virtio-gpu-pci VT-d DMA, timeline semaphores, and respawn succeeded, or an error diagnostic.
     /// @param outVkCompOk Receives 1 when UI.COMP multi-window composition and GPU crash recovery succeeded, or 0.
@@ -2014,10 +2014,10 @@ public shared class ServiceBus {
         return true
     }
 
-    /// Launches relocated FS.EXE, services its startup BLK.NVME directory connection, and waits until BasaltFS v2 mounts.
+    /// Launches relocated FS.EXE, services its startup BLK.NVME directory connection, and waits until BasaltFS mounts.
     /// @param fsImgVmo Staged read-only VMO handle for FS.EXE.
     /// @param fsImgBytes Exact byte length of FS.EXE.
-    /// @returns True when FS.EXE mounted BasaltFS v2 and opened its control ring.
+    /// @returns True when FS.EXE mounted BasaltFS and opened its control ring.
     private func StartFsService(fsImgVmo uint64, fsImgBytes uint64) bool {
         _fsImgVmo = fsImgVmo
         _fsImgBytes = fsImgBytes

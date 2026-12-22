@@ -684,7 +684,7 @@ public shared class PkgCommandHandler {
         result.SetText("Package stopped and removed cleanly")
     }
 
-    /// Executes `pkg verify <path>` checking `.bpkg` v2 archive SHAKE256 digests, manifest schema, and hybrid Ed448 + ML-DSA-87 (`BSLTSIG2`) signatures without installing.
+    /// Executes `pkg verify <path>` checking `.bpkg` archive SHAKE256 digests, manifest schema, and hybrid Ed448 + ML-DSA-87 (`BSLTSIG1`) signatures without installing.
     /// @param exec Owning CommandExecutor.
     /// @param line Input command line buffer.
     /// @param st Parsed command stage.
@@ -938,7 +938,7 @@ public shared class PkgCommandHandler {
         AddKvSlice(result, "out", line, outOff, outLen)
     }
 
-    /// Executes `pkg sync [https://...]` downloading a Tier-1 signed `catalog.bpkg` over TLS 1.3, verifying `BSLTSIG2` Ed448 + ML-DSA-87 and anti-rollback stamp, and persisting `/system/catalog/index.tsv`.
+    /// Executes `pkg sync [https://...]` downloading a Tier-1 signed `catalog.bpkg` over TLS 1.3, verifying `BSLTSIG1` Ed448 + ML-DSA-87 and anti-rollback stamp, and persisting `/system/catalog/index.tsv`.
     /// @param exec Owning CommandExecutor.
     /// @param line Input command line buffer.
     /// @param st Parsed command stage.
@@ -1609,7 +1609,7 @@ public shared class PkgCommandHandler {
         ) == SipServiceProtocol.RpcOk
     }
 
-    /// Flushes BasaltFS v2 pending transactions cleanly to disk.
+    /// Flushes BasaltFS pending transactions cleanly to disk.
     /// @param exec Owning CommandExecutor.
     /// @returns True when FsOpSyncVolume succeeded.
     private func FsSyncVolume(exec CommandExecutor) bool {

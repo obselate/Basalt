@@ -559,7 +559,7 @@ namespace Basalt.Kernel.Tests
                 "BasaltDisplayInfo unpacking mismatch");
         }
 
-        /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>
+        /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` packing and re-signing.</summary>
         private static void VerifySdkCliScaffoldAndPack()
         {
             string tempRoot = Path.Combine(Path.GetTempPath(), "basalt-sdk-cli-test-" + Guid.NewGuid().ToString("N"));

@@ -61,10 +61,10 @@ public class Fat32EspProvisioner {
     /// 16-byte UniquePartitionGUID of the active EFI System Partition.
     public let EspUniqueGuid[]uint8
 
-    /// Starting 512-byte LBA of the BasaltFS v2 partition, or 0 if not yet provisioned.
+    /// Starting 512-byte LBA of the BasaltFS partition, or 0 if not yet provisioned.
     public var BasaltFirstLba uint64
 
-    /// Sector count of the BasaltFS v2 partition, or 0 if not yet provisioned.
+    /// Sector count of the BasaltFS partition, or 0 if not yet provisioned.
     public var BasaltSectorCount uint64
 
     /// Largest contiguous 1 MB-aligned unallocated LBA gap size in sectors.
@@ -240,7 +240,7 @@ public class Fat32EspProvisioner {
         return true
     }
 
-    /// Non-destructively provisions or reuses a GPT ESP and BasaltFS v2 partition, rebinds the block driver, and mounts or formats the FAT32 ESP.
+    /// Non-destructively provisions or reuses a GPT ESP and BasaltFS partition, rebinds the block driver, and mounts or formats the FAT32 ESP.
     /// @returns True when GPT headers, FAT32 ESP, and BasaltFS partition bounds are ready for installation.
     public func EnsureGptAndMountEsp() bool {
         if !InspectDisk() {
@@ -405,7 +405,7 @@ public class Fat32EspProvisioner {
         return MountExistingFat32Esp()
     }
 
-    /// Zeroes the initial 64 KB of the provisioned BasaltFS v2 partition so first cold boot formats fresh A/B superblocks cleanly.
+    /// Zeroes the initial 64 KB of the provisioned BasaltFS partition so first cold boot formats fresh A/B superblocks cleanly.
     /// @returns True when the BasaltFS superblock area was cleared cleanly.
     public func InitializeFreshBasaltPartition() bool {
         if BasaltFirstLba < 34UL || BasaltSectorCount < 32768UL {

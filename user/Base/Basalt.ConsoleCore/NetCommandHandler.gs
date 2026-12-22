@@ -2,7 +2,7 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes the Basalt Console `net` noun (`status`, `dhcp`, `dns`, `ping`, `fetch`) against the Ring-3 NET.IP service and BasaltFS v2.
+/// Executes the Basalt Console `net` noun (`status`, `dhcp`, `dns`, `ping`, `fetch`) against the Ring-3 NET.IP service and BasaltFS.
 public shared class NetCommandHandler {
     /// Temporary 4 KB session ring mapping base for ephemeral NET.IP RPC sessions.
     private const NetRingVaddr uint64 = 0x0000008010500000UL
@@ -336,7 +336,7 @@ public shared class NetCommandHandler {
         AddKvU64(result, "tx_packets", r3)
     }
 
-    /// Executes `net fetch <https://host[:port]/path> [out:<path>]` over authenticated TLS 1.3 and optionally saves the body to BasaltFS v2.
+    /// Executes `net fetch <https://host[:port]/path> [out:<path>]` over authenticated TLS 1.3 and optionally saves the body to BasaltFS.
     /// @param exec Owning CommandExecutor.
     /// @param netEp Connected NET.IP client channel endpoint.
     /// @param line Input command buffer.
@@ -478,14 +478,14 @@ public shared class NetCommandHandler {
         }
     }
 
-    /// Saves <paramref name="bodyLen"/> bytes from <paramref name="vmo"/> into a BasaltFS v2 file at <paramref name="pathOff"/>.
+    /// Saves <paramref name="bodyLen"/> bytes from <paramref name="vmo"/> into a BasaltFS file at <paramref name="pathOff"/>.
     /// @param exec Owning CommandExecutor.
     /// @param line Source command line buffer.
     /// @param pathOff Destination path token offset.
     /// @param pathLen Destination path token byte length.
     /// @param vmo Root VMO containing the fetched HTTPS response body.
     /// @param bodyLen Exact response body byte length.
-    /// @returns True when BasaltFS v2 committed the file cleanly.
+    /// @returns True when BasaltFS committed the file cleanly.
     private func SaveFetchedVmoToFs(
         exec CommandExecutor,
         line[]uint8,

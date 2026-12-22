@@ -333,7 +333,7 @@ public shared class InstallCommandHandler {
         result.SetCellLiteral(r, 6, readyStr, 0UL)
     }
 
-    /// Executes `install run [target:nvme|ahci]` verifying all 8 PE32+ images, carving GPT non-destructively, installing Base OS + BOOT.CFG + NVRAM.REQ, and initializing BasaltFS v2.
+    /// Executes `install run [target:nvme|ahci]` verifying all 8 PE32+ images, carving GPT non-destructively, installing Base OS + BOOT.CFG + NVRAM.REQ, and initializing BasaltFS.
     /// @param exec Owning CommandExecutor.
     /// @param line Input ASCII command line buffer.
     /// @param st Parsed command stage.
@@ -586,7 +586,7 @@ public shared class InstallCommandHandler {
         AppendKvU64Row(result, "images_verified", 8UL)
     }
 
-    /// Executes `install update https://... [target:nvme|ahci]` streaming a Tier-1 signed Base OS OTA `.bpkg`, verifying hybrid `BSLTSIG2` + per-image Authenticode, backing up `\EFI\BASALT\` to `\EFI\BASALT.PREV\`, and atomically writing all 8 updated images.
+    /// Executes `install update https://... [target:nvme|ahci]` streaming a Tier-1 signed Base OS OTA `.bpkg`, verifying hybrid `BSLTSIG1` + per-image Authenticode, backing up `\EFI\BASALT\` to `\EFI\BASALT.PREV\`, and atomically writing all 8 updated images.
     /// @param exec Owning CommandExecutor.
     /// @param line Source ASCII command line buffer.
     /// @param urlOff Starting byte offset of the `https://` OTA bundle URL.
@@ -996,7 +996,7 @@ public shared class InstallCommandHandler {
         return SyncFsVolumeOnExec(exec)
     }
 
-    /// Commits a durable BasaltFS v2 volume sync through the active FS.ROOT session.
+    /// Commits a durable BasaltFS volume sync through the active FS.ROOT session.
     /// @param exec Owning CommandExecutor.
     /// @returns True when FsOpSyncVolume succeeded.
     private func SyncFsVolumeOnExec(exec CommandExecutor) bool {

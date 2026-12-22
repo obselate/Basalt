@@ -2,7 +2,7 @@ package Basalt.Sip.PicoHost
 
 import Basalt.Sip.Common
 
-/// Capability-scoped BasaltFS v2 client inside Basalt.Sip.PicoHost enforcing chroot containment, zero-copy RO reads, writable file persistence, unlink, and directory enumeration.
+/// Capability-scoped BasaltFS client inside Basalt.Sip.PicoHost enforcing chroot containment, zero-copy RO reads, writable file persistence, unlink, and directory enumeration.
 public shared class PicoVfsClient {
     /// Maximum concurrently open foreign file descriptors or Win32 file handles.
     public const MaxOpenFiles int32 = 16
@@ -25,13 +25,13 @@ public shared class PicoVfsClient {
     /// Descriptor kind for an unused slot.
     public const FdKindClosed uint32 = 0U
 
-    /// Descriptor kind for a zero-copy read-only BasaltFS v2 file mapping.
+    /// Descriptor kind for a zero-copy read-only BasaltFS file mapping.
     public const FdKindRoFile uint32 = 1U
 
-    /// Descriptor kind for a buffered writable BasaltFS v2 file committed on flush or close.
+    /// Descriptor kind for a buffered writable BasaltFS file committed on flush or close.
     public const FdKindRwFile uint32 = 2U
 
-    /// Descriptor kind for the capability-scoped BasaltFS v2 root directory handle.
+    /// Descriptor kind for the capability-scoped BasaltFS root directory handle.
     public const FdKindScopedDir uint32 = 3U
 
     /// Descriptor kind for virtual /dev/null.
@@ -43,7 +43,7 @@ public shared class PicoVfsClient {
     /// Verified count of denied parent-directory traversal escape attempts ("..").
     public var TraversalDeniedCount uint64 = 0UL
 
-    /// Verified count of writable files flushed and persisted to BasaltFS v2.
+    /// Verified count of writable files flushed and persisted to BasaltFS.
     public var WrittenFilesCount uint64 = 0UL
 
     /// Active FS.ROOT session channel endpoint handle.
@@ -79,13 +79,13 @@ public shared class PicoVfsClient {
     /// Per-slot current read, write, or directory entry cursor offsets.
     private var _fdCursor[]uint64 = [16]uint64{}
 
-    /// Per-slot BasaltFS v2 inode identifiers.
+    /// Per-slot BasaltFS inode identifiers.
     private var _fdInode[]uint64 = [16]uint64{}
 
     /// Per-slot dirty flags indicating uncommitted writable file mutations.
     private var _fdDirty[]uint32 = [16]uint32{}
 
-    /// Per-slot UTF-8 filename byte lengths (1..255) for BasaltFS v2 writable commits.
+    /// Per-slot UTF-8 filename byte lengths (1..255) for BasaltFS writable commits.
     private var _fdNameLen[]uint32 = [16]uint32{}
 
     /// Flat per-slot UTF-8 filename byte buffer (16 slots x 256 bytes).
@@ -183,7 +183,7 @@ public shared class PicoVfsClient {
     /// Opens a scoped file, directory, /dev/null, or /dev/urandom respecting Linux O_* access and creation flags.
     /// @param pathAddr Guest virtual address of a null-terminated ASCII path.
     /// @param linuxFlags Linux openat flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x40, O_TRUNC=0x200, O_APPEND=0x400, O_DIRECTORY=0x10000).
-    /// @param caseInsensitive True to lowercase Windows filenames and allow case-insensitive BasaltFS v2 lookup.
+    /// @param caseInsensitive True to lowercase Windows filenames and allow case-insensitive BasaltFS lookup.
     /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
     /// @returns 0 on success, or negative Linux errno.
     public func Open(pathAddr uint64, linuxFlags uint64, caseInsensitive bool, out outSlot int32) int64 -> OpenCore(
@@ -197,7 +197,7 @@ public shared class PicoVfsClient {
     /// Opens a scoped file from a validated PicoHost-internal path buffer (such as PT_INTERP or PE import names inside raw image VMOs).
     /// @param pathAddr Host virtual address of a null-terminated ASCII path.
     /// @param linuxFlags Linux openat flags.
-    /// @param caseInsensitive True to allow case-insensitive BasaltFS v2 lookup.
+    /// @param caseInsensitive True to allow case-insensitive BasaltFS lookup.
     /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
     /// @returns 0 on success, or negative Linux errno.
     public func OpenHostPath(
@@ -210,7 +210,7 @@ public shared class PicoVfsClient {
     /// Shared open implementation enforcing guest address bounds unless <paramref name="allowHostPtr"/> is set for internal image loaders.
     /// @param pathAddr Null-terminated ASCII path pointer.
     /// @param linuxFlags Linux openat flags.
-    /// @param caseInsensitive True to allow case-insensitive BasaltFS v2 lookup.
+    /// @param caseInsensitive True to allow case-insensitive BasaltFS lookup.
     /// @param allowHostPtr True when <paramref name="pathAddr"/> originates from a validated PicoHost loader mapping.
     /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
     /// @returns 0 on success, or negative Linux errno.
@@ -600,7 +600,7 @@ public shared class PicoVfsClient {
         return int64(toWrite)
     }
 
-    /// Commits any dirty buffered mutations on open writable file <paramref name="slot"/> atomically to BasaltFS v2 via FsOpWriteFile.
+    /// Commits any dirty buffered mutations on open writable file <paramref name="slot"/> atomically to BasaltFS via FsOpWriteFile.
     /// @param slot Zero-based VFS file slot index (0..7).
     /// @returns 0 on success, or a negative Linux errno.
     public func Flush(slot int32) int64 {
@@ -613,7 +613,7 @@ public shared class PicoVfsClient {
         return st
     }
 
-    /// Commits all dirty open writable file slots to BasaltFS v2 prior to publishing guest exit telemetry.
+    /// Commits all dirty open writable file slots to BasaltFS prior to publishing guest exit telemetry.
     public func FlushAll() void {
         PicoSyncTable.AcquireSpinLock(0x08UL)
         var i int32 = 0
@@ -741,7 +741,7 @@ public shared class PicoVfsClient {
     /// Retrieves descriptor kind, inode identifier, and byte size for an open VFS slot.
     /// @param slot Zero-based VFS slot index (0..7).
     /// @param outKind Receives the FdKind* value.
-    /// @param outInode Receives the BasaltFS v2 inode identifier.
+    /// @param outInode Receives the BasaltFS inode identifier.
     /// @param outSize Receives the exact file byte length.
     /// @returns True when <paramref name="slot"/> is open.
     public func TryStatSlot(slot int32, out outKind uint32, out outInode uint64, out outSize uint64) bool {
@@ -767,7 +767,7 @@ public shared class PicoVfsClient {
     /// Queries metadata for a scoped path without keeping a file descriptor open.
     /// @param pathAddr Guest virtual address of a null-terminated ASCII path.
     /// @param outKind Receives FdKindScopedDir, FdKindRoFile, FdKindDevNull, or FdKindDevRandom.
-    /// @param outInode Receives the BasaltFS v2 inode identifier.
+    /// @param outInode Receives the BasaltFS inode identifier.
     /// @param outSize Receives the exact file byte length.
     /// @returns 0 on success, or negative Linux errno.
     public func StatPath(pathAddr uint64, out outKind uint32, out outInode uint64, out outSize uint64) int64 {
@@ -941,7 +941,7 @@ public shared class PicoVfsClient {
         return true
     }
 
-    /// Closes open file <paramref name="slot"/>, committing any dirty writable file to BasaltFS v2 before releasing its mapping and VMO.
+    /// Closes open file <paramref name="slot"/>, committing any dirty writable file to BasaltFS before releasing its mapping and VMO.
     /// @param slot Zero-based VFS file slot index (0..7).
     /// @returns True when the slot was open and closed cleanly.
     public func Close(slot int32) bool {
@@ -1000,7 +1000,7 @@ public shared class PicoVfsClient {
         }
     }
 
-    /// Commits a dirty writable file slot to BasaltFS v2 via FsOpWriteFile while holding lock 0x08.
+    /// Commits a dirty writable file slot to BasaltFS via FsOpWriteFile while holding lock 0x08.
     /// @param slot Zero-based VFS file slot index.
     /// @returns 0 on success, or negative Linux errno.
     private func FlushLocked(slot int32) int64 {
@@ -1067,7 +1067,7 @@ public shared class PicoVfsClient {
         }
     }
 
-    /// Opens a file read-only from BasaltFS v2 by 1..255 byte UTF-8 filename inside ScopedRootInode while holding lock 0x08.
+    /// Opens a file read-only from BasaltFS by 1..255 byte UTF-8 filename inside ScopedRootInode while holding lock 0x08.
     /// @param nameBuf Source UTF-8 filename buffer.
     /// @param nameLen Byte length (1..255).
     /// @param outRoVmo Receives the zero-copy read-only VMO grant handle.

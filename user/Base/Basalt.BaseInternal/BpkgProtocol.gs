@@ -1,17 +1,17 @@
 package Basalt.Sip.Common
 
-/// Shared `.bpkg` v2 container constants, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) trust anchor, capability flags, and SUP.DIR package RPC opcodes.
+/// Shared `.bpkg` container constants, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) trust anchor, capability flags, and SUP.DIR package RPC opcodes.
 public shared class BpkgProtocol {
     /// Leading 8-byte ASCII magic identifying a Basalt `.bpkg` archive ("BSLTBPKG").
     public const ArchiveMagic uint64 = 0x474B5042544C5342UL
 
-    /// Current `.bpkg` container format version (v2, zero BSLTSIG1 fallback).
-    public const ArchiveVersion uint32 = 2U
+    /// Current `.bpkg` container format version.
+    public const ArchiveVersion uint32 = 1U
 
-    /// Byte length of the fixed `.bpkg` v2 binary header (96 bytes including 64-byte SHAKE256-512 root).
+    /// Byte length of the fixed `.bpkg` binary header (96 bytes including 64-byte SHAKE256-512 root).
     public const HeaderBytes uint64 = 96UL
 
-    /// Byte length of one `.bpkg` v2 directory entry record.
+    /// Byte length of one `.bpkg` directory entry record.
     public const DirEntryBytes uint64 = 128UL
 
     /// Maximum number of file entries permitted inside a single `.bpkg` archive.
@@ -35,8 +35,8 @@ public shared class BpkgProtocol {
     /// Directory entry flag marking the mandatory `signature.sig` trailer file.
     public const EntryFlagSignature uint16 = 2U
 
-    /// Leading 8-byte ASCII magic identifying a Basalt hybrid v2 signature block ("BSLTSIG2").
-    public const SignatureMagic uint64 = 0x32474953544C5342UL
+    /// Leading 8-byte ASCII magic identifying a Basalt hybrid signature block ("BSLTSIG1").
+    public const SignatureMagic uint64 = 0x31474953544C5342UL
 
     /// Fixed byte length of `signature.sig` (14,848 bytes).
     public const SignatureFileBytes uint64 = 14848UL
@@ -164,7 +164,7 @@ public shared class BpkgProtocol {
     /// RPC error code indicating a malformed `.bpkg` header, path traversal, duplicate entry, or SHAKE256 digest mismatch.
     public const RpcErrPkgBadArchive int32 = -19
 
-    /// RPC error code indicating an invalid Ed448 or ML-DSA-87 signature, unsupported legacy format, or delegation certificate error.
+    /// RPC error code indicating an invalid Ed448 or ML-DSA-87 signature, invalid signature magic, or delegation certificate error.
     public const RpcErrPkgBadSignature int32 = -20
 
     /// RPC error code indicating a Tier-2 publisher key mismatch without a valid signed key rotation certificate.

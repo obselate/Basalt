@@ -22,7 +22,7 @@ UEFI starts `BOOTX64.EFI` on x86_64 or `BOOTAA64.EFI` on ARM64. The default `BOO
 | `SUPERVISOR.EXE` | Starts services, connects clients and manages packages |
 | `NVME.EXE` | Provides NVMe storage or a temporary RAM disk |
 | `AHCI.EXE` | Provides SATA storage |
-| `FS.EXE` | Manages BasaltFS v2 volumes, files and directory sessions |
+| `FS.EXE` | Manages BasaltFS volumes, files and directory sessions |
 | `XHCI.EXE` | Handles USB input, storage and Ethernet adapters |
 | `NET.EXE` | Provides IP networking, DNS, TCP, TLS and HTTPS |
 | `CONSOLE.EXE` | Runs the administrative shell and installer |

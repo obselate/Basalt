@@ -322,7 +322,7 @@ public shared class ElfPeGuestLoader {
         return 0L
     }
 
-    /// Loads an ELF64 PT_INTERP dynamic linker from BasaltFS v2 at ElfInterpLoadBias with strict W^X VMOs.
+    /// Loads an ELF64 PT_INTERP dynamic linker from BasaltFS at ElfInterpLoadBias with strict W^X VMOs.
     /// @param interpPathAddr Null-terminated ASCII PT_INTERP path inside the raw executable VMO.
     /// @param outInterpBase Receives ElfInterpLoadBias on success.
     /// @param outInterpEntry Receives ElfInterpLoadBias plus the interpreter e_entry offset.

@@ -7,7 +7,7 @@ using System.Text;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Represents one file entry staged into a deterministic `.bpkg` v2 package archive.</summary>
+    /// <summary>Represents one file entry staged into a deterministic `.bpkg` package archive.</summary>
     internal sealed class BpkgFileEntry
     {
         /// <summary>Normalized relative UTF-8 path inside the `.bpkg` archive.</summary>
@@ -31,20 +31,20 @@ namespace Basalt.ImageBuilder
         }
     }
 
-    /// <summary>Pure-C# deterministic `.bpkg` v2 archive builder and hybrid cofactored RFC 8032 Ed448 + FIPS 204 ML-DSA-87 signer producing standard multi-arch verification bundles.</summary>
+    /// <summary>Pure-C# deterministic `.bpkg` archive builder and hybrid cofactored RFC 8032 Ed448 + FIPS 204 ML-DSA-87 signer producing standard multi-arch verification bundles.</summary>
     internal static class BpkgBundleBuilder
     {
         /// <summary>Leading 8-byte ASCII magic ("BSLTBPKG").</summary>
         internal const ulong ArchiveMagic = 0x474B5042544C5342UL;
 
-        /// <summary>Current `.bpkg` container format version (v2).</summary>
-        internal const uint ArchiveVersion = 2U;
+        /// <summary>Current `.bpkg` container format version.</summary>
+        internal const uint ArchiveVersion = 1U;
 
-        /// <summary>Fixed byte length of the `.bpkg` v2 archive header (96 bytes).</summary>
+        /// <summary>Fixed byte length of the `.bpkg` archive header (96 bytes).</summary>
         internal const ulong HeaderBytes = 96UL;
 
-        /// <summary>Leading 8-byte ASCII signature record magic ("BSLTSIG2").</summary>
-        internal const ulong SignatureMagic = 0x32474953544C5342UL;
+        /// <summary>Leading 8-byte ASCII signature record magic ("BSLTSIG1").</summary>
+        internal const ulong SignatureMagic = 0x31474953544C5342UL;
 
         /// <summary>Fixed byte length of `signature.sig` (14,848 bytes).</summary>
         internal const int SignatureFileBytes = 14848;
@@ -185,7 +185,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Tier-2 rogue key C ML-DSA-87 32-byte seed for publisher hijack rejection testing.</summary>
         internal static readonly byte[] RogueKeyCMlSeed = DeriveSeed("Basalt-Pub-Rogue-KeyC-MLDSA87-v2", 32);
 
-        /// <summary>Builds all deterministic `.bpkg` v2 bundles (verification fixtures, consolidated official packages, and signed catalog) into <paramref name="bundlesDir"/>.</summary>
+        /// <summary>Builds all deterministic `.bpkg` bundles (verification fixtures, consolidated official packages, and signed catalog) into <paramref name="bundlesDir"/>.</summary>
         /// <param name="x64KvExePath">Compiled x86_64 KVSTORE.EXE path.</param>
         /// <param name="arm64KvExePath">Compiled ARM64 KVSTORE.EXE path.</param>
         /// <param name="x64SurfSamExePath">Compiled x86_64 SURFSAM.EXE path.</param>
@@ -568,7 +568,7 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.largeasset-1.0.0.bpkg"), bLarge);
             File.WriteAllBytes(Path.Combine(bundlesDir, "catalog.bpkg"), bCatalog);
             File.WriteAllBytes(Path.Combine(bundlesDir, "catalog-rollback.bpkg"), bCatalogRollback);
-            Console.WriteLine($"[MKIMAGE] Built {bundleCount} deterministic BSLTSIG2 Ed448+ML-DSA-87 .bpkg v2 bundles in {bundlesDir} (kvstore={b1.Length} bytes, large={bLarge.Length} bytes, catalog={bCatalog.Length} bytes)");
+            Console.WriteLine($"[MKIMAGE] Built {bundleCount} deterministic Ed448+ML-DSA-87 .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes, large={bLarge.Length} bytes, catalog={bCatalog.Length} bytes)");
         }
 
         /// <summary>Builds a Tier-1 Official Release signed multi-binary Base OS OTA bundle containing the Authenticode-signed kernel and all 7 Base OS SIPs.</summary>
@@ -665,7 +665,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Builds and signs the four split default desktop `KindApp` bundles (`basalt.terminal`, `basalt.files`, `basalt.sysmon`, `basalt.settings`).</summary>
         /// <param name="x64PkgsDir">Directory containing compiled x86_64 app binaries.</param>
         /// <param name="arm64PkgsDir">Directory containing compiled ARM64 app binaries.</param>
-        /// <param name="bundlesDir">Destination directory for signed `.bpkg` v2 bundles.</param>
+        /// <param name="bundlesDir">Destination directory for signed `.bpkg` bundles.</param>
         internal static void BuildDesktopAppBundles(string x64PkgsDir, string arm64PkgsDir, string bundlesDir)
         {
             Directory.CreateDirectory(bundlesDir);
@@ -711,10 +711,10 @@ namespace Basalt.ImageBuilder
                 File.WriteAllBytes(Path.Combine(bundlesDir, $"{id}-1.0.0.bpkg"), bundle);
                 packed++;
             }
-            Console.WriteLine($"[MKIMAGE] Built {packed} signed default desktop app .bpkg v2 bundles in {bundlesDir}");
+            Console.WriteLine($"[MKIMAGE] Built {packed} signed default desktop app .bpkg bundles in {bundlesDir}");
         }
 
-        /// <summary>Builds and signs a single `.bpkg` v2 archive with hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>
+        /// <summary>Builds and signs a single `.bpkg` archive with hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>
         /// <param name="payloadEntries">Non-signature payload file entries.</param>
         /// <param name="tier">Signing tier (`1` official release, `2` publisher).</param>
         /// <param name="timestampSec">Snapshot or build UNIX timestamp.</param>
@@ -724,7 +724,7 @@ namespace Basalt.ImageBuilder
         /// <param name="certEdSeed">Optional 57-byte delegating root or previous publisher Ed448 seed (empty if unused).</param>
         /// <param name="certMlSeed">Optional 32-byte delegating root or previous publisher ML-DSA-87 seed (empty if unused).</param>
         /// <param name="rotatePublisher">Non-empty publisher prefix when issuing a Tier-2 key rotation certificate.</param>
-        /// <returns>Complete deterministic `.bpkg` v2 archive bytes.</returns>
+        /// <returns>Complete deterministic `.bpkg` archive bytes.</returns>
         internal static byte[] BuildSignedBundle(
             BpkgFileEntry[] payloadEntries,
             uint tier,
@@ -951,7 +951,7 @@ namespace Basalt.ImageBuilder
             return d4.X.IsZero && d4.Y.IsOne;
         }
 
-        /// <summary>Builds the 95-byte v2 package signing payload matching Ring-3 BpkgArchiveAndManifest.</summary>
+        /// <summary>Builds the 95-byte package signing payload matching Ring-3 BpkgArchiveAndManifest.</summary>
         /// <param name="tier">Signing tier.</param>
         /// <param name="timestampSec">Timestamp value.</param>
         /// <param name="rootHash64">64-byte PayloadRootShake256.</param>
@@ -959,7 +959,7 @@ namespace Basalt.ImageBuilder
         private static byte[] BuildPackageSignMessage(uint tier, ulong timestampSec, byte[] rootHash64)
         {
             byte[] msg = new byte[95];
-            byte[] dom = Encoding.ASCII.GetBytes("Basalt-BPKG-Sig-v2");
+            byte[] dom = Encoding.ASCII.GetBytes("Basalt-BPKG-Sig-v1");
             Buffer.BlockCopy(dom, 0, msg, 0, dom.Length);
             BitConverter.TryWriteBytes(msg.AsSpan(19, 4), tier);
             BitConverter.TryWriteBytes(msg.AsSpan(23, 8), timestampSec);
@@ -974,7 +974,7 @@ namespace Basalt.ImageBuilder
         private static byte[] BuildTier1CertMessage(ulong certExpiresSec, byte[] releaseHybridPub)
         {
             byte[] msg = new byte[32 + HybridPubKeyBytes];
-            byte[] dom = Encoding.ASCII.GetBytes("Basalt-Tier1-RelCert-v2");
+            byte[] dom = Encoding.ASCII.GetBytes("Basalt-Tier1-RelCert-v1");
             Buffer.BlockCopy(dom, 0, msg, 0, dom.Length);
             BitConverter.TryWriteBytes(msg.AsSpan(24, 8), certExpiresSec);
             Buffer.BlockCopy(releaseHybridPub, 0, msg, 32, HybridPubKeyBytes);
@@ -988,7 +988,7 @@ namespace Basalt.ImageBuilder
         private static byte[] BuildTier2RotateMessage(string publisher, byte[] newHybridPub)
         {
             byte[] msg = new byte[56 + HybridPubKeyBytes];
-            byte[] dom = Encoding.ASCII.GetBytes("Basalt-Tier2-Rotate-v2");
+            byte[] dom = Encoding.ASCII.GetBytes("Basalt-Tier2-Rotate-v1");
             Buffer.BlockCopy(dom, 0, msg, 0, dom.Length);
             byte[] pubBytes = Encoding.ASCII.GetBytes(publisher);
             Buffer.BlockCopy(pubBytes, 0, msg, 24, Math.Min(32, pubBytes.Length));

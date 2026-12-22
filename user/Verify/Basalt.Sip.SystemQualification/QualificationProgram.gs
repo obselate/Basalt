@@ -5,7 +5,7 @@ import Basalt.Sip.Heap
 import Basalt.Sip.Shell
 import System.Runtime.InteropServices
 
-/// Ring-3 G# system qualification driver verifying service discovery, BasaltFS v2 VMO pipelines, RO attenuation, live NVMe respawn, Vulkan compositing, foreign Pico-processes, USB/Net I/O, C++/DX12, and 240-frame pacing.
+/// Ring-3 G# system qualification driver verifying service discovery, BasaltFS VMO pipelines, RO attenuation, live NVMe respawn, Vulkan compositing, foreign Pico-processes, USB/Net I/O, C++/DX12, and 240-frame pacing.
 public shared class QualificationProgram {
     /// Virtual base address for the 4 KB Supervisor directory ring.
     private const DirRingBase uint64 = 0x0000008004000000UL

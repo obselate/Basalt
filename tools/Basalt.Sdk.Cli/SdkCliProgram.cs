@@ -108,7 +108,7 @@ namespace Basalt.Sdk.Cli
             string keyFile = ReadFlag(args, "--key", defaultValue: string.Empty);
             bool officialTestKey = HasFlag(args, "--official-test-key");
             int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile, 1800000100UL, officialTestKey);
-            Console.WriteLine($"[BASALT-SDK] Packed signed .bpkg v2 '{outFile}' ({bytes} bytes)");
+            Console.WriteLine($"[BASALT-SDK] Packed signed .bpkg '{outFile}' ({bytes} bytes)");
             return 0;
         }
 
@@ -129,7 +129,7 @@ namespace Basalt.Sdk.Cli
             }
             string outPath = Path.GetFullPath(ReadFlag(args, "--out", defaultValue: inPath));
             int bytes = BundlePackerAndRunner.ResignBundle(inPath, outPath, keyFile);
-            Console.WriteLine($"[BASALT-SDK] Signed .bpkg v2 '{outPath}' ({bytes} bytes)");
+            Console.WriteLine($"[BASALT-SDK] Signed .bpkg '{outPath}' ({bytes} bytes)");
             return 0;
         }
 

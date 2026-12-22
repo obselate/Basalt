@@ -347,7 +347,7 @@ public shared class ConsoleUserAndKeymapHandler {
         }
     }
 
-    /// Ensures `/system/config` exists on BasaltFS v2 and returns its directory inode, or 0 on failure.
+    /// Ensures `/system/config` exists on BasaltFS and returns its directory inode, or 0 on failure.
     /// @param exec Active command executor.
     /// @returns Inode ID of `/system/config`, or 0 when unavailable.
     private func EnsureSystemConfigDir(exec CommandExecutor) uint32 {

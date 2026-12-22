@@ -1768,7 +1768,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Builds and packs dual-arch Full-BCL C# and F# sample `.bpkg` v2 bundles via `Basalt.Sdk.Cli`, installs both over TLS 1.3 HTTPS onto immutable Base OS in QEMU, executes both live inside isolated Ring-3 `KindApp` tasks, and verifies real GC + `FSharp.Core` + `Basalt.Sdk` persisted output and clean teardown.</summary>
+        /// <summary>Builds and packs dual-arch Full-BCL C# and F# sample `.bpkg` bundles via `Basalt.Sdk.Cli`, installs both over TLS 1.3 HTTPS onto immutable Base OS in QEMU, executes both live inside isolated Ring-3 `KindApp` tasks, and verifies real GC + `FSharp.Core` + `Basalt.Sdk` persisted output and clean teardown.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         private static void RunFullBclAppsCheck(string repoRoot)
         {
@@ -3831,13 +3831,13 @@ namespace Basalt.Verify
             Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.SAM/SVC.WIFI driver hooks + remove ok (images=7, exit=33, delta=0)");
         }
 
-        /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>
+        /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS, syncs, halts, and verifies on-disk persistence.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="label">Unique diagnostic label for disk, log, and socket artifact files.</param>
         /// <param name="nicDeviceArg">QEMU -device argument selecting the emulated PCIe or USB Ethernet controller.</param>
         /// <param name="restartNetBeforeFetch">True to execute service restart NET.IP before DHCP and HTTPS fetch.</param>
         /// <param name="url">HTTPS URL to fetch via the Basalt console net command.</param>
-        /// <param name="outPath">Target BasaltFS v2 file path for the fetched HTTPS response body.</param>
+        /// <param name="outPath">Target BasaltFS file path for the fetched HTTPS response body.</param>
         private static void RunBaseNicHttpsCheck(
             string repoRoot,
             string label,
@@ -3973,9 +3973,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
                 {
-                    throw new InvalidOperationException($"Shippable Base OS ({label}) NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) NVMe disk missing BasaltFS superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 if (diskBytes.AsSpan().IndexOf("basalt_pkg_index_v1"u8) < 0)
                 {
@@ -4127,9 +4127,9 @@ namespace Basalt.Verify
                 byte[] diskPrefix = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskPrefix, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskPrefix, 4096);
-                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
                 {
-                    throw new InvalidOperationException($"Shippable Base OS (gop=1) NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) NVMe disk missing BasaltFS superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 if (diskPrefix.AsSpan().IndexOf("basaltfs_v2_gop_persist_ok"u8) < 0)
                 {
@@ -4198,7 +4198,7 @@ namespace Basalt.Verify
                 List<TelemetryEvent> coldEvents = TelemetryParser.Parse(coldSerial);
                 AssertCommonEarlyBootEvents(coldEvents, "base-gop-cold-reboot");
                 AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                Console.WriteLine("[VERIFY] QEMU Shippable Base OS (gop=1, BasaltFS v2 CLI + cold reboot mount + system halt) ok (images=7, exit=33, delta=0)");
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS (gop=1, BasaltFS CLI + cold reboot mount + system halt) ok (images=7, exit=33, delta=0)");
             }
             finally
             {
@@ -4888,9 +4888,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = ReadDiskPrefixBytes(sataImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
                 {
-                    throw new InvalidOperationException($"Shippable Base OS SATA AHCI disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"Shippable Base OS SATA AHCI disk missing BasaltFS superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
                 if (diskSpan.IndexOf("ahci_sata_dma_ok"u8) < 0 || diskSpan.IndexOf("ahci_respawn_ok"u8) < 0)

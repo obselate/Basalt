@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import System.Runtime.InteropServices
 
-/// Ring-3 G# BasaltFS v2 filesystem service multiplexing dynamically scaled capability-scoped client sessions over an O(1) Event Port, zero-copy VMO rings, and BLK.*.
+/// Ring-3 G# BasaltFS filesystem service multiplexing dynamically scaled capability-scoped client sessions over an O(1) Event Port, zero-copy VMO rings, and BLK.*.
 public shared class FsProgram {
     /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
@@ -420,8 +420,8 @@ public shared class FsProgram {
         CleanupBootstrap(0UL, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0UL)
     }
 
-    /// Dispatches one BasaltFS v2 client RPC while strictly enforcing the caller session's subtree root inode, multi-volume routing, and capability rights mask.
-    /// @param volume Mounted root BasaltFS v2 volume manager.
+    /// Dispatches one BasaltFS client RPC while strictly enforcing the caller session's subtree root inode, multi-volume routing, and capability rights mask.
+    /// @param volume Mounted root BasaltFS volume manager.
     /// @param mounts Active multi-volume mount table for `/volumes/<label>`.
     /// @param slot Caller client session slot index (0..31).
     /// @param clientEp Active client endpoint handle table.
@@ -1142,7 +1142,7 @@ public shared class FsProgram {
     }
 
     /// Reaps every other client session whose peer endpoint is already closed so unmount busy checks never observe stale slots.
-    /// @param volume Primary BasaltFS v2 volume instance.
+    /// @param volume Primary BasaltFS volume instance.
     /// @param mounts Mounted secondary volume table.
     /// @param callerSlot Active client slot currently dispatching FsOpUnmountVolume.
     /// @param clientEp Active client endpoint table.

@@ -4,10 +4,10 @@ using Basalt.ImageBuilder;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Suite 23 verifying NIST FIPS 204 ML-DSA-87 and RFC 8032 cofactored Ed448 OpenSSL 4.1.1 KAT vectors, tamper rejections, and deterministic `.bpkg` v2 `BSLTSIG2` bundle generation.</summary>
+    /// <summary>Suite 23 verifying NIST FIPS 204 ML-DSA-87 and RFC 8032 cofactored Ed448 OpenSSL 4.1.1 KAT vectors, tamper rejections, and deterministic `.bpkg` bundle generation.</summary>
     internal static class BpkgCryptoAndManifestTests
     {
-        /// <summary>Runs all deterministic ML-DSA-87 FIPS 204, RFC 8032 Ed448, Tier-1 root anchor, and `.bpkg` v2 archive signing checks.</summary>
+        /// <summary>Runs all deterministic ML-DSA-87 FIPS 204, RFC 8032 Ed448, Tier-1 root anchor, and `.bpkg` archive signing checks.</summary>
         internal static void RunAll()
         {
             VerifyMlDsa87Fips204KatAndTamperRejections();
@@ -17,7 +17,7 @@ namespace Basalt.Kernel.Tests
             VerifySurfaceSamTier1BundleDeterminism();
             VerifyIwlwifiTier1BundleDeterminism();
             VerifyDesktopBundleAndSurfacePro9Requires();
-            Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-87 + RFC 8032 Ed448 KAT + BSLTSIG2 .bpkg v2 builder) ok");
+            Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-87 + RFC 8032 Ed448 KAT + .bpkg builder) ok");
         }
 
         /// <summary>Asserts bit-exact match against the OpenSSL 4.1.1 NIST FIPS 204 ML-DSA-87 KAT vector and rejects tampered keys, messages, c_tilde, z, and hint encodings.</summary>
@@ -134,7 +134,7 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt64(anchor, 56) == 0x6707BE1FBCFE558DUL, "Tier1RootAnchor7 mismatch");
         }
 
-        /// <summary>Verifies deterministic `.bpkg` v2 archive construction, exact header/directory offsets, and Tier-2 rotation signature blocks.</summary>
+        /// <summary>Verifies deterministic `.bpkg` archive construction, exact header/directory offsets, and Tier-2 rotation signature blocks.</summary>
         private static void VerifySignedBpkgDeterminismAndStructure()
         {
             byte[] fakeBin = new byte[512];
@@ -164,15 +164,15 @@ namespace Basalt.Kernel.Tests
                 BpkgBundleBuilder.AcmeKeyAMlSeed,
                 "acme");
 
-            Assert(a1.AsSpan().SequenceEqual(a2), "Signed .bpkg v2 archive must be bit-for-bit deterministic regardless of input entry order");
+            Assert(a1.AsSpan().SequenceEqual(a2), "Signed .bpkg archive must be bit-for-bit deterministic regardless of input entry order");
             Assert(BitConverter.ToUInt64(a1, 0) == BpkgBundleBuilder.ArchiveMagic, "Missing BSLTBPKG header magic");
-            Assert(BitConverter.ToUInt32(a1, 8) == BpkgBundleBuilder.ArchiveVersion, "Expected .bpkg version 2");
+            Assert(BitConverter.ToUInt32(a1, 8) == BpkgBundleBuilder.ArchiveVersion, "Unexpected .bpkg archive version");
             Assert(BitConverter.ToUInt32(a1, 12) == 3U, "Expected 3 entries (bin, manifest, signature.sig)");
             Assert(BitConverter.ToUInt64(a1, 16) == (ulong)a1.Length, "Header total length mismatch");
             Assert(BitConverter.ToUInt64(a1, 24) == BpkgBundleBuilder.HeaderBytes, "Header dirOff must equal 96");
         }
 
-        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.surface-sam` driver package manifest and BSLTSIG2 signature record.</summary>
+        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.surface-sam` driver package manifest and hybrid signature record.</summary>
         private static void VerifySurfaceSamTier1BundleDeterminism()
         {
             byte[] x64Stub = new byte[512];
@@ -240,7 +240,7 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.surface-sam Tier-1 delegation expiry mismatch");
         }
 
-        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.iwlwifi` driver package manifest, TLV asset, and BSLTSIG2 signature record.</summary>
+        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.iwlwifi` driver package manifest, TLV asset, and hybrid signature record.</summary>
         private static void VerifyIwlwifiTier1BundleDeterminism()
         {
             byte[] x64Stub = new byte[512];

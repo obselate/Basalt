@@ -80,7 +80,7 @@ public class ConsolePagerEditor {
     public init() { }
 
     /// Opens <paramref name="pathBuf"/> in read-only pager (`ModeView`) or read-write editor (`ModeEdit`) mode.
-    /// @param exec Active command executor providing BasaltFS v2 file I/O.
+    /// @param exec Active command executor providing BasaltFS file I/O.
     /// @param mode Requested modal mode (`ModeView` or `ModeEdit`).
     /// @param pathBuf Normalized target path bytes.
     /// @param pathLen Valid byte length of <paramref name="pathBuf"/>.
@@ -130,7 +130,7 @@ public class ConsolePagerEditor {
 
     /// Processes one packed key event while the pager or editor is open.
     /// @param packedEvent Packed `(mods << 16) | keyCode` key event.
-    /// @param exec Active command executor for saving edits to BasaltFS v2.
+    /// @param exec Active command executor for saving edits to BasaltFS.
     /// @param dirty Set true when the display or UART view should refresh.
     /// @returns True while the modal session remains open, or false once closed.
     public func HandleKeyEvent(packedEvent uint32, exec CommandExecutor, ref dirty bool) bool {
@@ -217,7 +217,7 @@ public class ConsolePagerEditor {
     /// Processes one key event in interactive text editor mode.
     /// @param code Low 16-bit ASCII or special key code.
     /// @param ctrlHeld True when Control is held.
-    /// @param exec Active command executor for BasaltFS v2 persistence.
+    /// @param exec Active command executor for BasaltFS persistence.
     /// @param dirty Set true when repaint is required.
     /// @returns True while the editor remains open, or false on quit.
     private func HandleEditKey(code uint32, ctrlHeld bool, exec CommandExecutor, ref dirty bool) bool {
@@ -593,7 +593,7 @@ public class ConsolePagerEditor {
         return true
     }
 
-    /// Persists the active editor buffer to BasaltFS v2 using <paramref name="exec"/>.
+    /// Persists the active editor buffer to BasaltFS using <paramref name="exec"/>.
     /// @param exec Active command executor owning FS.ROOT IPC.
     private func SaveActiveFile(exec CommandExecutor) void {
         var pIno uint32 = 0U
@@ -620,7 +620,7 @@ public class ConsolePagerEditor {
             return
         }
         if !exec.WriteBytesFileUtf8(pIno, FilePath, leafOff, leafLen, _buf, 0, _len) {
-            SetStatusLiteral("Save failed: BasaltFS v2 write error")
+            SetStatusLiteral("Save failed: BasaltFS write error")
             return
         }
         exec.RefreshStatusTelemetry()

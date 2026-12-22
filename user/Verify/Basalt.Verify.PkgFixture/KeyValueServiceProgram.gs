@@ -3,7 +3,7 @@ package Basalt.Verify.PkgFixture
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Sample dual-architecture Ring-3 G# NativeAOT `.bpkg` service (`SVC.KV`) demonstrating scoped `/apps/<id>` storage, Supervisor capability filtering, and live crash respawn from BasaltFS v2.
+/// Sample dual-architecture Ring-3 G# NativeAOT `.bpkg` service (`SVC.KV`) demonstrating scoped `/apps/<id>` storage, Supervisor capability filtering, and live crash respawn from BasaltFS.
 public shared class KeyValueServiceProgram {
     /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL

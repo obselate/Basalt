@@ -441,7 +441,7 @@ public shared class AhciController {
         return true
     }
 
-    /// Scans the SATA drive read-only to populate <paramref name="provGuard"/> and locate a whole-disk BasaltFS v2 volume, dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
+    /// Scans the SATA drive read-only to populate <paramref name="provGuard"/> and locate a whole-disk BasaltFS volume, dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active port register base address.
     /// @param portBit Single-bit port mask for HBA.IS acknowledgement.

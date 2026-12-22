@@ -39,7 +39,7 @@ namespace Basalt.Sip.Common
         /// <summary>8-byte little-endian ASCII service tag for the Ring-3 USB Ethernet packet bridge (NET.USB).</summary>
         public const ulong ServiceTagNetUsb = 0x004253552E54454EUL;
 
-        /// <summary>8-byte little-endian ASCII service tag for the root BasaltFS v2 service (FS.ROOT).</summary>
+        /// <summary>8-byte little-endian ASCII service tag for the root BasaltFS service (FS.ROOT).</summary>
         public const ulong ServiceTagFsRoot = 0x00544F4F522E5346UL;
 
         /// <summary>Magic signature validating an initialized 4 KB SPSC session ring VMO.</summary>
@@ -231,7 +231,7 @@ namespace Basalt.Sip.Common
         /// <summary>Admin provisioning block opcode flushing raw physical disk caches after provisioning writes.</summary>
         public const uint BlkOpFlushDiskRaw = 13U;
 
-        /// <summary>Admin provisioning block opcode rescanning the disk GPT to bind a newly created BasaltFS v2 partition extent.</summary>
+        /// <summary>Admin provisioning block opcode rescanning the disk GPT to bind a newly created BasaltFS partition extent.</summary>
         public const uint BlkOpRebindBasaltPartition = 14U;
 
         /// <summary>Controlled fault-injection opcode triggering deterministic driver crash for supervised respawn verification.</summary>
@@ -246,10 +246,10 @@ namespace Basalt.Sip.Common
         /// <summary>High 64 bits of the standard UEFI EFI System Partition GPT type GUID.</summary>
         public const ulong EspPartitionGuidHigh = 0x3BC93EC9A0004BBAUL;
 
-        /// <summary>Low 64 bits of the dedicated BasaltFS v2 GPT partition type GUID.</summary>
+        /// <summary>Low 64 bits of the dedicated BasaltFS GPT partition type GUID.</summary>
         public const ulong BasaltFsPartitionGuidLow = 0x4F534653BA5A1701UL;
 
-        /// <summary>High 64 bits of the dedicated BasaltFS v2 GPT partition type GUID.</summary>
+        /// <summary>High 64 bits of the dedicated BasaltFS GPT partition type GUID.</summary>
         public const ulong BasaltFsPartitionGuidHigh = 0x544C415341420080UL;
 
         /// <summary>Standard 8-byte UEFI GPT header signature ("EFI PART").</summary>
@@ -258,8 +258,8 @@ namespace Basalt.Sip.Common
         /// <summary>Deterministic QEMU verification NVMe serial prefix ("deadbeef").</summary>
         public const ulong QemuNvmeSerialMagic = 0x6665656264616564UL;
 
-        /// <summary>BasaltFS v2 committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.</summary>
-        public const ulong BasaltFsSuperblockMagic = 0xBA5A174653563032UL;
+        /// <summary>BasaltFS committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.</summary>
+        public const ulong BasaltFsSuperblockMagic = 0xBA5A174653563031UL;
 
         /// <summary>Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MB).</summary>
         public const ulong RamDiskBytes = 67108864UL;
@@ -267,79 +267,79 @@ namespace Basalt.Sip.Common
         /// <summary>Default 8-byte ASCII serial identifier reported when NVME.EXE runs on the RAM-disk fallback ("BRAMDISK").</summary>
         public const ulong RamDiskSerialMagic = 0x4B5349444D415242UL;
 
-        /// <summary>BasaltFS v2 opcode querying volume block counts, live inode count, and committed superblock generation.</summary>
+        /// <summary>BasaltFS opcode querying volume block counts, live inode count, and committed superblock generation.</summary>
         public const uint FsOpStatVolume = 1U;
 
-        /// <summary>BasaltFS v2 opcode creating a subdirectory under a parent directory inode.</summary>
+        /// <summary>BasaltFS opcode creating a subdirectory under a parent directory inode.</summary>
         public const uint FsOpMkdir = 2U;
 
-        /// <summary>BasaltFS v2 opcode creating or overwriting a file from a caller-transferred read-only VMO grant.</summary>
+        /// <summary>BasaltFS opcode creating or overwriting a file from a caller-transferred read-only VMO grant.</summary>
         public const uint FsOpWriteFile = 3U;
 
-        /// <summary>BasaltFS v2 opcode opening a file and returning a zero-copy attenuated read-only page-cache VMO grant.</summary>
+        /// <summary>BasaltFS opcode opening a file and returning a zero-copy attenuated read-only page-cache VMO grant.</summary>
         public const uint FsOpReadFileRoVmo = 4U;
 
-        /// <summary>BasaltFS v2 opcode listing typed 96-byte directory entry records into a caller-transferred output VMO grant.</summary>
+        /// <summary>BasaltFS opcode listing typed 96-byte directory entry records into a caller-transferred output VMO grant.</summary>
         public const uint FsOpListDir = 5U;
 
-        /// <summary>BasaltFS v2 opcode dropping cached page VMOs and remounting volume metadata from block storage.</summary>
+        /// <summary>BasaltFS opcode dropping cached page VMOs and remounting volume metadata from block storage.</summary>
         public const uint FsOpRemountFromDisk = 6U;
 
-        /// <summary>BasaltFS v2 opcode deleting a regular file under a parent directory inode and freeing its disk blocks.</summary>
+        /// <summary>BasaltFS opcode deleting a regular file under a parent directory inode and freeing its disk blocks.</summary>
         public const uint FsOpUnlink = 7U;
 
-        /// <summary>BasaltFS v2 opcode deleting an empty directory under a parent directory inode.</summary>
+        /// <summary>BasaltFS opcode deleting an empty directory under a parent directory inode.</summary>
         public const uint FsOpRmdir = 8U;
 
-        /// <summary>BasaltFS v2 opcode atomically renaming or moving a file or directory inode to a new parent and name.</summary>
+        /// <summary>BasaltFS opcode atomically renaming or moving a file or directory inode to a new parent and name.</summary>
         public const uint FsOpRename = 9U;
 
-        /// <summary>BasaltFS v2 opcode formatting a fresh BasaltFS v2 volume on the active block backend when authorized with FormatConfirmMagic.</summary>
+        /// <summary>BasaltFS opcode formatting a fresh BasaltFS volume on the active block backend when authorized with FormatConfirmMagic.</summary>
         public const uint FsOpFormatVolume = 10U;
 
-        /// <summary>BasaltFS v2 opcode querying the active block backend service tag, capacity, used blocks, and hardware serial word.</summary>
+        /// <summary>BasaltFS opcode querying the active block backend service tag, capacity, used blocks, and hardware serial word.</summary>
         public const uint FsOpQueryBackend = 11U;
 
         /// <summary>Confirmation guard magic required in Arg0 of FsOpFormatVolume ("FORMATOK").</summary>
         public const ulong FormatConfirmMagic = 0x4B4F54414D524F46UL;
 
-        /// <summary>BasaltFS v2 opcode minting a subtree-locked attenuated client session over transferred (serverEp, serverRingGrant).</summary>
+        /// <summary>BasaltFS opcode minting a subtree-locked attenuated client session over transferred (serverEp, serverRingGrant).</summary>
         public const uint FsOpOpenScopedSession = 12U;
 
-        /// <summary>BasaltFS v2 opcode resolving a relative or absolute UTF-8 path against a base directory inode inside FS.EXE.</summary>
+        /// <summary>BasaltFS opcode resolving a relative or absolute UTF-8 path against a base directory inode inside FS.EXE.</summary>
         public const uint FsOpLookupPath = 13U;
 
-        /// <summary>BasaltFS v2 opcode querying inode kind, byte length, content hash, and parent inode identifier.</summary>
+        /// <summary>BasaltFS opcode querying inode kind, byte length, content hash, and parent inode identifier.</summary>
         public const uint FsOpStatEntry = 14U;
 
-        /// <summary>BasaltFS v2 opcode listing variable-length 8-byte-aligned UTF-8 directory entries with pagination cursor into an output VMO.</summary>
+        /// <summary>BasaltFS opcode listing variable-length 8-byte-aligned UTF-8 directory entries with pagination cursor into an output VMO.</summary>
         public const uint FsOpListDirUtf8 = 15U;
 
-        /// <summary>BasaltFS v2 opcode opening a chunked multi-GB write stream under a parent directory for a leaf UTF-8 filename.</summary>
+        /// <summary>BasaltFS opcode opening a chunked multi-GB write stream under a parent directory for a leaf UTF-8 filename.</summary>
         public const uint FsOpOpenWriteStream = 16U;
 
-        /// <summary>BasaltFS v2 opcode appending up to 4 MB of chunk bytes from a caller VMO grant to an active write stream.</summary>
+        /// <summary>BasaltFS opcode appending up to 4 MB of chunk bytes from a caller VMO grant to an active write stream.</summary>
         public const uint FsOpWriteStreamChunk = 17U;
 
-        /// <summary>BasaltFS v2 opcode atomically committing a write stream to its directory entry and persisting A/B CoW metadata.</summary>
+        /// <summary>BasaltFS opcode atomically committing a write stream to its directory entry and persisting A/B CoW metadata.</summary>
         public const uint FsOpCommitWriteStream = 18U;
 
-        /// <summary>BasaltFS v2 opcode reading up to 4 MB from an arbitrary byte offset of a regular file into a caller writable VMO grant.</summary>
+        /// <summary>BasaltFS opcode reading up to 4 MB from an arbitrary byte offset of a regular file into a caller writable VMO grant.</summary>
         public const uint FsOpReadRange = 19U;
 
-        /// <summary>BasaltFS v2 opcode flushing any pending deferred-sync Copy-on-Write transaction atomically to disk.</summary>
+        /// <summary>BasaltFS opcode flushing any pending deferred-sync Copy-on-Write transaction atomically to disk.</summary>
         public const uint FsOpSyncVolume = 20U;
 
-        /// <summary>Admin-only BasaltFS v2 opcode setting the allocation group rover hint and returning the mounted allocation group count.</summary>
+        /// <summary>Admin-only BasaltFS opcode setting the allocation group rover hint and returning the mounted allocation group count.</summary>
         public const uint FsOpSetAllocGroupHint = 21U;
 
-        /// <summary>BasaltFS v2 opcode querying 40-bit createdUtcSec and modifiedUtcSec timestamps for an inode inside the caller subtree.</summary>
+        /// <summary>BasaltFS opcode querying 40-bit createdUtcSec and modifiedUtcSec timestamps for an inode inside the caller subtree.</summary>
         public const uint FsOpQueryTimestamps = 22U;
 
-        /// <summary>Admin-only BasaltFS v2 opcode updating the resident FS.EXE UTC wall clock anchor after an SNTP network sync.</summary>
+        /// <summary>Admin-only BasaltFS opcode updating the resident FS.EXE UTC wall clock anchor after an SNTP network sync.</summary>
         public const uint FsOpSetUtcClock = 23U;
 
-        /// <summary>Admin-only FS.ROOT opcode mounting a secondary BasaltFS v2, read-only FAT32, or external KindFsDriver volume at `/volumes/&lt;label&gt;`.</summary>
+        /// <summary>Admin-only FS.ROOT opcode mounting a secondary BasaltFS, read-only FAT32, or external KindFsDriver volume at `/volumes/&lt;label&gt;`.</summary>
         public const uint FsOpMountVolume = 24U;
 
         /// <summary>Admin-only FS.ROOT opcode flushing and unmounting a previously mounted volume at `/volumes/&lt;label&gt;`.</summary>
@@ -348,7 +348,7 @@ namespace Basalt.Sip.Common
         /// <summary>FS.ROOT opcode enumerating active mounted volumes under `/volumes/&lt;label&gt;` into a caller-transferred output VMO grant.</summary>
         public const uint FsOpListMounts = 26U;
 
-        /// <summary>BasaltFS v2 opcode aborting an uncommitted chunked write stream and reclaiming its deferred extents.</summary>
+        /// <summary>BasaltFS opcode aborting an uncommitted chunked write stream and reclaiming its deferred extents.</summary>
         public const uint FsOpAbortWriteStream = 27U;
 
         /// <summary>Request flag requesting a read-only mount on `FsOpMountVolume`.</summary>
@@ -360,7 +360,7 @@ namespace Basalt.Sip.Common
         /// <summary>Mount filesystem kind selector requesting automatic superblock/BPB probing.</summary>
         public const uint MountFsKindAuto = 0U;
 
-        /// <summary>Mount filesystem kind selector for a secondary `BasaltFS v2` volume.</summary>
+        /// <summary>Mount filesystem kind selector for a secondary `BasaltFS` volume.</summary>
         public const uint MountFsKindBasaltFs = 1U;
 
         /// <summary>Mount filesystem kind selector for a read-only `FAT32` volume.</summary>
@@ -399,7 +399,7 @@ namespace Basalt.Sip.Common
         /// <summary>Maximum byte length of a UTF-8 path stored inside the upper region of a 4 KB session ring VMO.</summary>
         public const uint RingPathMaxBytes = 1024U;
 
-        /// <summary>Maximum byte length of one validated UTF-8 filename component in BasaltFS v2.</summary>
+        /// <summary>Maximum byte length of one validated UTF-8 filename component in BasaltFS.</summary>
         public const uint MaxUtf8NameBytes = 255U;
 
         /// <summary>Scoped FS session right permitting read, lookup, stat, and directory listing inside the session subtree.</summary>
@@ -930,10 +930,10 @@ namespace Basalt.Sip.Common
             return true;
         }
 
-        /// <summary>Validates one BasaltFS v2 UTF-8 filename component (1..255 bytes, no NUL, no '/', not '.' or '..', and strictly well-formed UTF-8).</summary>
+        /// <summary>Validates one BasaltFS UTF-8 filename component (1..255 bytes, no NUL, no '/', not '.' or '..', and strictly well-formed UTF-8).</summary>
         /// <param name="vaddr">Mapped readable virtual base address of the filename bytes.</param>
         /// <param name="byteLen">Exact byte length of the filename component.</param>
-        /// <returns>True when the byte sequence is a legal BasaltFS v2 component name.</returns>
+        /// <returns>True when the byte sequence is a legal BasaltFS component name.</returns>
         public static bool IsValidUtf8Name(ulong vaddr, uint byteLen)
         {
             if (byteLen == 0U || byteLen > MaxUtf8NameBytes)

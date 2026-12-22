@@ -7,7 +7,7 @@ using Basalt.ImageBuilder;
 
 namespace Basalt.Sdk.Cli
 {
-    /// <summary>Packs, signs, re-signs, generates publisher keys, and launches QEMU preview runs for `.bpkg` v2 bundles.</summary>
+    /// <summary>Packs, signs, re-signs, generates publisher keys, and launches QEMU preview runs for `.bpkg` bundles.</summary>
     internal static class BundlePackerAndRunner
     {
         /// <summary>Fixed byte length of a serialized Basalt publisher hybrid key seed file (`Ed448[57] || MlDsa87[32]`).</summary>
@@ -48,7 +48,7 @@ namespace Basalt.Sdk.Cli
             return BitConverter.ToUInt64(fpHash, 0);
         }
 
-        /// <summary>Packs built executables and assets from <paramref name="stageDir"/> into a signed `.bpkg` v2 bundle.</summary>
+        /// <summary>Packs built executables and assets from <paramref name="stageDir"/> into a signed `.bpkg` bundle.</summary>
         /// <param name="projectDir">Directory containing `basalt.pkg.json`.</param>
         /// <param name="cfg">Validated manifest configuration.</param>
         /// <param name="stageDir">Directory containing built `bin/x64/` and/or `bin/arm64/` binaries.</param>
@@ -160,9 +160,9 @@ namespace Basalt.Sdk.Cli
             return bundle.Length;
         }
 
-        /// <summary>Re-signs all non-signature entries of an existing `.bpkg` v2 file using <paramref name="keyFilePath"/>.</summary>
-        /// <param name="inputBpkgPath">Existing `.bpkg` v2 archive path.</param>
-        /// <param name="outputBpkgPath">Destination signed `.bpkg` v2 archive path.</param>
+        /// <summary>Re-signs all non-signature entries of an existing `.bpkg` file using <paramref name="keyFilePath"/>.</summary>
+        /// <param name="inputBpkgPath">Existing `.bpkg` archive path.</param>
+        /// <param name="outputBpkgPath">Destination signed `.bpkg` archive path.</param>
         /// <param name="keyFilePath">89-byte hybrid publisher seed file path.</param>
         /// <param name="timestampSec">Signature UNIX timestamp.</param>
         /// <returns>Exact byte length of the re-signed `.bpkg` archive.</returns>
@@ -172,7 +172,7 @@ namespace Basalt.Sdk.Cli
             if (raw.Length < (int)BpkgBundleBuilder.HeaderBytes ||
                 BitConverter.ToUInt64(raw, 0) != BpkgBundleBuilder.ArchiveMagic)
             {
-                throw new InvalidOperationException($"Not a valid .bpkg v2 archive: {inputBpkgPath}");
+                throw new InvalidOperationException($"Not a valid .bpkg archive: {inputBpkgPath}");
             }
             uint fileCount = BitConverter.ToUInt32(raw, 12);
             List<BpkgFileEntry> entries = new List<BpkgFileEntry>();

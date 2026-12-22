@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import Basalt.Sip.Shell
 
-/// Live qualification runner exercising BasaltFS v2 protected root directories, 255-byte UTF-8 names, 10,240+ dynamic inodes, fragmented >4-extent files, >64 MB chunked streaming I/O, scoped directory capability sessions, mid-commit power-loss tear recovery, and FileFormatInspector self-tests.
+/// Live qualification runner exercising BasaltFS protected root directories, 255-byte UTF-8 names, 10,240+ dynamic inodes, fragmented >4-extent files, >64 MB chunked streaming I/O, scoped directory capability sessions, mid-commit power-loss tear recovery, and FileFormatInspector self-tests.
 public shared class FsScalabilityRunner {
     /// Virtual mapping base for the ReadWrite scoped FS session ring (4 KB).
     private const ScopedRingBaseA uint64 = 0x0000008020800000UL
@@ -24,7 +24,7 @@ public shared class FsScalabilityRunner {
     /// Byte size of one chunked streaming transfer window (4 MB).
     private const StreamChunkBytes uint64 = 4194304UL
 
-    /// Executes all BasaltFS v2 scalability, security, format inspection, and power-loss crash-consistency checks.
+    /// Executes all BasaltFS scalability, security, format inspection, and power-loss crash-consistency checks.
     /// @param ctx Active shell execution context connected to FS.ROOT.
     /// @param seed Deterministic 64-bit boot seed.
     /// @returns 1UL on pass, or a diagnostic 0xDEAD95xx failure code.
@@ -141,7 +141,7 @@ public shared class FsScalabilityRunner {
         }
     }
 
-    /// Verifies BasaltFS v2 40-bit createdUtcSec and modifiedUtcSec inode timestamps, overwrite creation-time preservation, and persistence across cold disk remount.
+    /// Verifies BasaltFS 40-bit createdUtcSec and modifiedUtcSec inode timestamps, overwrite creation-time preservation, and persistence across cold disk remount.
     /// @param ctx Active shell execution context connected to FS.ROOT.
     /// @param qualDir Live qualification scratch directory inode.
     /// @returns 1UL on pass, or a diagnostic 0xDEAD95E0..0xDEAD95EF failure code.
@@ -3255,7 +3255,7 @@ public shared class FsScalabilityRunner {
         ) == SipServiceProtocol.RpcOk
     }
 
-    /// Verifies multi-volume `/volumes/<label>` mounting (secondary BasaltFS v2 + auto-probed read-only FAT32 with VFAT LFN), cross-mount rename rejection, scoped unmount protection, `volume list`, `UartAnsiDecoder`, and `DirOpConsoleSerialIo`.
+    /// Verifies multi-volume `/volumes/<label>` mounting (secondary BasaltFS + auto-probed read-only FAT32 with VFAT LFN), cross-mount rename rejection, scoped unmount protection, `volume list`, `UartAnsiDecoder`, and `DirOpConsoleSerialIo`.
     /// @param ctx Active shell IPC context.
     /// @returns 1UL on pass, or a diagnostic `0xDEAD95Ex` failure code.
     private func VerifyMultiVolumeAndUartConsole(ctx ShellContext) uint64 {

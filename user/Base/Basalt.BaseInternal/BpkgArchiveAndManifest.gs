@@ -1,6 +1,6 @@
 package Basalt.Sip.Common
 
-/// Parsed metadata and signature header fields extracted from a validated `.bpkg` v2 archive.
+/// Parsed metadata and signature header fields extracted from a validated `.bpkg` archive.
 public class BpkgParsedManifest {
     /// Initializes an empty parsed `.bpkg` manifest container.
     public init() { }
@@ -162,7 +162,7 @@ public class BpkgParsedManifest {
     }
 }
 
-/// Zero-recursion `.bpkg` v2 archive validator, strict fixed-schema `manifest.json` parser, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) verifier, and local dev bundle packer.
+/// Zero-recursion `.bpkg` archive validator, strict fixed-schema `manifest.json` parser, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) verifier, and local dev bundle packer.
 public shared class BpkgArchiveAndManifest {
     /// Reusable sorted index table for canonical `PayloadRootShake256` computation (up to 64 files).
     private var _sortIdx[]int32 = [64]int32{}
@@ -221,7 +221,7 @@ public shared class BpkgArchiveAndManifest {
         _ready = true
     }
 
-    /// Validates a mapped `.bpkg` v2 archive's header, paths, non-overlapping bounds, per-file SHAKE256 digests, canonical 64-byte root digest, and `manifest.json`.
+    /// Validates a mapped `.bpkg` archive's header, paths, non-overlapping bounds, per-file SHAKE256 digests, canonical 64-byte root digest, and `manifest.json`.
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` VMO.
     /// @param totalBytes Exact valid byte length of the `.bpkg` archive.
     /// @param parsed Destination <see cref="BpkgParsedManifest"/> populated on success.
@@ -429,7 +429,7 @@ public shared class BpkgArchiveAndManifest {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Verifies BOTH cofactored Ed448 and ML-DSA-87 (`BSLTSIG2`) signatures plus namespace, Tier-1 root delegation/rollback, Tier-2 publisher pinning/rotation, or Tier-3 local-dev key match.
+    /// Verifies BOTH cofactored Ed448 and ML-DSA-87 (`BSLTSIG1`) signatures plus namespace, Tier-1 root delegation/rollback, Tier-2 publisher pinning/rotation, or Tier-3 local-dev key match.
     /// @param baseAddr Mapped readable virtual base address of the validated `.bpkg` archive.
     /// @param parsed Validated <see cref="BpkgParsedManifest"/> populated by <see cref="ValidateArchiveAndManifest"/>.
     /// @param minTier1Stamp Stored minimum Tier-1 anti-rollback timestamp from `/system/keys/tier1.stamp`.
@@ -541,7 +541,7 @@ public shared class BpkgArchiveAndManifest {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Copies the 2,649-byte signer hybrid public key (`Ed448[57] || MlDsa87[2592]`) from a validated `.bpkg` v2 archive into <paramref name="dst2649"/>.
+    /// Copies the 2,649-byte signer hybrid public key (`Ed448[57] || MlDsa87[2592]`) from a validated `.bpkg` archive into <paramref name="dst2649"/>.
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
     /// @param sigFileOffset Byte offset of `signature.sig` inside the archive.
     /// @param dst2649 Destination 2,649-byte buffer.
@@ -554,7 +554,7 @@ public shared class BpkgArchiveAndManifest {
         )
     }
 
-    /// Packs and signs a local developer PE32+ executable into a deterministic Tier-3 `.bpkg` v2 archive in <paramref name="outBaseAddr"/>.
+    /// Packs and signs a local developer PE32+ executable into a deterministic Tier-3 `.bpkg` archive in <paramref name="outBaseAddr"/>.
     /// @param exeBaseAddr Mapped readable virtual address of the input PE32+ executable.
     /// @param exeBytes Exact byte length of the input PE32+ executable.
     /// @param hostMachine PE32+ machine code (`0x8664` for x64, `0xAA64` for ARM64).
@@ -1264,14 +1264,14 @@ public shared class BpkgArchiveAndManifest {
         return true
     }
 
-    /// Builds the canonical 95-byte v2 package signing payload `"Basalt-BPKG-Sig-v2\0" || Tier[4] || Timestamp[8] || PayloadRootHash[64]`.
+    /// Builds the canonical 95-byte package signing payload `"Basalt-BPKG-Sig-v1\0" || Tier[4] || Timestamp[8] || PayloadRootHash[64]`.
     /// @param tier Signing tier code.
     /// @param timestampSec Snapshot or build UNIX timestamp.
     /// @param rootHash64 64-byte `PayloadRootShake256`.
     /// @param dst Destination message buffer.
     /// @returns Exact byte length (95).
     private func BuildPackageSignMessage(tier uint32, timestampSec uint64, rootHash64[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-BPKG-Sig-v2"
+        let dom = "Basalt-BPKG-Sig-v1"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])
@@ -1300,7 +1300,7 @@ public shared class BpkgArchiveAndManifest {
     /// @param dst Destination message buffer.
     /// @returns Exact byte length (2,681).
     private func BuildTier1CertMessage(certExpiresSec uint64, releasePub2649[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-Tier1-RelCert-v2"
+        let dom = "Basalt-Tier1-RelCert-v1"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])
@@ -1325,7 +1325,7 @@ public shared class BpkgArchiveAndManifest {
     /// @param dst Destination message buffer.
     /// @returns Exact byte length (2,705).
     private func BuildTier2RotateMessage(publisher[]uint8, pubLen int32, newPub2649[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-Tier2-Rotate-v2"
+        let dom = "Basalt-Tier2-Rotate-v1"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])

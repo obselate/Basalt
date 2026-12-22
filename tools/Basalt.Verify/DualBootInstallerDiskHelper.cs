@@ -42,7 +42,7 @@ namespace Basalt.Verify
             0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
         ];
 
-        /// <summary>Dedicated BasaltFS v2 GPT partition type GUID matching SipServiceProtocol.BasaltFsPartitionGuidLow/High.</summary>
+        /// <summary>Dedicated BasaltFS GPT partition type GUID matching SipServiceProtocol.BasaltFsPartitionGuidLow/High.</summary>
         private static readonly byte[] BasaltFsTypeGuid =
         [
             0x01, 0x17, 0x5A, 0xBA, 0x53, 0x46, 0x53, 0x4F,
@@ -52,7 +52,7 @@ namespace Basalt.Verify
         /// <summary>Deterministic 4,096-byte canary stored in \EFI\Microsoft\Boot\bootmgfw.efi on the dual-boot target ESP.</summary>
         private static readonly byte[] BootMgfwCanary = BuildBootMgfwCanary();
 
-        /// <summary>Builds a 320 MB GPT live USB installer disk wrapping the signed 254 MB Base OS ESP plus a 64 MB BasaltFS v2 partition.</summary>
+        /// <summary>Builds a 320 MB GPT live USB installer disk wrapping the signed 254 MB Base OS ESP plus a 64 MB BasaltFS partition.</summary>
         /// <param name="baseEspPath">Existing signed 256 MB Base OS ESP raw disk image path.</param>
         /// <param name="usbDiskPath">Destination 320 MB live USB disk image path.</param>
         internal static void BuildUsbInstallerDisk(string baseEspPath, string usbDiskPath)
@@ -309,7 +309,7 @@ namespace Basalt.Verify
             }
             if (!foundBasalt)
             {
-                throw new InvalidOperationException("Installed target disk missing newly carved non-overlapping BasaltFS v2 GPT partition");
+                throw new InvalidOperationException("Installed target disk missing newly carved non-overlapping BasaltFS GPT partition");
             }
 
             byte[] actualForeign = new byte[TargetForeignSectorCount * 512UL];

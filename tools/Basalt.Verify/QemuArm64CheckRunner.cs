@@ -864,9 +864,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
                 {
-                    throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
                 if (diskSpan.IndexOf("arm64_nvme_ok"u8) < 0 ||
@@ -964,9 +964,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = ReadDiskPrefixBytes(sataImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
                 {
-                    throw new InvalidOperationException($"ARM64 Base OS SATA disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"ARM64 Base OS SATA disk missing BasaltFS superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
                 if (diskSpan.IndexOf("arm64_ahci_ok"u8) < 0 || diskSpan.IndexOf("arm64_respawn_ok"u8) < 0)

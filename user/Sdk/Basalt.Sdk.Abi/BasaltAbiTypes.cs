@@ -324,7 +324,7 @@ namespace Basalt.Sdk.Abi
         /// <summary>Supervisor directory service tag ("SUP.DIR").</summary>
         public const ulong SupDir = 0x005249442E505553UL;
 
-        /// <summary>Root BasaltFS v2 service tag ("FS.ROOT").</summary>
+        /// <summary>Root BasaltFS service tag ("FS.ROOT").</summary>
         public const ulong FsRoot = 0x00544F4F522E5346UL;
 
         /// <summary>NVMe block storage service tag ("BLK.NVME").</summary>

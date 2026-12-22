@@ -444,9 +444,9 @@ public shared class UsbMassStorage {
         return SipServiceProtocol.RpcErrInvalid
     }
 
-    /// Reads LBA 0 and GPT headers strictly read-only to authorize a whole-disk BasaltFS v2 volume or dedicated BasaltFS GPT partition.
+    /// Reads LBA 0 and GPT headers strictly read-only to authorize a whole-disk BasaltFS volume or dedicated BasaltFS GPT partition.
     /// @param totalDeviceBlocks Total logical blocks reported by SCSI READ CAPACITY.
-    /// @returns True when a whole-disk BasaltFS v2 superblock or a dedicated GPT BasaltFS partition of at least 16 MB was located.
+    /// @returns True when a whole-disk BasaltFS superblock or a dedicated GPT BasaltFS partition of at least 16 MB was located.
     private func InspectGptForBasaltPartition(totalDeviceBlocks uint64) bool {
         let scale512 = uint64(LogicalBlockBytes / 512U)
         let totalSectors512 = totalDeviceBlocks * scale512
