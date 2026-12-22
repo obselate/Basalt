@@ -70,10 +70,7 @@ static partial class ReleaseScript
     private static int RunKeygen(string repoRoot, Options opts)
     {
         string keysDir = RequireOutsideRepo(opts.KeysDir, "--keys-dir", repoRoot);
-        RunChecked(
-            "dotnet",
-            ["run", "--project", "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj", "-c", "Release", "--", "--keygen-release-keys", keysDir],
-            repoRoot);
+        RunImageBuilder(repoRoot, ["--keygen-release-keys", keysDir]);
         return 0;
     }
 
@@ -93,15 +90,13 @@ static partial class ReleaseScript
 
         string unsignedDir = Path.Combine(outRoot, $"unsigned-v{version}");
         string shortCommit = CaptureGitOutput(repoRoot, ["rev-parse", "--short=12", "HEAD"]);
-        RunChecked(
-            "dotnet",
-            ["run", "--project", "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj", "-c", "Release", "--",
-             "--arch", arch, "--base-only", "--unsigned-only",
+        RunImageBuilder(
+            repoRoot,
+            ["--arch", arch, "--base-only", "--unsigned-only",
              "--release-anchors-dir", fullAnchorsDir,
              "--os-version", version,
              "--os-commit", shortCommit,
-             "--out-dir", unsignedDir],
-            repoRoot);
+             "--out-dir", unsignedDir]);
 
         string[] builtArchs = arch == "all" ? ["x64", "arm64"] : [arch];
         foreach (string a in builtArchs)
@@ -149,15 +144,13 @@ static partial class ReleaseScript
 
         try
         {
-            RunChecked(
-                "dotnet",
-                ["run", "--project", "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj", "-c", "Release", "--",
-                 "--arch", arch, "--base-only", "--release-signing",
+            RunImageBuilder(
+                repoRoot,
+                ["--arch", arch, "--base-only", "--release-signing",
                  "--release-keys-dir", keysDir,
                  "--os-version", version,
                  "--os-commit", shortCommit,
-                 "--out-dir", buildTmpDir],
-                repoRoot);
+                 "--out-dir", buildTmpDir]);
 
             if (Directory.Exists(releaseDir))
             {
@@ -405,8 +398,12 @@ static partial class ReleaseScript
 
     private static void WriteReleaseNotes(string notesPath, string version, string commitSha, string arch, List<string> assets)
     {
+        string tag = $"v{version}";
+        string isoX64 = $"basalt-v{version}-x64.iso";
+        string isoArm64 = $"basalt-v{version}-arm64.iso";
+        string secBootZip = $"basalt-v{version}-secboot.zip";
         StringBuilder sb = new();
-        sb.Append($"# Basalt v{version}\n\n");
+        sb.Append($"# Basalt {tag}\n\n");
         sb.Append($"- Commit: `{commitSha}`\n");
         sb.Append($"- Architectures: `{arch}`\n\n");
         sb.Append("## Assets\n\n");
@@ -416,10 +413,20 @@ static partial class ReleaseScript
         }
         sb.Append("- `SHA256SUMS`\n\n");
         sb.Append("## Quick Start\n\n");
-        sb.Append("- QEMU (Linux/macOS): run `scripts/run-qemu.sh` with the x64 ISO.\n");
-        sb.Append("- QEMU (Windows): run `scripts/run-qemu.ps1` with the x64 ISO.\n");
-        sb.Append("- VMware: open `scripts/basalt-vmware-x64.vmx` and point its CD-ROM drive at the x64 ISO.\n");
-        sb.Append("- Optional Secure Boot: enroll the public files in `basalt-v" + version + "-secboot.zip`.\n");
+        sb.Append($"Download `{isoX64}` (or `{isoArm64}` for ARM64). No source code clone is required.\n\n");
+        sb.Append("- **QEMU (x86_64)**: Boot directly with UEFI OVMF, Intel VT-d, xHCI, and e1000e:\n");
+        sb.Append("  ```bash\n");
+        sb.Append("  qemu-system-x86_64 -machine q35,kernel-irqchip=split -cpu max -smp 4 -m 1G \\\n");
+        sb.Append("    -device intel-iommu,intremap=on,caching-mode=on,eim=on \\\n");
+        sb.Append("    -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \\\n");
+        sb.Append($"    -cdrom {isoX64} -device qemu-xhci,id=xhci,msix=on \\\n");
+        sb.Append("    -device usb-kbd,bus=xhci.0 -netdev user,id=n0 -device e1000e,netdev=n0\n");
+        sb.Append("  ```\n");
+        sb.Append($"  On Linux with KVM, add `-accel kvm -cpu host,+x2apic,+tsc-deadline`. Optional helper scripts: [run-qemu.sh](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.sh) and [run-qemu.ps1](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.ps1).\n");
+        sb.Append($"- **VMware**: Create an `Other 64-bit` UEFI VM with VT-d enabled (`vvtd.enable = \"TRUE\"`), NVMe, USB xHCI, e1000e, and attach `{isoX64}` (or use [basalt-vmware-x64.vmx](https://github.com/obselate/Basalt/raw/{tag}/scripts/basalt-vmware-x64.vmx)).\n");
+        sb.Append($"- **VirtualBox**: Create a 64-bit VM with EFI enabled, USB 3.0 (xHCI), and attach `{isoX64}`.\n");
+        sb.Append($"- **Bare metal (USB)**: Write `{isoX64}` raw to a USB drive (`dd` or Rufus in DD mode) and UEFI-boot with VT-d or AMD-Vi enabled.\n");
+        sb.Append($"- **Optional Secure Boot**: Enroll the public files in `{secBootZip}`.\n");
         File.WriteAllText(notesPath, sb.ToString(), new UTF8Encoding(false));
     }
 
@@ -636,6 +643,16 @@ static partial class ReleaseScript
 
     private static bool IsRepoRoot(string dir) =>
         File.Exists(Path.Combine(dir, "tools", "Basalt.ImageBuilder", "Basalt.ImageBuilder.csproj"));
+
+    private static void RunImageBuilder(string repoRoot, IReadOnlyList<string> builderArgs)
+    {
+        string proj = Path.Combine("tools", "Basalt.ImageBuilder", "Basalt.ImageBuilder.csproj");
+        RunChecked("dotnet", ["build", proj, "-c", "Release", "-v:q"], repoRoot);
+        string dll = Path.Combine("tools", "Basalt.ImageBuilder", "bin", "Release", "net11.0", "Basalt.ImageBuilder.dll");
+        List<string> args = [dll];
+        args.AddRange(builderArgs);
+        RunChecked("dotnet", args, repoRoot);
+    }
 
     private static void RunChecked(string fileName, IReadOnlyList<string> args, string workingDir)
     {
