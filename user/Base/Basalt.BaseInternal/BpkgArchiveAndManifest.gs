@@ -1072,7 +1072,10 @@ public shared class BpkgArchiveAndManifest {
         }
         let isBasaltPub = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "basalt")
         if parsed.Kind == BpkgProtocol.KindService {
-            if parsed.ServiceTag == 0UL || BpkgProtocol.IsReservedServiceTag(parsed.ServiceTag) {
+            if parsed.ServiceTag == 0UL || BpkgProtocol.IsBaseReservedServiceTag(parsed.ServiceTag) {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            if !isBasaltPub && BpkgProtocol.IsReservedServiceTag(parsed.ServiceTag) {
                 return BpkgProtocol.RpcErrPkgInvalidManifest
             }
         } else if parsed.Kind == BpkgProtocol.KindBundle {
