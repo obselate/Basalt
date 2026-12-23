@@ -1,7 +1,7 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
-import Basalt.Sip.Shell
 
 /// Ring-3 qualification suite verifying live PE32+ Authenticode verification, 1-bit tamper rejection, unprivileged block-provisioning denial, and foreign-partition write lockout.
 public shared class InstallerSecurityRunner {

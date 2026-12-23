@@ -136,15 +136,8 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             ulong reqBytes = (ulong)destination.Length > 4194304UL ? 4194304UL : (ulong)destination.Length;
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(reqBytes, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(reqBytes, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -153,8 +146,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -162,7 +154,7 @@ namespace Basalt.Sdk
                 0U,
                 _streamId,
                 reqBytes,
-                vmoBytes);
+                buf.ByteLength);
             if (reply.IsOk)
             {
                 int got = (int)reply.Res0;
@@ -177,8 +169,7 @@ namespace Basalt.Sdk
                 bytesRead = got;
                 eof = reply.Res1 != 0UL;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -230,27 +221,18 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcOk;
             }
             ulong sendBytes = (ulong)data.Length > 4194304UL ? 4194304UL : (ulong)data.Length;
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(sendBytes, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(sendBytes, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             _ = buf.Write(0UL, data.Slice(0, (int)sendBytes));
-            BasaltAbi.MemoryFence();
             if (buf.GrantReadOnly(out ulong roGrant) != BasaltStatus.Ok || !_session.SendHandle(roGrant))
             {
                 if (roGrant != 0UL)
                 {
                     _ = BasaltAbi.CapRevoke(roGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -258,13 +240,12 @@ namespace Basalt.Sdk
                 0U,
                 _socketHandle,
                 sendBytes,
-                vmoBytes);
+                buf.ByteLength);
             if (reply.IsOk)
             {
                 bytesSent = (int)reply.Res0;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -281,15 +262,8 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             ulong maxRecv = (ulong)destination.Length > 4194304UL ? 4194304UL : (ulong)destination.Length;
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(maxRecv, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(maxRecv, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -298,8 +272,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -308,7 +281,7 @@ namespace Basalt.Sdk
                 _socketHandle,
                 maxRecv,
                 timeoutMs,
-                vmoBytes);
+                buf.ByteLength);
             if (reply.IsOk)
             {
                 int got = (int)reply.Res0;
@@ -322,8 +295,7 @@ namespace Basalt.Sdk
                 }
                 bytesRead = got;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -554,15 +526,8 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             ulong maxBody = (ulong)bodyDestination.Length > 4194304UL ? 4194304UL : (ulong)bodyDestination.Length;
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(maxBody, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(maxBody, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -571,8 +536,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             ulong packedPortHost = (ulong)port | ((ulong)hostBytes << 32);
@@ -582,7 +546,7 @@ namespace Basalt.Sdk
                 ipv4Hint,
                 packedPortHost,
                 (ulong)pathBytes,
-                vmoBytes);
+                buf.ByteLength);
             if (reply.IsOk)
             {
                 uint bodyLen = (uint)(reply.Res0 & 0xFFFFFFFFUL);
@@ -597,8 +561,7 @@ namespace Basalt.Sdk
                     bodyLen,
                     reply.Res1);
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 

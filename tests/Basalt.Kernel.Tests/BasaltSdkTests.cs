@@ -26,6 +26,7 @@ namespace Basalt.Kernel.Tests
             VerifyEventPortAndScalingContracts();
             VerifyInputAndPackageContracts();
             VerifyAuditRegressionContracts();
+            VerifyBaseOsPrepContracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk CLR/crypto/clock/driver/cli checks ok");
         }
@@ -498,6 +499,96 @@ namespace Basalt.Kernel.Tests
                 lookupReply.IsOk && lookupReply.Res0 == 11UL && lookupReply.Res1 == 33UL &&
                 lookupReply.Res2 == 2UL && lookupReply.Res3 == 44UL,
                 "FsDriverHost LookupPath reply word order mismatch");
+        }
+
+        /// <summary>Verifies typed `FsOpListDirUtf8` directory decoding, 32 KB `ListPackages` VMO sizing, and `Basalt.Sdk.Cli` extra-DLL and custom link-option handling.</summary>
+        private static void VerifyBaseOsPrepContracts()
+        {
+            byte[] dirBuf = new byte[128];
+            byte[] nameA = Encoding.UTF8.GetBytes("data");
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x00, 4), 10U);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x04, 4), 1U);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x08, 8), 0UL);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x10, 8), 0UL);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x18, 2), (ushort)40);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(0x1A, 2), (ushort)nameA.Length);
+            Buffer.BlockCopy(nameA, 0, dirBuf, 0x20, nameA.Length);
+
+            byte[] nameB = Encoding.UTF8.GetBytes("note-a.txt");
+            int offB = 40;
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x00, 4), 11U);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x04, 4), 2U);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x08, 8), 18UL);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x10, 8), 0x123456789ABCDEF0UL);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x18, 2), (ushort)48);
+            BitConverter.TryWriteBytes(dirBuf.AsSpan(offB + 0x1A, 2), (ushort)nameB.Length);
+            Buffer.BlockCopy(nameB, 0, dirBuf, offB + 0x20, nameB.Length);
+
+            int cursor = 0;
+            Assert(BasaltFs.TryDecodeDirEntry(dirBuf, dirBuf.Length, ref cursor, out BasaltDirEntry e0), "TryDecodeDirEntry first entry failed");
+            Assert(e0.Inode == 10U && e0.IsDirectory && !e0.IsFile && e0.NameOffset == 32 && e0.NameLength == 4 && cursor == 40, "First decoded dir entry mismatch");
+            Assert(Encoding.UTF8.GetString(dirBuf, e0.NameOffset, e0.NameLength) == "data", "First entry name mismatch");
+
+            Assert(BasaltFs.TryDecodeDirEntry((ReadOnlySpan<byte>)dirBuf, ref cursor, out BasaltDirEntry e1), "TryDecodeDirEntry second entry failed");
+            Assert(e1.Inode == 11U && e1.IsFile && !e1.IsDirectory && e1.ByteLength == 18UL && e1.ContentHash == 0x123456789ABCDEF0UL && cursor == 88, "Second decoded dir entry mismatch");
+            Assert(Encoding.UTF8.GetString(dirBuf, e1.NameOffset, e1.NameLength) == "note-a.txt", "Second entry name mismatch");
+            Assert(!BasaltFs.TryDecodeDirEntry((ReadOnlySpan<byte>)dirBuf, ref cursor, out _), "Trailing zeroed buffer must terminate dir iteration");
+
+            byte[] badBuf = new byte[40];
+            BitConverter.TryWriteBytes(badBuf.AsSpan(0x00, 4), 12U);
+            BitConverter.TryWriteBytes(badBuf.AsSpan(0x18, 2), (ushort)40);
+            BitConverter.TryWriteBytes(badBuf.AsSpan(0x1A, 2), (ushort)16);
+            int badCursor = 0;
+            Assert(!BasaltFs.TryDecodeDirEntry((ReadOnlySpan<byte>)badBuf, ref badCursor, out _), "Oversized nameLen exceeding recLen must be rejected");
+
+            Assert(BasaltSystemDirectory.ComputePkgListVmoBytes(16) == 4096UL, "16 packages should map 4 KB");
+            Assert(BasaltSystemDirectory.ComputePkgListVmoBytes(33) == 8192UL, "33 packages should map 8 KB");
+            Assert(BasaltSystemDirectory.ComputePkgListVmoBytes(256) == 32768UL, "256 packages should map 32 KB");
+            Assert(BasaltSystemDirectory.ComputePkgListVmoBytes(512) == 32768UL, "Over-max package count must clamp at 32 KB");
+
+            Assert(PackageManifestConfig.ParseAndValidateImageBase("0x7000000000") == 0x7000000000UL, "Valid custom image_base parse failed");
+            bool rejectedUnaligned = false;
+            try
+            {
+                _ = PackageManifestConfig.ParseAndValidateImageBase("0x140000123");
+            }
+            catch (InvalidOperationException)
+            {
+                rejectedUnaligned = true;
+            }
+            Assert(rejectedUnaligned, "Unaligned image_base must be rejected");
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "basalt-sdkcli-prep-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string manifestPath = Path.Combine(tmpDir, "basalt.pkg.json");
+                File.WriteAllText(
+                    manifestPath,
+                    "{\"id\":\"acme.custom\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.CUST\",\"project\":\"Custom.csproj\",\"output_exe\":\"CUSTOM.EXE\",\"image_base\":\"0x7000000000\",\"extra_asm_x64\":[\"trap_x64.S\"],\"extra_asm_arm64\":[\"trap_arm64.S\"],\"capabilities\":[\"storage.app\"]}");
+                PackageManifestConfig parsedCfg = PackageManifestConfig.Load(manifestPath);
+                Assert(parsedCfg.ImageBase == "0x7000000000" && parsedCfg.ExtraAsmX64.Count == 1 && parsedCfg.ExtraAsmArm64.Count == 1, "Custom link fields failed to load");
+
+                File.WriteAllBytes(Path.Combine(tmpDir, "CustomApp.dll"), Array.Empty<byte>());
+                File.WriteAllBytes(Path.Combine(tmpDir, "Basalt.Sdk.dll"), Array.Empty<byte>());
+                File.WriteAllBytes(Path.Combine(tmpDir, "Basalt.Sdk.Abi.dll"), Array.Empty<byte>());
+                File.WriteAllBytes(Path.Combine(tmpDir, "Basalt.ZeroCore.dll"), Array.Empty<byte>());
+                File.WriteAllBytes(Path.Combine(tmpDir, "Basalt.Desktop.Sdk.dll"), Array.Empty<byte>());
+                File.WriteAllBytes(Path.Combine(tmpDir, "Acme.Shared.dll"), Array.Empty<byte>());
+                var libs = NativeSipBuilder.CollectZeroGcLibraryDlls(tmpDir, "CustomApp.dll", "/sdk/Basalt.Sdk.Abi.dll", "/sdk/Basalt.Sdk.dll");
+                Assert(libs.Count == 4, "CollectZeroGcLibraryDlls must include core SDK plus 2 extra referenced libraries");
+                Assert(Path.GetFileName(libs[2]) == "Acme.Shared.dll" && Path.GetFileName(libs[3]) == "Basalt.Desktop.Sdk.dll", "CollectZeroGcLibraryDlls must preserve deterministic sorted order");
+            }
+            finally
+            {
+                try
+                {
+                    Directory.Delete(tmpDir, recursive: true);
+                }
+                catch
+                {
+                }
+            }
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>

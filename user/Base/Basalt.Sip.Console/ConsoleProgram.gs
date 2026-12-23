@@ -1,7 +1,7 @@
 package Basalt.Sip.Console
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
-import Basalt.Sip.Shell
 import System.Runtime.InteropServices
 
 /// Ring-3 G# Shippable Base text console rendering directly to UEFI GOP (when present) or running headlessly without a window compositor.

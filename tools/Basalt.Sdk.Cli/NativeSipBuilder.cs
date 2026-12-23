@@ -66,20 +66,21 @@ namespace Basalt.Sdk.Cli
                 }
             }
 
-            List<(string projRel, string exeName)> targets = new List<(string, string)>();
+            List<(string projRel, string exeName, string imageBase, List<string> asmX64, List<string> asmArm64)> targets =
+                new List<(string, string, string, List<string>, List<string>)>();
             if (cfg.Kind == "bundle")
             {
                 foreach (PackageComponentConfig comp in cfg.Components)
                 {
-                    targets.Add((comp.Project, comp.OutputExe));
+                    targets.Add((comp.Project, comp.OutputExe, comp.ImageBase, comp.ExtraAsmX64, comp.ExtraAsmArm64));
                 }
             }
             else
             {
-                targets.Add((cfg.Project, cfg.OutputExe));
+                targets.Add((cfg.Project, cfg.OutputExe, cfg.ImageBase, cfg.ExtraAsmX64, cfg.ExtraAsmArm64));
             }
 
-            foreach ((string projRel, string exeName) in targets)
+            foreach ((string projRel, string exeName, string imageBase, List<string> asmX64, List<string> asmArm64) in targets)
             {
                 string projPath = Path.GetFullPath(Path.Combine(projectDir, projRel));
                 if (!File.Exists(projPath))
@@ -90,13 +91,17 @@ namespace Basalt.Sdk.Cli
 
                 string asmName = ResolveAssemblyName(projPath);
                 string projDir = Path.GetDirectoryName(projPath) ?? projectDir;
-                string dllPath = Path.Combine(projDir, "bin", "Release", "net11.0", asmName + ".dll");
+                string appBinDir = Path.Combine(projDir, "bin", "Release", "net11.0");
+                string dllPath = Path.Combine(appBinDir, asmName + ".dll");
                 if (!File.Exists(dllPath))
                 {
                     throw new FileNotFoundException($"Compiled assembly not found: {dllPath}");
                 }
 
-                List<string> extraDlls = new List<string> { sdkAbiDll, sdkDll };
+                List<string> extraDlls = isFullBcl
+                    ? new List<string> { sdkAbiDll, sdkDll }
+                    : CollectZeroGcLibraryDlls(appBinDir, asmName + ".dll", sdkAbiDll, sdkDll);
+                string linkBase = string.IsNullOrWhiteSpace(imageBase) ? PackageManifestConfig.DefaultImageBase : imageBase;
 
                 if (buildX64)
                 {
@@ -104,9 +109,10 @@ namespace Basalt.Sdk.Cli
                     Directory.CreateDirectory(outX64Dir);
                     string outObj = Path.Combine(objDir, asmName + ".x64.obj");
                     string outExe = Path.Combine(outX64Dir, exeName);
+                    string[] extraObjs = AssembleExtraObjects(projectDir, asmX64, isArm64: false, objDir, asmName);
                     if (isFullBcl)
                     {
-                        CompileAndLinkFullBcl(ilcPath, isArm64: false, dllPath, extraDlls, sipHeapDll, outObj, palX64Objs, outExe, projectDir);
+                        CompileAndLinkFullBcl(ilcPath, isArm64: false, dllPath, extraDlls, sipHeapDll, outObj, palX64Objs, extraObjs, linkBase, outExe, projectDir);
                     }
                     else
                     {
@@ -122,6 +128,8 @@ namespace Basalt.Sdk.Cli
                             sysInteropDll,
                             outObj,
                             sipAbiX64Obj,
+                            extraObjs,
+                            linkBase,
                             outExe,
                             projectDir);
                     }
@@ -133,9 +141,10 @@ namespace Basalt.Sdk.Cli
                     Directory.CreateDirectory(outArm64Dir);
                     string outObj = Path.Combine(objDir, asmName + ".arm64.obj");
                     string outExe = Path.Combine(outArm64Dir, exeName);
+                    string[] extraObjs = AssembleExtraObjects(projectDir, asmArm64, isArm64: true, objDir, asmName);
                     if (isFullBcl)
                     {
-                        CompileAndLinkFullBcl(ilcPath, isArm64: true, dllPath, extraDlls, sipHeapDll, outObj, palArm64Objs, outExe, projectDir);
+                        CompileAndLinkFullBcl(ilcPath, isArm64: true, dllPath, extraDlls, sipHeapDll, outObj, palArm64Objs, extraObjs, linkBase, outExe, projectDir);
                     }
                     else
                     {
@@ -151,11 +160,89 @@ namespace Basalt.Sdk.Cli
                             sysInteropDll,
                             outObj,
                             sipAbiArm64Obj,
+                            extraObjs,
+                            linkBase,
                             outExe,
                             projectDir);
                     }
                 }
             }
+        }
+
+        /// <summary>Collects the core SDK DLLs plus any extra project-referenced library DLLs emitted into <paramref name="appBinDir"/> for `zero-gc` NativeAOT compilation.</summary>
+        /// <param name="appBinDir">Component `bin/Release/net11.0` output directory.</param>
+        /// <param name="primaryAssemblyFileName">Primary compiled assembly filename (excluded from extra list).</param>
+        /// <param name="sdkAbiDll">Path to `Basalt.Sdk.Abi.dll`.</param>
+        /// <param name="sdkDll">Path to `Basalt.Sdk.dll`.</param>
+        /// <returns>Deterministic ordered list of managed library DLLs passed to `ilc`.</returns>
+        internal static List<string> CollectZeroGcLibraryDlls(
+            string appBinDir,
+            string primaryAssemblyFileName,
+            string sdkAbiDll,
+            string sdkDll)
+        {
+            List<string> result = new List<string> { sdkAbiDll, sdkDll };
+            if (string.IsNullOrEmpty(appBinDir) || !Directory.Exists(appBinDir))
+            {
+                return result;
+            }
+            HashSet<string> reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                primaryAssemblyFileName,
+                "Basalt.ZeroCore.dll",
+                "System.Runtime.dll",
+                "System.Runtime.InteropServices.dll",
+                "Basalt.Sip.Heap.dll",
+                "Basalt.Sip.Runtime.dll",
+                "Basalt.Sdk.Abi.dll",
+                "Basalt.Sdk.dll"
+            };
+            string[] candidates = Directory.GetFiles(appBinDir, "*.dll");
+            Array.Sort(candidates, StringComparer.Ordinal);
+            foreach (string dll in candidates)
+            {
+                string fileName = Path.GetFileName(dll);
+                if (reserved.Add(fileName))
+                {
+                    result.Add(dll);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Assembles optional package-specific `.S` sources for <paramref name="isArm64"/> with `clang -Werror`.</summary>
+        /// <param name="projectDir">Package root directory containing `basalt.pkg.json`.</param>
+        /// <param name="asmRelPaths">Relative paths to `.S` files declared in `extra_asm_x64` or `extra_asm_arm64`.</param>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="objDir">Intermediate object output directory.</param>
+        /// <param name="asmPrefix">Component assembly prefix for unique object filenames.</param>
+        /// <returns>Array of compiled COFF object paths.</returns>
+        private static string[] AssembleExtraObjects(
+            string projectDir,
+            List<string> asmRelPaths,
+            bool isArm64,
+            string objDir,
+            string asmPrefix)
+        {
+            if (asmRelPaths == null || asmRelPaths.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+            string archDir = isArm64 ? "arm64" : "x64";
+            string targetTriple = isArm64 ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+            string[] outObjs = new string[asmRelPaths.Count];
+            for (int i = 0; i < asmRelPaths.Count; i++)
+            {
+                string asmFull = Path.GetFullPath(Path.Combine(projectDir, asmRelPaths[i]));
+                if (!File.Exists(asmFull))
+                {
+                    throw new FileNotFoundException($"Missing extra assembly source: {asmFull}");
+                }
+                string outObj = Path.Combine(objDir, $"{asmPrefix}.extra{i}.{archDir}.obj");
+                RunProcess("clang", ["--target=" + targetTriple, "-Werror", "-x", "assembler", "-c", asmFull, "-o", outObj], projectDir);
+                outObjs[i] = outObj;
+            }
+            return outObjs;
         }
 
         /// <summary>Ensures core `Basalt.ZeroCore`, runtime, and SDK assemblies are built before linking an external package.</summary>
@@ -201,6 +288,8 @@ namespace Basalt.Sdk.Cli
         /// <param name="sysInteropDll">Path to `System.Runtime.InteropServices.dll` facade.</param>
         /// <param name="outObj">Destination native object path.</param>
         /// <param name="sipAbiObj">Compiled `sip_abi` trampoline object path.</param>
+        /// <param name="extraObjs">Optional extra assembled COFF object paths.</param>
+        /// <param name="imageBase">Hex PE32+ link base address passed to `/base:`.</param>
         /// <param name="outExe">Destination PE32+ executable path.</param>
         /// <param name="workDir">Working directory for spawned tools.</param>
         private static void CompileAndLinkZeroGc(
@@ -215,6 +304,8 @@ namespace Basalt.Sdk.Cli
             string sysInteropDll,
             string outObj,
             string sipAbiObj,
+            string[] extraObjs,
+            string imageBase,
             string outExe,
             string workDir)
         {
@@ -247,19 +338,26 @@ namespace Basalt.Sdk.Cli
             ]);
             RunProcess(ilcPath, ilcArgs.ToArray(), workDir);
 
-            string[] linkArgs =
-            [
+            List<string> linkArgs = new List<string>
+            {
                 outObj,
-                sipAbiObj,
+                sipAbiObj
+            };
+            if (extraObjs != null && extraObjs.Length > 0)
+            {
+                linkArgs.AddRange(extraObjs);
+            }
+            linkArgs.AddRange(
+            [
                 "/out:" + outExe,
                 "/subsystem:efi_application",
                 "/entry:SipStart",
                 "/nodefaultlib",
-                "/base:0x140000000",
+                "/base:" + imageBase,
                 "/Brepro",
                 "/WX"
-            ];
-            RunProcess("lld-link", linkArgs, workDir);
+            ]);
+            RunProcess("lld-link", linkArgs.ToArray(), workDir);
         }
 
         /// <summary>Compiles the Ring-3 Full-BCL PAL assembly and C11 sources for <paramref name="isArm64"/> with `-Wall -Wextra -Werror`.</summary>
@@ -300,6 +398,8 @@ namespace Basalt.Sdk.Cli
         /// <param name="sipHeapDll">Path to `Basalt.Sip.Heap.dll`.</param>
         /// <param name="outObj">Destination native object path.</param>
         /// <param name="palObjs">Compiled Basalt PAL object paths.</param>
+        /// <param name="extraObjs">Optional extra assembled COFF object paths.</param>
+        /// <param name="imageBase">Hex PE32+ link base address passed to `/base:`.</param>
         /// <param name="outExe">Destination PE32+ executable path.</param>
         /// <param name="workDir">Working directory for spawned tools.</param>
         private static void CompileAndLinkFullBcl(
@@ -310,6 +410,8 @@ namespace Basalt.Sdk.Cli
             string sipHeapDll,
             string outObj,
             string[] palObjs,
+            string[] extraObjs,
+            string imageBase,
             string outExe,
             string workDir)
         {
@@ -326,7 +428,9 @@ namespace Basalt.Sdk.Cli
             };
 
             string appBinDir = Path.GetDirectoryName(appDll) ?? workDir;
-            foreach (string dll in Directory.GetFiles(appBinDir, "*.dll"))
+            string[] appBinDlls = Directory.GetFiles(appBinDir, "*.dll");
+            Array.Sort(appBinDlls, StringComparer.Ordinal);
+            foreach (string dll in appBinDlls)
             {
                 string fileName = Path.GetFileName(dll);
                 if (seenNames.Add(fileName))
@@ -417,6 +521,10 @@ namespace Basalt.Sdk.Cli
                 outObj
             };
             linkArgs.AddRange(palObjs);
+            if (extraObjs != null && extraObjs.Length > 0)
+            {
+                linkArgs.AddRange(extraObjs);
+            }
             linkArgs.AddRange(
             [
                 Path.Combine(natDir, "bootstrapper.obj"),
@@ -429,7 +537,7 @@ namespace Basalt.Sdk.Cli
                 "/subsystem:efi_application",
                 "/entry:PalStart",
                 "/nodefaultlib",
-                "/base:0x140000000",
+                "/base:" + imageBase,
                 "/Brepro",
                 "/WX"
             ]);

@@ -1,4 +1,4 @@
-package Basalt.Sip.Shell
+package Basalt.ConsoleCore
 
 /// Parsed single command stage representing `<noun> <verb> [target] [key:value ...]` or one pipe stage after `|`.
 public class ParsedCommandStage {

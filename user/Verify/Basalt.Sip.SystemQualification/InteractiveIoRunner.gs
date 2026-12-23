@@ -1,7 +1,7 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
-import Basalt.Sip.Shell
 
 /// Exercises live Ring-3 USB 3.0 xHCI HID input (HID.IN) and VirtIO-Net IPv4/ARP/ICMP/UDP/TCP networking (NET.IP).
 public shared class InteractiveIoRunner {

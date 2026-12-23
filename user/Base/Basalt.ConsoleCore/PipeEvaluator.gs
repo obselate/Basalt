@@ -1,4 +1,4 @@
-package Basalt.Sip.Shell
+package Basalt.ConsoleCore
 
 /// Evaluates the four universal structured Table pipe verbs (`where`, `sort`, `select`, `take`) over a <see cref="ConsoleTable"/>.
 public shared class PipeEvaluator {

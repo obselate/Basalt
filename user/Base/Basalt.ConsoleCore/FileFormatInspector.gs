@@ -1,4 +1,4 @@
-package Basalt.Sip.Shell
+package Basalt.ConsoleCore
 
 import Basalt.Sip.Common
 

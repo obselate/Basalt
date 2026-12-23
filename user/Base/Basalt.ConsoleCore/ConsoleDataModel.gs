@@ -1,4 +1,4 @@
-package Basalt.Sip.Shell
+package Basalt.ConsoleCore
 
 /// Zero-allocation ASCII byte-buffer formatting, comparison, and numeric parsing helpers for the interactive console.
 public shared class TextBuf {

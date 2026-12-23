@@ -237,6 +237,26 @@ namespace Basalt.Sdk
     /// <summary>Capability-gated `SUP.DIR` client helpers for shell package enumeration, app launch, service telemetry, power control, and UTC clock queries.</summary>
     public static class BasaltSystemDirectory
     {
+        /// <summary>Maximum `DirOpPkgList` output VMO size supported by Supervisor (32 KB = 256 package records).</summary>
+        public const ulong MaxPkgListVmoBytes = 32768UL;
+
+        /// <summary>Computes the page-aligned `DirOpPkgList` output VMO byte length (`4096..32768`) required for <paramref name="destinationCapacity"/> records.</summary>
+        /// <param name="destinationCapacity">Number of <see cref="BasaltPackageSummary"/> slots in the caller's destination array.</param>
+        /// <returns>Page-aligned byte size clamped to `4096..32768`.</returns>
+        public static ulong ComputePkgListVmoBytes(int destinationCapacity)
+        {
+            if (destinationCapacity <= 0)
+            {
+                return 4096UL;
+            }
+            ulong needed = (ulong)destinationCapacity * BasaltPackageSummary.WireRecordBytes;
+            if (needed > MaxPkgListVmoBytes)
+            {
+                return MaxPkgListVmoBytes;
+            }
+            return BasaltVaAllocator.AlignUp(needed, 4096UL);
+        }
+
         /// <summary>Enumerates installed `.bpkg` packages via `DirOpPkgList` (requires `sys.shell`).</summary>
         /// <param name="directory">Connected `SUP.DIR` session.</param>
         /// <param name="destination">Caller-allocated array receiving decoded package records.</param>
@@ -249,19 +269,14 @@ namespace Basalt.Sdk
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong va = BasaltVaAllocator.Allocate(4096UL);
-            if (va == 0UL)
+            ulong vmoBytes = ComputePkgListVmoBytes(destination.Length);
+            if (ScopedTempVmo.CreateAndMap(vmoBytes, out ScopedTempVmo vmo) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(4096UL, va, MapProt.ReadWrite, out VmoBuffer vmo) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, 4096UL);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             try
             {
-                if (vmo.Grant(CapRights.Read | CapRights.Write | CapRights.Map | CapRights.Transfer, out ulong grant) != BasaltStatus.Ok)
+                if (vmo.GrantReadWrite(out ulong grant) != BasaltStatus.Ok)
                 {
                     return SipServiceProtocol.RpcErrDenied;
                 }
@@ -270,26 +285,25 @@ namespace Basalt.Sdk
                     _ = BasaltAbi.CapRevoke(grant, 1UL);
                     return SipServiceProtocol.RpcErrPeerClosed;
                 }
-                RpcReply reply = directory.Call(SipServiceProtocol.DirOpPkgList, 0U, 4096UL);
+                RpcReply reply = directory.Call(SipServiceProtocol.DirOpPkgList, 0U, vmo.ByteLength);
                 if (!reply.IsOk)
                 {
                     return reply.Status;
                 }
                 BasaltAbi.MemoryFence();
-                ulong maxEntries = 4096UL / BasaltPackageSummary.WireRecordBytes;
+                ulong maxEntries = vmo.ByteLength / BasaltPackageSummary.WireRecordBytes;
                 ulong total = reply.Res0 > maxEntries ? maxEntries : reply.Res0;
                 int limit = (int)total < destination.Length ? (int)total : destination.Length;
                 for (int i = 0; i < limit; i++)
                 {
-                    destination[i] = BasaltPackageSummary.ReadFromMemory(va + ((ulong)i * BasaltPackageSummary.WireRecordBytes));
+                    destination[i] = BasaltPackageSummary.ReadFromMemory(vmo.MappedAddress + ((ulong)i * BasaltPackageSummary.WireRecordBytes));
                 }
                 count = limit;
                 return SipServiceProtocol.RpcOk;
             }
             finally
             {
-                vmo.Dispose();
-                BasaltVaAllocator.Release(va, 4096UL);
+                vmo.Release();
             }
         }
 
@@ -305,19 +319,13 @@ namespace Basalt.Sdk
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong va = BasaltVaAllocator.Allocate(4096UL);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(4096UL, out ScopedTempVmo vmo) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(4096UL, va, MapProt.ReadWrite, out VmoBuffer vmo) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, 4096UL);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             try
             {
-                if (vmo.Grant(CapRights.Read | CapRights.Write | CapRights.Map | CapRights.Transfer, out ulong grant) != BasaltStatus.Ok)
+                if (vmo.GrantReadWrite(out ulong grant) != BasaltStatus.Ok)
                 {
                     return SipServiceProtocol.RpcErrDenied;
                 }
@@ -337,15 +345,14 @@ namespace Basalt.Sdk
                 int limit = (int)total < destination.Length ? (int)total : destination.Length;
                 for (int i = 0; i < limit; i++)
                 {
-                    destination[i] = BasaltServiceEntry.ReadFromMemory(va + ((ulong)i * BasaltServiceEntry.WireRecordBytes));
+                    destination[i] = BasaltServiceEntry.ReadFromMemory(vmo.MappedAddress + ((ulong)i * BasaltServiceEntry.WireRecordBytes));
                 }
                 count = limit;
                 return SipServiceProtocol.RpcOk;
             }
             finally
             {
-                vmo.Dispose();
-                BasaltVaAllocator.Release(va, 4096UL);
+                vmo.Release();
             }
         }
 
@@ -400,27 +407,21 @@ namespace Basalt.Sdk
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong va = BasaltVaAllocator.Allocate(KindAppStdio.StdioVmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(KindAppStdio.StdioVmoBytes, out ScopedTempVmo stdioVmo) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(KindAppStdio.StdioVmoBytes, va, MapProt.ReadWrite, out VmoBuffer stdioVmo) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, KindAppStdio.StdioVmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             try
             {
-                BasaltAbi.MemZero(va, KindAppStdio.StdioVmoBytes);
-                BasaltAbi.WriteU64(va + 0x00UL, KindAppStdio.AppStdioMagic);
+                BasaltAbi.MemZero(stdioVmo.MappedAddress, KindAppStdio.StdioVmoBytes);
+                BasaltAbi.WriteU64(stdioVmo.MappedAddress + 0x00UL, KindAppStdio.AppStdioMagic);
                 ulong pathAddr = directory.RingAddress + SipServiceProtocol.RingPathOffset;
                 for (int i = 0; i < packageId.Length; i++)
                 {
                     BasaltAbi.WriteU8(pathAddr + (ulong)i, (byte)packageId[i]);
                 }
                 BasaltAbi.MemoryFence();
-                if (stdioVmo.Grant(CapRights.Read | CapRights.Write | CapRights.Map | CapRights.Transfer, out ulong grant) != BasaltStatus.Ok)
+                if (stdioVmo.GrantReadWrite(out ulong grant) != BasaltStatus.Ok)
                 {
                     return SipServiceProtocol.RpcErrDenied;
                 }
@@ -449,8 +450,7 @@ namespace Basalt.Sdk
             }
             finally
             {
-                stdioVmo.Dispose();
-                BasaltVaAllocator.Release(va, KindAppStdio.StdioVmoBytes);
+                stdioVmo.Release();
             }
         }
 

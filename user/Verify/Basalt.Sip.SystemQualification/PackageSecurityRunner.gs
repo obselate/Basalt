@@ -1,9 +1,9 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
-import Basalt.Sip.Shell
 
 /// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` (`BSLTSIG1`) tamper/magic/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS, capability-diff upgrade gating, publisher key rotation, neutral package bundles, dependencies, detached launches, HID injection, GOP leasing, declarative `file open` QOI resolution, and clean revocation.
 public shared class PackageSecurityRunner {

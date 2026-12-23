@@ -2,19 +2,22 @@ package Basalt.Sip.Supervisor
 
 import Basalt.Sip.Common
 
-/// Supervises up to 16 concurrent detached Ring-3 `KindApp` launches for the graphical desktop shell without blocking Supervisor or sharing foreground scratch VMOs.
+/// Supervises dynamically scaled concurrent detached Ring-3 `KindApp` launches for the graphical desktop shell without blocking Supervisor or sharing foreground scratch VMOs.
 public shared class DetachedAppHost {
-    /// Maximum concurrently running detached `KindApp` slots.
-    public const MaxDetachedApps int32 = 16
+    /// Initial slot capacity for concurrent detached `KindApp` tables before dynamic SipHeap growth.
+    public const InitialDetachedAppCap int32 = 16
 
-    /// Virtual base address for per-slot 4 KB filtered `SUP.DIR` rings (`16 * 4096` bytes).
+    /// Maximum concurrently running detached `KindApp` slots after dynamic SipHeap growth.
+    public const MaxScaledDetachedApps int32 = 256
+
+    /// Virtual base address for per-slot 4 KB filtered `SUP.DIR` rings (`256 * 4096` = 1 MB).
     private const DetachedAppDirRingBase uint64 = 0x0000008024400000UL
 
-    /// Virtual base address for per-slot 8 KB child stdio VMOs (`16 * 8192` bytes).
-    private const DetachedAppStdioBase uint64 = 0x0000008024420000UL
+    /// Virtual base address for per-slot 8 KB child stdio VMOs (`256 * 8192` = 2 MB).
+    private const DetachedAppStdioBase uint64 = 0x0000008024500000UL
 
-    /// Virtual base address for per-slot 4 KB tracked PE section-VMO handle tables (`16 * 4096` bytes).
-    private const DetachedAppTrackedBase uint64 = 0x0000008024460000UL
+    /// Virtual base address for per-slot 4 KB tracked PE section-VMO handle tables (`256 * 4096` = 1 MB).
+    private const DetachedAppTrackedBase uint64 = 0x0000008024700000UL
 
     /// High-order Event Port key prefix identifying detached app `SUP.DIR` endpoints.
     private const DetachedDirPortKeyBase uint64 = 0x0003_0000_0000_0000UL
@@ -30,6 +33,9 @@ public shared class DetachedAppHost {
 
     /// Default hierarchical live thread quota per detached `KindApp` task.
     private const AppMaxThreads uint64 = 16UL
+
+    /// Current allocated slot capacity across all detached `KindApp` tables (grows on SipHeap up to <see cref="MaxScaledDetachedApps"/>).
+    private var _cap int32 = 16
 
     /// Supervisor Event Port endpoint handle used to watch detached app endpoints and thread exits in O(1).
     private var _eventPortEp uint64 = 0UL
@@ -87,7 +93,7 @@ public shared class DetachedAppHost {
             return
         }
         var s int32 = 0
-        while s < MaxDetachedApps {
+        while s < _cap {
             if _active[s] != 0U {
                 if _supDirEp[s] != 0UL {
                     let _ = SipAbi.PortBind(portEp, _supDirEp[s], 0UL, DetachedDirPortKeyBase | uint64(s))
@@ -125,7 +131,7 @@ public shared class DetachedAppHost {
         }
         var slot int32 = -1
         var i int32 = 0
-        while i < MaxDetachedApps {
+        while i < _cap {
             if _active[i] == 0U {
                 slot = i
                 break
@@ -133,7 +139,11 @@ public shared class DetachedAppHost {
             i = i + 1
         }
         if slot < 0 {
-            return SipServiceProtocol.RpcErrNoSpace
+            let oldCap = _cap
+            if !GrowDetachedAppTable() {
+                return SipServiceProtocol.RpcErrNoSpace
+            }
+            slot = oldCap
         }
 
         var exeRoVmo uint64 = 0UL
@@ -396,7 +406,7 @@ public shared class DetachedAppHost {
     public func PollAndReap() bool {
         var didWork = false
         var s int32 = 0
-        while s < MaxDetachedApps {
+        while s < _cap {
             if _active[s] != 0U {
                 let dirRingAddr = DetachedAppDirRingBase + (uint64(s) * 4096UL)
                 if _supDirEp[s] != 0UL {
@@ -436,7 +446,7 @@ public shared class DetachedAppHost {
     public func AppendWaitHandles(waitSetBase uint64, startCount uint64) uint64 {
         var count = startCount
         var s int32 = 0
-        while s < MaxDetachedApps {
+        while s < _cap {
             if _active[s] != 0U {
                 if _supDirEp[s] != 0UL && count < 120UL {
                     SipAbi.WriteU64(waitSetBase + (count * 8UL), _supDirEp[s])
@@ -455,12 +465,47 @@ public shared class DetachedAppHost {
     /// Reaps every running detached `KindApp` slot during Supervisor shutdown.
     public func ShutdownAll() void {
         var s int32 = 0
-        while s < MaxDetachedApps {
+        while s < _cap {
             if _active[s] != 0U {
                 ReapSlot(s)
             }
             s = s + 1
         }
+    }
+
+    /// Doubles the SipHeap-backed detached `KindApp` slot tables up to <see cref="MaxScaledDetachedApps"/>, copying live entries and releasing old arrays.
+    /// @returns True when table capacity increased.
+    private func GrowDetachedAppTable() bool {
+        if _cap >= MaxScaledDetachedApps {
+            return false
+        }
+        let oldCap = _cap
+        let newCap = if (oldCap * 2) > MaxScaledDetachedApps {
+            MaxScaledDetachedApps
+        } else {
+            oldCap * 2
+        }
+        _active = PackageServiceHost.GrowU32Array(_active, oldCap, newCap)
+        _pkgSlot = PackageServiceHost.GrowI32Array(_pkgSlot, oldCap, newCap)
+        _caps = PackageServiceHost.GrowU32Array(_caps, oldCap, newCap)
+        _launchTag = PackageServiceHost.GrowU64Array(_launchTag, oldCap, newCap)
+        _taskCap = PackageServiceHost.GrowU64Array(_taskCap, oldCap, newCap)
+        _threadCap = PackageServiceHost.GrowU64Array(_threadCap, oldCap, newCap)
+        _supBootEp = PackageServiceHost.GrowU64Array(_supBootEp, oldCap, newCap)
+        _bootRingVmo = PackageServiceHost.GrowU64Array(_bootRingVmo, oldCap, newCap)
+        _trackedVmo = PackageServiceHost.GrowU64Array(_trackedVmo, oldCap, newCap)
+        _trackedCount = PackageServiceHost.GrowU64Array(_trackedCount, oldCap, newCap)
+        _dirRingVmo = PackageServiceHost.GrowU64Array(_dirRingVmo, oldCap, newCap)
+        _supDirEp = PackageServiceHost.GrowU64Array(_supDirEp, oldCap, newCap)
+        _stdioVmo = PackageServiceHost.GrowU64Array(_stdioVmo, oldCap, newCap)
+        _scopedAppRingVmo = PackageServiceHost.GrowU64Array(_scopedAppRingVmo, oldCap, newCap)
+        var j = oldCap
+        while j < newCap {
+            _pkgSlot[j] = -1
+            j = j + 1
+        }
+        _cap = newCap
+        return true
     }
 
     /// Unbinds and releases every resource held by detached app slot <paramref name="slot"/>.

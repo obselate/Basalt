@@ -1,8 +1,8 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
-import Basalt.Sip.Shell
 
 /// Base type for typed records and live capability objects flowing through structured verification pipelines.
 public open class ShellObject {

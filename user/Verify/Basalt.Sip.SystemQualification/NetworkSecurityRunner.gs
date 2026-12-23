@@ -1,7 +1,7 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
-import Basalt.Sip.Shell
 
 /// End-to-end Ring-3 qualification runner verifying NET.IP cryptographic self-tests, DHCPv4, DNS A/AAAA/TCP-53/NXDOMAIN, IPv6 ND+ICMPv6, TCP RTO+out-of-order reassembly, TLS 1.3 ChaCha20+AES-128-GCM HTTPS, and all adversarial TLS rejections.
 public shared class NetworkSecurityRunner {

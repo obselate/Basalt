@@ -1,4 +1,4 @@
-package Basalt.Sip.Shell
+package Basalt.ConsoleCore
 
 /// Context-aware four-stage inline ghost-text and Tab completion engine for `<noun> <verb> [target] [key:value]` and pipe verbs.
 public shared class CommandCompleter {

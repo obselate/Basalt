@@ -2021,8 +2021,11 @@ public shared class PackageServiceHost {
     /// @param grantedCaps Static capability bitmask granted to the calling packaged service.
     /// @returns True when the capability bit authorizes the connection.
     private func IsServiceConnectAllowedByCaps(targetTag uint64, grantedCaps uint32) bool {
-        if targetTag == InputNetworkProtocol.ServiceTagNetIp || targetTag == InputNetworkProtocol.ServiceTagSvcWifi {
+        if targetTag == InputNetworkProtocol.ServiceTagNetIp {
             return (grantedCaps & BpkgProtocol.CapNetClient) != 0U
+        }
+        if targetTag == InputNetworkProtocol.ServiceTagSvcWifi {
+            return (grantedCaps & BpkgProtocol.CapSysShell) != 0U
         }
         if targetTag == ServiceTags.UiComp || targetTag == ServiceTags.UiShell {
             return (grantedCaps & BpkgProtocol.CapUiWindow) != 0U
@@ -5926,7 +5929,7 @@ public shared class PackageServiceHost {
     /// @param oldLen Number of elements to copy.
     /// @param newLen New element count.
     /// @returns Newly allocated SipHeap array.
-    private func GrowI32Array(oldArr[]int32, oldLen int32, newLen int32)[]int32 {
+    public func GrowI32Array(oldArr[]int32, oldLen int32, newLen int32)[]int32 {
         let next = [newLen]int32{}
         var i int32 = 0
         while i < oldLen {
@@ -5942,7 +5945,7 @@ public shared class PackageServiceHost {
     /// @param oldLen Number of elements to copy.
     /// @param newLen New element count.
     /// @returns Newly allocated SipHeap array.
-    private func GrowU32Array(oldArr[]uint32, oldLen int32, newLen int32)[]uint32 {
+    public func GrowU32Array(oldArr[]uint32, oldLen int32, newLen int32)[]uint32 {
         let next = [newLen]uint32{}
         var i int32 = 0
         while i < oldLen {
@@ -5958,7 +5961,7 @@ public shared class PackageServiceHost {
     /// @param oldLen Number of elements to copy.
     /// @param newLen New element count.
     /// @returns Newly allocated SipHeap array.
-    private func GrowU64Array(oldArr[]uint64, oldLen int32, newLen int32)[]uint64 {
+    public func GrowU64Array(oldArr[]uint64, oldLen int32, newLen int32)[]uint64 {
         let next = [newLen]uint64{}
         var i int32 = 0
         while i < oldLen {

@@ -1,7 +1,7 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
-import Basalt.Sip.Shell
 
 /// Exercises scaled BasaltFS (>64 inodes and 256 KB multi-page NVMe PRP-list DMA cold remount) with clean teardown.
 public shared class StorageScaleRunner {

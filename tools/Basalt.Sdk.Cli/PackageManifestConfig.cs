@@ -27,6 +27,15 @@ namespace Basalt.Sdk.Cli
         /// <summary>Static package capabilities requested exclusively by this component.</summary>
         internal List<string> Capabilities { get; } = new List<string>();
 
+        /// <summary>Optional hex image base passed to `lld-link /base:` (defaults to <see cref="PackageManifestConfig.DefaultImageBase"/>).</summary>
+        internal string ImageBase { get; set; } = PackageManifestConfig.DefaultImageBase;
+
+        /// <summary>Optional relative x86_64 assembly files (`.S`) assembled and linked into this component.</summary>
+        internal List<string> ExtraAsmX64 { get; } = new List<string>();
+
+        /// <summary>Optional relative ARM64 assembly files (`.S`) assembled and linked into this component.</summary>
+        internal List<string> ExtraAsmArm64 { get; } = new List<string>();
+
         /// <summary>Initializes an empty component configuration.</summary>
         internal PackageComponentConfig()
         {
@@ -36,6 +45,9 @@ namespace Basalt.Sdk.Cli
     /// <summary>Declarative package descriptor loaded from `basalt.pkg.json` supporting single packages, multi-component bundles, `requires[]`, and execution profiles.</summary>
     internal sealed class PackageManifestConfig
     {
+        /// <summary>Default Ring-3 PE32+ link base address (`0x140000000`).</summary>
+        internal const string DefaultImageBase = "0x140000000";
+
         /// <summary>Normalized `&lt;publisher&gt;.&lt;name&gt;` package identifier.</summary>
         internal string Id { get; set; } = string.Empty;
 
@@ -72,6 +84,15 @@ namespace Basalt.Sdk.Cli
         /// <summary>Optional isolated components for `bundle` packages (`components[]`).</summary>
         internal List<PackageComponentConfig> Components { get; } = new List<PackageComponentConfig>();
 
+        /// <summary>Optional hex image base passed to `lld-link /base:` for single-component packages (defaults to <see cref="DefaultImageBase"/>).</summary>
+        internal string ImageBase { get; set; } = DefaultImageBase;
+
+        /// <summary>Optional relative x86_64 assembly files (`.S`) assembled and linked into a single-component package.</summary>
+        internal List<string> ExtraAsmX64 { get; } = new List<string>();
+
+        /// <summary>Optional relative ARM64 assembly files (`.S`) assembled and linked into a single-component package.</summary>
+        internal List<string> ExtraAsmArm64 { get; } = new List<string>();
+
         /// <summary>Initializes an empty package manifest configuration.</summary>
         internal PackageManifestConfig()
         {
@@ -103,12 +124,15 @@ namespace Basalt.Sdk.Cli
                 ServiceTag = ReadString(root, "service_tag", required: false),
                 AutoStart = ReadBool(root, "auto_start", defaultValue: false),
                 Project = ReadString(root, "project", required: false),
-                OutputExe = ReadString(root, "output_exe", required: false, defaultValue: "APP.EXE")
+                OutputExe = ReadString(root, "output_exe", required: false, defaultValue: "APP.EXE"),
+                ImageBase = ReadString(root, "image_base", required: false, defaultValue: DefaultImageBase)
             };
 
             ReadStringArray(root, "capabilities", cfg.Capabilities);
             ReadStringArray(root, "requires", cfg.Requires);
             ReadStringArray(root, "assets", cfg.Assets);
+            ReadStringArray(root, "extra_asm_x64", cfg.ExtraAsmX64);
+            ReadStringArray(root, "extra_asm_arm64", cfg.ExtraAsmArm64);
 
             if (root.TryGetProperty("components", out JsonElement compsEl) && compsEl.ValueKind == JsonValueKind.Array)
             {
@@ -124,9 +148,12 @@ namespace Basalt.Sdk.Cli
                         ServiceTag = ReadString(item, "service_tag", required: false),
                         AutoStart = ReadBool(item, "auto_start", defaultValue: true),
                         Project = ReadString(item, "project", required: true),
-                        OutputExe = ReadString(item, "output_exe", required: true)
+                        OutputExe = ReadString(item, "output_exe", required: true),
+                        ImageBase = ReadString(item, "image_base", required: false, defaultValue: DefaultImageBase)
                     };
                     ReadStringArray(item, "capabilities", comp.Capabilities);
+                    ReadStringArray(item, "extra_asm_x64", comp.ExtraAsmX64);
+                    ReadStringArray(item, "extra_asm_arm64", comp.ExtraAsmArm64);
                     cfg.Components.Add(comp);
                 }
             }
@@ -171,6 +198,7 @@ namespace Basalt.Sdk.Cli
                     {
                         throw new InvalidOperationException($"Bundle service component requires 1..8 char service_tag");
                     }
+                    _ = ParseAndValidateImageBase(comp.ImageBase);
                 }
             }
             else
@@ -183,7 +211,26 @@ namespace Basalt.Sdk.Cli
                 {
                     throw new InvalidOperationException("Service packages require 1..8 char 'service_tag'");
                 }
+                _ = ParseAndValidateImageBase(ImageBase);
             }
+        }
+
+        /// <summary>Parses and validates a page-aligned lower-half canonical hex `image_base` string.</summary>
+        /// <param name="imageBase">Hex address string prefixed with `0x`.</param>
+        /// <returns>Parsed 64-bit base address.</returns>
+        internal static ulong ParseAndValidateImageBase(string imageBase)
+        {
+            if (string.IsNullOrWhiteSpace(imageBase) ||
+                (!imageBase.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) ||
+                !ulong.TryParse(imageBase.Substring(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out ulong value))
+            {
+                throw new InvalidOperationException($"Invalid image_base '{imageBase}' (expected 0x-prefixed hex address)");
+            }
+            if (value < 0x10000UL || value >= 0x0000800000000000UL || (value & 0xFFFUL) != 0UL)
+            {
+                throw new InvalidOperationException($"image_base '{imageBase}' must be a page-aligned canonical lower-half Ring-3 address");
+            }
+            return value;
         }
 
         /// <summary>Serializes this configuration into a strict `.bpkg` `manifest.json` UTF-8 byte array.</summary>

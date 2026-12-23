@@ -1,8 +1,8 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
-import Basalt.Sip.Shell
 import System.Runtime.InteropServices
 
 /// Ring-3 G# system qualification driver launched by Supervisor as `CONSOLE.EXE` to verify Base OS runtime, GOP, storage, BasaltFS, USB HID, networking, packages, and installer invariants.

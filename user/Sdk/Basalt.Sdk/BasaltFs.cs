@@ -44,6 +44,54 @@ namespace Basalt.Sdk
         public bool IsDirectory => Kind == 1U;
     }
 
+    /// <summary>Decoded directory entry returned from an `FsOpListDirUtf8` packed listing buffer.</summary>
+    public readonly struct BasaltDirEntry
+    {
+        /// <summary>Fixed byte size of the header preceding the UTF-8 filename inside one `FsOpListDirUtf8` record.</summary>
+        public const int WireHeaderBytes = 32;
+
+        /// <summary>Directory or file inode identifier.</summary>
+        public readonly uint Inode;
+
+        /// <summary>Entry kind (`1` = directory, `2` = regular file).</summary>
+        public readonly uint Kind;
+
+        /// <summary>Regular file byte length, or 0 for directories.</summary>
+        public readonly ulong ByteLength;
+
+        /// <summary>64-bit content hash for regular files, or 0 for directories.</summary>
+        public readonly ulong ContentHash;
+
+        /// <summary>Zero-based byte offset of the UTF-8 filename inside the caller's listing buffer.</summary>
+        public readonly int NameOffset;
+
+        /// <summary>UTF-8 filename length in bytes.</summary>
+        public readonly int NameLength;
+
+        /// <summary>Initializes a decoded `FsOpListDirUtf8` directory entry.</summary>
+        /// <param name="inode">Inode identifier.</param>
+        /// <param name="kind">Entry kind (`1` = directory, `2` = regular file).</param>
+        /// <param name="byteLength">File byte length, or 0 for directories.</param>
+        /// <param name="contentHash">64-bit content hash for regular files, or 0.</param>
+        /// <param name="nameOffset">Byte offset of the UTF-8 name inside the listing buffer.</param>
+        /// <param name="nameLength">UTF-8 name length in bytes.</param>
+        public BasaltDirEntry(uint inode, uint kind, ulong byteLength, ulong contentHash, int nameOffset, int nameLength)
+        {
+            Inode = inode;
+            Kind = kind;
+            ByteLength = byteLength;
+            ContentHash = contentHash;
+            NameOffset = nameOffset;
+            NameLength = nameLength;
+        }
+
+        /// <summary>Gets a value indicating whether this entry is a directory.</summary>
+        public bool IsDirectory => Kind == 1U;
+
+        /// <summary>Gets a value indicating whether this entry is a regular file.</summary>
+        public bool IsFile => Kind == 2U;
+    }
+
     /// <summary>Streaming read cursor over an open regular file inode using zero-copy `FsOpReadRange` transfers.</summary>
     public sealed class BasaltFsReadStream : IDisposable
     {
@@ -101,15 +149,8 @@ namespace Basalt.Sdk
             {
                 reqBytes = 4194304UL;
             }
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(reqBytes, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap(reqBytes, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -118,8 +159,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(SipServiceProtocol.FsOpReadRange, 0U, _inode, _offset, reqBytes);
@@ -134,8 +174,7 @@ namespace Basalt.Sdk
                 _offset += (ulong)got;
                 bytesRead = got;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -187,32 +226,22 @@ namespace Basalt.Sdk
                 {
                     chunk = 4194304;
                 }
-                ulong vmoBytes = BasaltVaAllocator.AlignUp((ulong)chunk, 4096UL);
-                ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-                if (va == 0UL)
+                if (ScopedTempVmo.CreateAndMap((ulong)chunk, out ScopedTempVmo buf) != BasaltStatus.Ok)
                 {
-                    return SipServiceProtocol.RpcErrNoSpace;
-                }
-                if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-                {
-                    BasaltVaAllocator.Release(va, vmoBytes);
                     return SipServiceProtocol.RpcErrNoSpace;
                 }
                 _ = buf.Write(0UL, data.Slice(pos, chunk));
-                BasaltAbi.MemoryFence();
                 if (buf.GrantReadOnly(out ulong roGrant) != BasaltStatus.Ok || !_session.SendHandle(roGrant))
                 {
                     if (roGrant != 0UL)
                     {
                         _ = BasaltAbi.CapRevoke(roGrant, 1UL);
                     }
-                    buf.Dispose();
-                    BasaltVaAllocator.Release(va, vmoBytes);
+                    buf.Release();
                     return SipServiceProtocol.RpcErrIo;
                 }
                 RpcReply reply = _session.Call(SipServiceProtocol.FsOpWriteStreamChunk, 0U, _streamId, (ulong)chunk);
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 if (!reply.IsOk)
                 {
                     return reply.Status;
@@ -408,14 +437,12 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrNoSpace;
             }
 
-            BasaltFsReadStream stream = new BasaltFsReadStream(_session, st.Inode, st.Length);
             int total = 0;
             while (total < (int)st.Length)
             {
-                int rSt = stream.Read(destination.Slice(total, (int)st.Length - total), out int got);
+                int rSt = ReadRangeChunk(_session, st.Inode, (ulong)total, destination.Slice(total, (int)st.Length - total), out int got);
                 if (rSt != SipServiceProtocol.RpcOk)
                 {
-                    stream.Dispose();
                     return rSt;
                 }
                 if (got == 0)
@@ -424,9 +451,51 @@ namespace Basalt.Sdk
                 }
                 total += got;
             }
-            stream.Dispose();
             bytesRead = total;
             return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Executes one zero-allocation `FsOpReadRange` transfer for <paramref name="inode"/> at <paramref name="offset"/>.</summary>
+        /// <param name="session">Connected `FS.ROOT` session.</param>
+        /// <param name="inode">Regular file inode identifier.</param>
+        /// <param name="offset">Starting byte offset inside the file.</param>
+        /// <param name="destination">Target mutable byte span.</param>
+        /// <param name="bytesRead">Receives exact bytes copied.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        private static int ReadRangeChunk(ServiceSession session, uint inode, ulong offset, Span<byte> destination, out int bytesRead)
+        {
+            bytesRead = 0;
+            if (destination.Length == 0)
+            {
+                return SipServiceProtocol.RpcOk;
+            }
+            ulong reqBytes = (ulong)destination.Length > 4194304UL ? 4194304UL : (ulong)destination.Length;
+            if (ScopedTempVmo.CreateAndMap(reqBytes, out ScopedTempVmo buf) != BasaltStatus.Ok)
+            {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !session.SendHandle(rwGrant))
+            {
+                if (rwGrant != 0UL)
+                {
+                    _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
+                }
+                buf.Release();
+                return SipServiceProtocol.RpcErrIo;
+            }
+            RpcReply reply = session.Call(SipServiceProtocol.FsOpReadRange, 0U, inode, offset, reqBytes);
+            if (reply.IsOk)
+            {
+                int got = (int)reply.Res0;
+                if (got > destination.Length)
+                {
+                    got = destination.Length;
+                }
+                _ = buf.Read(0UL, destination.Slice(0, got));
+                bytesRead = got;
+            }
+            buf.Release();
+            return reply.Status;
         }
 
         /// <summary>Reads the complete regular file at <paramref name="path"/> into <paramref name="destination"/> for ZeroCore G# and C# callers.</summary>
@@ -567,21 +636,14 @@ namespace Basalt.Sdk
                 return cSt;
             }
 
-            ulong vmoBytes = BasaltVaAllocator.AlignUp(data.Length == 0 ? 4096UL : (ulong)data.Length, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            ulong vmoBytes = data.Length == 0 ? 4096UL : (ulong)data.Length;
+            if (ScopedTempVmo.CreateAndMap(vmoBytes, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (data.Length > 0)
             {
                 _ = buf.Write(0UL, data);
-                BasaltAbi.MemoryFence();
             }
             if (buf.GrantReadOnly(out ulong roGrant) != BasaltStatus.Ok ||
                 !_session.WritePath(fileName, out int utf8Len) ||
@@ -591,8 +653,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(roGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -604,8 +665,7 @@ namespace Basalt.Sdk
                 0UL,
                 SipServiceProtocol.RingPathOffset,
                 (ulong)utf8Len);
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -657,15 +717,8 @@ namespace Basalt.Sdk
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong vmoBytes = BasaltVaAllocator.AlignUp((ulong)outputBuffer.Length, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap((ulong)outputBuffer.Length, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -674,8 +727,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -690,8 +742,7 @@ namespace Basalt.Sdk
                 entryCount = (uint)reply.Res0;
                 nextCursor = reply.Res1;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
 
@@ -715,15 +766,8 @@ namespace Basalt.Sdk
             {
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            ulong vmoBytes = BasaltVaAllocator.AlignUp((ulong)outputBuffer.Length, 4096UL);
-            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
-            if (va == 0UL)
+            if (ScopedTempVmo.CreateAndMap((ulong)outputBuffer.Length, out ScopedTempVmo buf) != BasaltStatus.Ok)
             {
-                return SipServiceProtocol.RpcErrNoSpace;
-            }
-            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
-            {
-                BasaltVaAllocator.Release(va, vmoBytes);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
@@ -732,8 +776,7 @@ namespace Basalt.Sdk
                 {
                     _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
                 }
-                buf.Dispose();
-                BasaltVaAllocator.Release(va, vmoBytes);
+                buf.Release();
                 return SipServiceProtocol.RpcErrIo;
             }
             RpcReply reply = _session.Call(
@@ -752,10 +795,86 @@ namespace Basalt.Sdk
                 entryCount = (uint)reply.Res0;
                 nextCursor = reply.Res1;
             }
-            buf.Dispose();
-            BasaltVaAllocator.Release(va, vmoBytes);
+            buf.Release();
             return reply.Status;
         }
+
+        /// <summary>Decodes one variable-length `FsOpListDirUtf8` record from <paramref name="buffer"/> at <paramref name="offset"/> and advances <paramref name="offset"/>.</summary>
+        /// <param name="buffer">Packed `FsOpListDirUtf8` output buffer returned by <see cref="ListDirRaw(uint, ulong, Span{byte}, out uint, out ulong)"/>.</param>
+        /// <param name="offset">In/out byte cursor inside <paramref name="buffer"/> (advanced by record length on success).</param>
+        /// <param name="entry">Receives the decoded <see cref="BasaltDirEntry"/> on success.</param>
+        /// <returns>True when a valid entry was decoded, or false at end-of-records or on malformed input.</returns>
+        public static bool TryDecodeDirEntry(ReadOnlySpan<byte> buffer, ref int offset, out BasaltDirEntry entry)
+        {
+            entry = default;
+            if (offset < 0 || offset > buffer.Length || (buffer.Length - offset) < BasaltDirEntry.WireHeaderBytes)
+            {
+                return false;
+            }
+            int off = offset;
+            uint inode = ReadU32Le(buffer, off + 0x00);
+            uint kind = ReadU32Le(buffer, off + 0x04);
+            ulong byteLen = ReadU64Le(buffer, off + 0x08);
+            ulong hash64 = ReadU64Le(buffer, off + 0x10);
+            int recLen = ReadU16Le(buffer, off + 0x18);
+            int nameLen = ReadU16Le(buffer, off + 0x1A);
+            if (inode == 0U ||
+                recLen < BasaltDirEntry.WireHeaderBytes ||
+                (recLen & 7) != 0 ||
+                recLen > (buffer.Length - off) ||
+                nameLen <= 0 ||
+                nameLen > (recLen - BasaltDirEntry.WireHeaderBytes))
+            {
+                return false;
+            }
+            entry = new BasaltDirEntry(inode, kind, byteLen, hash64, off + BasaltDirEntry.WireHeaderBytes, nameLen);
+            offset = off + recLen;
+            return true;
+        }
+
+        /// <summary>Decodes one variable-length `FsOpListDirUtf8` record from a managed byte array without requiring `System.Span`.</summary>
+        /// <param name="buffer">Packed `FsOpListDirUtf8` output array.</param>
+        /// <param name="validBytes">Number of valid leading bytes in <paramref name="buffer"/>.</param>
+        /// <param name="offset">In/out byte cursor inside <paramref name="buffer"/> (advanced by record length on success).</param>
+        /// <param name="entry">Receives the decoded <see cref="BasaltDirEntry"/> on success.</param>
+        /// <returns>True when a valid entry was decoded, or false at end-of-records or on malformed input.</returns>
+        public static unsafe bool TryDecodeDirEntry(byte[] buffer, int validBytes, ref int offset, out BasaltDirEntry entry)
+        {
+            entry = default;
+            if (buffer == null || validBytes <= 0)
+            {
+                return false;
+            }
+            int bounded = validBytes > buffer.Length ? buffer.Length : validBytes;
+            fixed (byte* p = buffer)
+            {
+                return TryDecodeDirEntry(new ReadOnlySpan<byte>(p, bounded), ref offset, out entry);
+            }
+        }
+
+        /// <summary>Reads an unsigned 16-bit little-endian integer from <paramref name="src"/> at <paramref name="off"/>.</summary>
+        /// <param name="src">Source byte span.</param>
+        /// <param name="off">Zero-based byte offset.</param>
+        /// <returns>Decoded unsigned 16-bit value.</returns>
+        private static int ReadU16Le(ReadOnlySpan<byte> src, int off)
+            => src[off] | (src[off + 1] << 8);
+
+        /// <summary>Reads an unsigned 32-bit little-endian integer from <paramref name="src"/> at <paramref name="off"/>.</summary>
+        /// <param name="src">Source byte span.</param>
+        /// <param name="off">Zero-based byte offset.</param>
+        /// <returns>Decoded unsigned 32-bit value.</returns>
+        private static uint ReadU32Le(ReadOnlySpan<byte> src, int off)
+            => (uint)src[off] |
+               ((uint)src[off + 1] << 8) |
+               ((uint)src[off + 2] << 16) |
+               ((uint)src[off + 3] << 24);
+
+        /// <summary>Reads an unsigned 64-bit little-endian integer from <paramref name="src"/> at <paramref name="off"/>.</summary>
+        /// <param name="src">Source byte span.</param>
+        /// <param name="off">Zero-based byte offset.</param>
+        /// <returns>Decoded unsigned 64-bit value.</returns>
+        private static ulong ReadU64Le(ReadOnlySpan<byte> src, int off)
+            => (ulong)ReadU32Le(src, off) | ((ulong)ReadU32Le(src, off + 4) << 32);
 
         /// <summary>Deletes a regular file named <paramref name="fileName"/> inside <paramref name="parentInode"/>.</summary>
         /// <param name="parentInode">Parent directory inode identifier.</param>

@@ -1,8 +1,8 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.ConsoleCore
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
-import Basalt.Sip.Shell
 
 /// Ring-3 load-tier performance benchmark measuring real console commands, Supervisor/FS/NVMe RPCs, and 64 KB VMO streaming across idle, light, and heavy contention tiers.
 public shared class SystemPerfBenchRunner {
