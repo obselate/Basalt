@@ -34,4 +34,17 @@ dotnet pack tools/Basalt.Sdk.Cli/Basalt.Sdk.Cli.csproj -c Release -p:Version=0.1
 
 `Basalt.Sdk` bundles `Basalt.Sdk.dll`, `Basalt.Sdk.Abi.dll`, `Basalt.Sip.Heap.dll`, XML documentation and transitive MSBuild defaults. `Basalt.Sdk.Cli` bundles the precompiled Ring-3 `x64` and `arm64` runtime substrate so out-of-tree packages build with only `dotnet` and `lld-link` (plus `clang` only when `extra_asm_*` is declared).
 
+## Publishing releases to GitHub and NuGet.org
+
+SDK packing, isolated zero-`clang` verification and NuGet.org publishing live in [release-sdk.cs](../scripts/release-sdk.cs), keeping [release.cs](../scripts/release.cs) focused on Base OS images.
+
+```sh
+dotnet run scripts/release-sdk.cs -- pack --version 0.1.2 --out-dir ../basalt-release/sdk-v0.1.2
+dotnet run scripts/release-sdk.cs -- publish --version 0.1.2 --sdk-dir ../basalt-release/sdk-v0.1.2 --github-tag v0.1.2
+```
+
+- `release-sdk.cs pack` packs `Basalt.Sdk.<ver>.nupkg` and `Basalt.Sdk.Cli.<ver>.nupkg`, verifies all archive entries plus an isolated zero-`clang` dual-arch `/Brepro` and `W^X` build, and writes `SDK-SHA256SUMS`.
+- `release-sdk.cs publish` verifies checksums (`SDK-SHA256SUMS` or `SHA256SUMS`), optionally uploads the `.nupkg` assets to a GitHub Release (`--github-tag`), and pushes both packages to NuGet.org using `NUGET_API_KEY` (or `--nuget-api-key`).
+- Full Base OS releases (`dotnet run scripts/release.cs -- build`) delegate to `release-sdk.cs pack` so both `.nupkg` files are staged, checksummed in `SHA256SUMS`, and uploaded with the OS release. Publish those exact `.nupkg` files to NuGet.org afterward with `release-sdk.cs publish --version <ver> --sdk-dir <release-dir>`.
+
 See [build requirements](verification.md) and the [SDK source](../user/Sdk/).
