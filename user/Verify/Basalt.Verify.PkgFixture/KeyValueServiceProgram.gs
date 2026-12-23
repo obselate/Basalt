@@ -38,6 +38,45 @@ public shared class KeyValueServiceProgram {
     /// Maximum concurrent `SVC.KV` client sessions.
     private const MaxClients int32 = 4
 
+    /// Sample `SVC.KV` RPC opcode returning service version, scoped storage readiness, and write count.
+    private const KvOpQueryInfo uint32 = 1U
+
+    /// Sample `SVC.KV` RPC opcode persisting an 8-byte key and 8-byte value into scoped `/apps/<id>/data/kv.bin`.
+    private const KvOpPutRecord uint32 = 2U
+
+    /// Sample `SVC.KV` RPC opcode reading back the persisted 8-byte key and 8-byte value from scoped `/apps/<id>/data/kv.bin`.
+    private const KvOpGetRecord uint32 = 3U
+
+    /// Sample `SVC.KV` RPC opcode attempting a brokered `NET.IP` connection through Supervisor to test capability enforcement.
+    private const KvOpCheckNetConnect uint32 = 4U
+
+    /// Sample `SVC.KV` RPC opcode triggering a controlled page fault when `arg0 == 0xFA017UL` to verify live respawn from BasaltFS.
+    private const KvOpInjectFault uint32 = 5U
+
+    /// Sample `SVC.KV` RPC opcode verifying read-only `DirOpOpenPkgRoot` access to `assets/kv-asset.txt` and write denial.
+    private const KvOpCheckPkgRootRead uint32 = 6U
+
+    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAcquirePciDevice` capability gating and optional live DeviceCap lease holding.
+    private const KvOpCheckPciLease uint32 = 7U
+
+    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAttachNetLink` capability gating and external L2 Ethernet ring attachment on NET.EXE.
+    private const KvOpCheckNetLinkAttach uint32 = 8U
+
+    /// Sample `SVC.KV` RPC opcode connecting to `HID.IN` and injecting a synthetic HID event via `HidOpInjectEvent`.
+    private const KvOpCheckHidInject uint32 = 9U
+
+    /// Sample `SVC.KV` RPC opcode requesting an attenuated UEFI GOP framebuffer handle via `DirOpAcquireGopFramebuffer`.
+    private const KvOpCheckGopLease uint32 = 10U
+
+    /// Sample `SVC.KV` RPC opcode launching a detached installed `KindApp` via `DirOpPkgRunApp` with `DirFlagRunAppDetached`.
+    private const KvOpCheckDetachedLaunch uint32 = 11U
+
+    /// Sample `SVC.KV` RPC opcode attempting a filtered `DirOpConnect` to caller-specified service tag `arg0`.
+    private const KvOpCheckServiceConnect uint32 = 12U
+
+    /// Controlled guard magic for `KvOpInjectFault`.
+    private const KvFaultGuardMagic uint64 = 0xFA017UL
+
     /// Active client endpoint handles.
     private var _clientEp[]uint64 = [4]uint64{}
 
@@ -126,14 +165,14 @@ public shared class KeyValueServiceProgram {
             _dataDirIno = ResolveDataDirInode()
         }
 
+        if (_grantedCaps & uint64(BpkgProtocol.CapPciComms | BpkgProtocol.CapPciNetwork)) != 0UL {
+            AutoBootstrapDriverHooks()
+        }
+
         SipServiceProtocol.InitSessionRing(CtrlRingBase, 1U)
         SipAbi.WriteU64(CtrlRingBase + 0x20UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
-
-        if (_grantedCaps & uint64(BpkgProtocol.CapPciComms | BpkgProtocol.CapPciNetwork)) != 0UL {
-            AutoBootstrapDriverHooks()
-        }
 
         var running = true
         while running {
@@ -332,7 +371,7 @@ public shared class KeyValueServiceProgram {
             var r3 uint64 = 0UL
             var st int32 = SipServiceProtocol.RpcOk
 
-            if op == BpkgProtocol.KvOpQueryInfo {
+            if op == KvOpQueryInfo {
                 r0 = 0x00010000UL
                 r1 = if _appFsEp != 0UL && _dataDirIno != 0U {
                     1UL
@@ -341,23 +380,31 @@ public shared class KeyValueServiceProgram {
                 }
                 r2 = _putCount
                 r3 = _grantedCaps
-            } else if op == BpkgProtocol.KvOpPutRecord {
+            } else if op == KvOpPutRecord {
                 st = PersistKvRecord(a0, a1)
                 if st == SipServiceProtocol.RpcOk {
                     _putCount = _putCount + 1UL
                     r0 = _putCount
                 }
-            } else if op == BpkgProtocol.KvOpGetRecord {
+            } else if op == KvOpGetRecord {
                 st = ReadKvRecord(out r0, out r1)
-            } else if op == BpkgProtocol.KvOpCheckNetConnect {
+            } else if op == KvOpCheckNetConnect {
                 st = CheckNetConnectCapability(out r0)
-            } else if op == BpkgProtocol.KvOpCheckPkgRootRead {
+            } else if op == KvOpCheckPkgRootRead {
                 st = CheckPkgRootReadOnly(out r0)
-            } else if op == BpkgProtocol.KvOpCheckPciLease {
+            } else if op == KvOpCheckPciLease {
                 st = CheckPciDeviceLease(fl, a0, a1, a2, out r0, out r1, out r2, out r3)
-            } else if op == BpkgProtocol.KvOpCheckNetLinkAttach {
+            } else if op == KvOpCheckNetLinkAttach {
                 st = CheckNetLinkAttach(a0, a1)
-            } else if op == BpkgProtocol.KvOpInjectFault && a0 == BpkgProtocol.KvFaultGuardMagic {
+            } else if op == KvOpCheckHidInject {
+                st = CheckHidInject(fl, a0, a1, a2, out r0, out r1)
+            } else if op == KvOpCheckGopLease {
+                st = CheckGopLease(out r0, out r1, out r2, out r3)
+            } else if op == KvOpCheckDetachedLaunch {
+                st = CheckDetachedLaunch(ringAddr, a0, out r0)
+            } else if op == KvOpCheckServiceConnect {
+                st = CheckServiceConnectCapability(a0, out r0)
+            } else if op == KvOpInjectFault && a0 == KvFaultGuardMagic {
                 SipAbi.WriteU64(0UL, 0xDEAD564BUL)
             } else {
                 st = SipServiceProtocol.RpcErrInvalid
@@ -485,7 +532,16 @@ public shared class KeyValueServiceProgram {
     /// Attempts a brokered `NET.IP` connection through Supervisor's filtered SUP.DIR endpoint to verify capability gating.
     /// @param outAllowed Receives 1UL when Supervisor granted `NET.IP`, or 0UL when denied.
     /// @returns RpcOk when permitted, or `RpcErrDenied` when blocked by Supervisor capability policy.
-    private func CheckNetConnectCapability(out outAllowed uint64) int32 {
+    private func CheckNetConnectCapability(out outAllowed uint64) int32 -> CheckServiceConnectCapability(
+        InputNetworkProtocol.ServiceTagNetIp,
+        out outAllowed
+    )
+
+    /// Attempts a brokered connection to <paramref name="targetTag"/> through Supervisor's filtered SUP.DIR endpoint.
+    /// @param targetTag Target 8-byte ASCII service tag.
+    /// @param outAllowed Receives 1UL when Supervisor granted the connection, or 0UL when denied.
+    /// @returns RpcOk when permitted, or an explicit negative RPC error code.
+    private func CheckServiceConnectCapability(targetTag uint64, out outAllowed uint64) int32 {
         outAllowed = 0UL
         var ringVmo uint64 = 0UL
         var serverEp uint64 = 0UL
@@ -537,7 +593,7 @@ public shared class KeyValueServiceProgram {
             SipServiceProtocol.DirOpConnect,
             0U,
             NextReqId(),
-            InputNetworkProtocol.ServiceTagNetIp,
+            targetTag,
             0UL,
             0UL,
             0UL,
@@ -763,6 +819,37 @@ public shared class KeyValueServiceProgram {
         if !SipServiceProtocol.RecvHandleBlocking(_dirEp, out devCap) || devCap == 0UL {
             return SipServiceProtocol.RpcErrIo
         }
+        let bdf = (outR0 >> 32) & 0xFFFFUL
+        var b0 uint64 = 0UL
+        var b1 uint64 = 0UL
+        var b2 uint64 = 0UL
+        var b3 uint64 = 0UL
+        let barSt = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpQueryPciDeviceBars,
+            0U,
+            NextReqId(),
+            bdf,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out b0,
+            out b1,
+            out b2,
+            out b3
+        )
+        let queriedBar0 = SipAbi.ReadU64(DirRingBase + SipServiceProtocol.RingPathOffset)
+        if barSt != SipServiceProtocol.RpcOk || queriedBar0 != outR2 {
+            let _ = SipAbi.CapRevoke(devCap, 0UL)
+            return if barSt != SipServiceProtocol.RpcOk {
+                barSt
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
         if retainFlag == 0UL {
             let _ = SipAbi.CapRevoke(devCap, 0UL)
         } else {
@@ -772,6 +859,192 @@ public shared class KeyValueServiceProgram {
             _leasedDevCap = devCap
         }
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Connects to `HID.IN` through Supervisor's filtered SUP.DIR endpoint and injects one synthetic HID event via `HidOpInjectEvent`.
+    /// @param injectFlags Active payload mask (1=key, 2=motion, 4=buttons, 8=wheel).
+    /// @param packedKey Packed key word (`(mods << 16) | keyCode`).
+    /// @param packedDelta Packed relative pointer delta (`(dy << 32) | dx`).
+    /// @param buttons Button bitmask.
+    /// @param outTotalKeys Receives cumulative key count reported by `HID.IN`.
+    /// @param outCursorXy Receives packed `(cursorY << 32) | cursorX` reported by `HID.IN`.
+    /// @returns RpcOk when injected cleanly, or `RpcErrDenied` when `usb.hid` is not granted.
+    private func CheckHidInject(
+        injectFlags uint32,
+        packedKey uint64,
+        packedDelta uint64,
+        buttons uint64,
+        out outTotalKeys uint64,
+        out outCursorXy uint64
+    ) int32 {
+        outTotalKeys = 0UL
+        outCursorXy = 0UL
+        var ringVmo uint64 = 0UL
+        var serverEp uint64 = 0UL
+        var clientEp uint64 = 0UL
+        var cliGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(ringVmo, cliRights, out cliGrant) != 0L ||
+            SipAbi.VmoMap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out serverEp, out clientEp) != 0L {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if clientEp != 0UL {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            }
+            if cliGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        SipServiceProtocol.InitSessionRing(NetCheckRingBase, 1U)
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let connSt = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            SipServiceProtocol.DirOpConnect,
+            0U,
+            NextReqId(),
+            InputNetworkProtocol.ServiceTagHidIn,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var finalSt = connSt
+        if connSt == SipServiceProtocol.RpcOk {
+            finalSt = SipServiceProtocol.CallSessionBlocking(
+                clientEp,
+                NetCheckRingBase,
+                InputNetworkProtocol.HidOpInjectEvent,
+                injectFlags,
+                NextReqId(),
+                packedKey,
+                packedDelta,
+                buttons,
+                0UL,
+                0UL,
+                0UL,
+                out outTotalKeys,
+                out outCursorXy,
+                out r2,
+                out r3
+            )
+        }
+        let _ = SipAbi.CapRevoke(clientEp, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+        return finalSt
+    }
+
+    /// Requests an attenuated UEFI GOP framebuffer handle via `DirOpAcquireGopFramebuffer` and immediately closes the grant.
+    /// @param outR0 Receives page-rounded framebuffer byte length.
+    /// @param outR1 Receives physical base address.
+    /// @param outR2 Receives packed `(height << 32) | width`.
+    /// @param outR3 Receives packed `(pixelFormat << 32) | pixelsPerScanLine`.
+    /// @returns RpcOk when acquired cleanly, or `RpcErrDenied` when `pci.display` is not granted.
+    private func CheckGopLease(out outR0 uint64, out outR1 uint64, out outR2 uint64, out outR3 uint64) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpAcquireGopFramebuffer,
+            0U,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out outR0,
+            out outR1,
+            out outR2,
+            out outR3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return st
+        }
+        var gopGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(_dirEp, out gopGrant) || gopGrant == 0UL {
+            return SipServiceProtocol.RpcErrIo
+        }
+        let _ = SipAbi.CapRevoke(gopGrant, 1UL)
+        if outR0 == 0UL || (outR2 & 0xFFFFFFFFUL) == 0UL || (outR2 >> 32) == 0UL {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Requests a detached `KindApp` launch via `DirOpPkgRunApp` with `DirFlagRunAppDetached`.
+    /// @param clientRingAddr Mapped client session ring holding the target package ID at `RingPathOffset`.
+    /// @param idLen Byte length of the package ID (1..48).
+    /// @param outLaunchTag Receives the Supervisor launch correlation tag on success.
+    /// @returns RpcOk when launched detached, or an explicit negative RPC error code.
+    private func CheckDetachedLaunch(clientRingAddr uint64, idLen uint64, out outLaunchTag uint64) int32 {
+        outLaunchTag = 0UL
+        if idLen < 3UL || idLen > 48UL {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var i uint64 = 0UL
+        while i < idLen {
+            let b = SipAbi.ReadU8(clientRingAddr + SipServiceProtocol.RingPathOffset + i)
+            SipAbi.WriteU8(DirRingBase + SipServiceProtocol.RingPathOffset + i, b)
+            i = i + 1UL
+        }
+        SipAbi.MemoryFence()
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpPkgRunApp,
+            SipServiceProtocol.DirFlagRunAppDetached,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            idLen,
+            out outLaunchTag,
+            out r1,
+            out r2,
+            out r3
+        )
     }
 
     /// Allocates a 128 KB UsbNetRingMagic packet ring and requests external L2 bridge attachment via `DirOpAttachNetLink`.
@@ -904,11 +1177,20 @@ public shared class KeyValueServiceProgram {
             netSt = CheckNetLinkAttach(0x175ABA005452UL, 0x10431AF4UL)
         }
 
+        var hidOk = true
+        if (_grantedCaps & uint64(BpkgProtocol.CapUsbHid)) != 0UL {
+            var hk uint64 = 0UL
+            var hxy uint64 = 0UL
+            hidOk = CheckHidInject(InputNetworkProtocol.HidInjectFlagMotion, 0UL, 1UL, 0UL, out hk, out hxy) ==
+            SipServiceProtocol.RpcOk && (hxy & 0xFFFFFFFFUL) >= 1UL
+        }
+
         if pkgSt == SipServiceProtocol.RpcOk &&
             pkgOk == 1UL &&
             pciSt == SipServiceProtocol.RpcOk &&
             (d0 & 0xFFFFUL) == 0x1AF4UL &&
-            netSt == SipServiceProtocol.RpcOk {
+            netSt == SipServiceProtocol.RpcOk &&
+            hidOk {
             let _ = PersistHookProofFile()
         }
     }

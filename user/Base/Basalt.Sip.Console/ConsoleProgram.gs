@@ -227,7 +227,7 @@ public shared class ConsoleProgram {
             }
         }
 
-        let exec = CommandExecutor(ctx, bootInfoBase, 0UL, 0UL, tscHz, 0UL, 0UL)
+        let exec = CommandExecutor(ctx, bootInfoBase, tscHz)
         exec.SeedDefaultVolumeIfEmpty()
         exec.SetHidSession(hidEp, HidRingBase)
 
@@ -254,7 +254,7 @@ public shared class ConsoleProgram {
 
         if bootInfoBase != 0UL {
             let bFlags = SipAbi.ReadU8(bootInfoBase + 0x1FUL)
-            if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U {
+            if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U && !exec.IsHeldUnrecognizedVolume {
                 var confirmMsg = ""
                 if InstallCommandHandler.TryConfirmPendingTrialBoot(exec, out confirmMsg) {
                     log.PushLiteral(confirmMsg, 0xFF34D399U)
@@ -268,12 +268,29 @@ public shared class ConsoleProgram {
         }
 
         let preHintLines = log.TotalLines
-        var hasBlankHint = false
-        if !iommuDisabled {
+        var hasNoticeLine = false
+        if exec.IsHeldUnrecognizedVolume {
+            let heldNotice1 = if exec.HeldDiskKind == 4U {
+                "Notice: the BasaltFS partition on the SATA disk was not recognized and was left unchanged."
+            } else if exec.HeldDiskKind == 2U {
+                "Notice: the BasaltFS partition on the USB disk was not recognized and was left unchanged."
+            } else {
+                "Notice: the BasaltFS partition on the NVMe disk was not recognized and was left unchanged."
+            }
+            log.PushLiteral(heldNotice1, 0xFFFBBF24U)
+            log.PushLiteral(
+                "Files are in temporary storage and disappear at shutdown. To erase that partition and start fresh, run 'volume format confirm:yes'",
+                0xFFFBBF24U
+            )
+            hasNoticeLine = true
+            if _hasGop {
+                RenderAndBlit(exec, log)
+            }
+        } else if !iommuDisabled {
             var blankHint = ""
             if InstallCommandHandler.TryDetectBlankInstallTarget(exec, out blankHint) {
                 log.PushLiteral(blankHint, 0xFF38BDF8U)
-                hasBlankHint = true
+                hasNoticeLine = true
                 if _hasGop {
                     RenderAndBlit(exec, log)
                 }
@@ -282,7 +299,7 @@ public shared class ConsoleProgram {
 
         _uartEmittedLines = if iommuDisabled {
             1
-        } else if hasBlankHint {
+        } else if hasNoticeLine {
             preHintLines
         } else {
             log.TotalLines
@@ -654,7 +671,7 @@ public shared class ConsoleProgram {
         }
 
         if code == 9U {
-            let sLen = CommandCompleter.SuggestSuffixWithMode(_inputBuf, _inputLen, exec.CompEp != 0UL, _sugTmp, 32)
+            let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
             if sLen > 0 {
                 var i int32 = 0
                 while i < sLen && _inputLen < MaxInputLen {
@@ -884,7 +901,7 @@ public shared class ConsoleProgram {
 
         var prefixLen int32 = 0
         AppendPromptPrefix(exec, _promptTmp, ref prefixLen, 640)
-        let sLen = CommandCompleter.SuggestSuffixWithMode(_inputBuf, _inputLen, exec.CompEp != 0UL, _sugTmp, 32)
+        let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
         let totalPromptChars = prefixLen + _inputLen + sLen + 1
         var promptRows = (totalPromptChars + safeCols - 1) / safeCols
         if promptRows < 1 {

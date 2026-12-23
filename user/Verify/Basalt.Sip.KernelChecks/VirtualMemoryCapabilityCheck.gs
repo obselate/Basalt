@@ -29,6 +29,9 @@ public shared class VirtualMemoryCapabilityCheck {
         if !RunAlloc2MCheck() {
             return false
         }
+        if !RunPartialRemapCheck() {
+            return false
+        }
         if !RunCapabilityRevokeAndFreezeCheck() {
             return false
         }
@@ -91,6 +94,79 @@ public shared class VirtualMemoryCapabilityCheck {
         KernelTelemetryClient.FieldDec("leaked", leaked)
         KernelTelemetryClient.EndEvent()
         if !ok || leaked != 0UL {
+            KernelTelemetryClient.RequestHalt(1UL)
+            return false
+        }
+        return true
+    }
+
+    /// Maps a 3-page VMO, unmaps and remaps its middle page, reprotects to read-only and back to read-write, and verifies preserved page contents with zero frame leaks.
+    /// @returns True when selective unmap, remap, reprotect, and teardown succeeded with zero leaks.
+    private func RunPartialRemapCheck() bool {
+        let _ = KernelTelemetryClient.RequestAudit()
+        let beforeFree = KernelTelemetryClient.ReadSlot(50UL)
+        let size3P uint64 = 12288UL
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(size3P, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            ScratchBase,
+            0UL,
+            size3P,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            KernelTelemetryClient.FailAndHalt(StageName, "partial_remap", 0xDEAD2151UL)
+            return false
+        }
+
+        SipAbi.WriteU64(ScratchBase + 0x0000UL, 0x1122334455667788UL)
+        SipAbi.WriteU64(ScratchBase + 0x1000UL, 0x99AABBCCDDEEFF00UL)
+        SipAbi.WriteU64(ScratchBase + 0x2000UL, 0xCAFEBABE00112233UL)
+
+        var ok = SipAbi.VmoUnmap(0UL, vmo, ScratchBase + 0x1000UL, 4096UL, 4096UL) == 0L
+        if ok {
+            ok = SipAbi.ReadU64(ScratchBase + 0x0000UL) == 0x1122334455667788UL && SipAbi.ReadU64(
+                ScratchBase + 0x2000UL
+            ) == 0xCAFEBABE00112233UL
+        }
+        if ok {
+            ok = SipAbi.VmoMap(0UL, vmo, ScratchBase + 0x1000UL, 4096UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoProtect(0UL, vmo, ScratchBase, 0UL, size3P, SipAbi.ProtRead) == 0L && SipAbi.ReadU64(
+                ScratchBase + 0x0000UL
+            ) == 0x1122334455667788UL &&
+                SipAbi.ReadU64(ScratchBase + 0x1000UL) == 0x99AABBCCDDEEFF00UL && SipAbi.ReadU64(
+                ScratchBase + 0x2000UL
+            ) == 0xCAFEBABE00112233UL &&
+                SipAbi.VmoProtect(0UL, vmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite) == 0L
+        }
+        if ok {
+            SipAbi.WriteU64(ScratchBase + 0x0000UL, 0xAA55AA5512345678UL)
+            ok = SipAbi.ReadU64(ScratchBase + 0x0000UL) == 0xAA55AA5512345678UL
+        }
+
+        let unmapOk = SipAbi.VmoUnmap(0UL, vmo, ScratchBase, 0UL, size3P) == 0L
+        let revokeOk = SipAbi.CapRevoke(vmo, 1UL) == 0L
+        let leaked = KernelTelemetryClient.AuditLeakedSince(beforeFree)
+        ok = ok && unmapOk && revokeOk && leaked == 0UL
+        KernelTelemetryClient.BeginEvent(
+            StageName,
+            "partial_remap",
+            if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+        )
+        KernelTelemetryClient.FieldDec("leaked", leaked)
+        KernelTelemetryClient.EndEvent()
+        if !ok {
             KernelTelemetryClient.RequestHalt(1UL)
             return false
         }

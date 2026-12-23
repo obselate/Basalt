@@ -68,12 +68,12 @@ namespace Basalt.Kernel.Tests
                 TestIpcChannelsWaitSetsAndHandleTransfer();
                 TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
-                TestPreStage4Hardening();
-                TestStage4PicoTrapReflection();
-                TestStage5IommuAndPcieGrants();
-                TestStage6FreezeInspectorAndAbiHardening();
+                TestKernelHardeningInvariants();
+                TestPicoTrapReflection();
+                TestIommuAndPcieGrants();
+                TestFreezeInspectorAndAbiHardening();
                 AbiModelOracleTests.Run(seed, ResetKernelWorld);
-                TestWave3APlatformScalingAndGopVmo();
+                TestPlatformScalingAndGopVmo();
                 TestKernelScalingAndZeroHitchWaiterFastPath();
                 TestBareMetalHardwareAcpiAndUnityMappingContinuity();
                 KernelHardeningRegressionTests.Run(ResetKernelWorld);
@@ -167,13 +167,13 @@ namespace Basalt.Kernel.Tests
             Assert(cfg.AutoHalt == 0, "LoadOptions should override auto_halt");
             Assert(cfg.Source == BootConfigSource.LoadOptions, "Expected LoadOptions source");
 
-            byte[] sysqualBytes = Encoding.ASCII.GetBytes("root=SUPERVISOR profile=sysqual");
+            byte[] sysqualBytes = Encoding.ASCII.GetBytes("profile=sysqual");
             cfg = BootOptions.CreateDefault();
             fixed (byte* sq = sysqualBytes)
             {
-                Assert(BootOptions.ParseAscii(sq, sysqualBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "profile=sysqual parse failed");
+                Assert(!BootOptions.ParseAscii(sq, sysqualBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "removed profile=sysqual must be rejected");
             }
-            Assert(cfg.Profile == 10u && cfg.AutoHalt == 1, "profile=sysqual must map to profile 10 with auto_halt=1");
+            Assert(cfg.Profile == 0u && cfg.AutoHalt == 0, "default profile must remain 0 with auto_halt=0");
 
             byte[] ipcBytes = Encoding.ASCII.GetBytes("root=KERNCHK profile=ipc-supervisor");
             fixed (byte* ip = ipcBytes)
@@ -559,7 +559,7 @@ namespace Basalt.Kernel.Tests
             table[checksumOffset] = (byte)(0 - sum);
         }
 
-        /// <summary>Verifies SCHED-01 tickless deadline math, per-CPU FIFO queues, work stealing, and thread purge invariants.</summary>
+        /// <summary>Verifies tickless deadline math, per-CPU FIFO queues, work stealing, and thread purge invariants.</summary>
         private static void TestTicklessSchedulerPolicy()
         {
             ResetKernelWorld();
@@ -595,7 +595,7 @@ namespace Basalt.Kernel.Tests
             Assert(!TicklessPolicy.TryPopOrSteal(0u, 4u, out _, out _), "Expected empty runqueues");
         }
 
-        /// <summary>Verifies runtime SMP-03 lock rank violation panics and runs 8 concurrent OS threads pounding allocator, VMO, and audit locks.</summary>
+        /// <summary>Verifies runtime lock-rank violation panics and runs 8 concurrent OS threads pounding allocator, VMO, and audit locks.</summary>
         private static void TestParallelSpinLocksAndAllocator()
         {
             ResetKernelWorld();
@@ -1057,8 +1057,8 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Seeded fuzz leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
-        /// <summary>Suite 12: verifies K08, K09, K11, K15, K16, S04, S05, S06, V02, and V04 pre-Stage-4 hardening invariants.</summary>
-        private static void TestPreStage4Hardening()
+        /// <summary>Suite 12: verifies handle generation checks, overlapping VmoMap rejection, post-revoke grant refusal, multi-frame-list VMO mapping, WaitAll peer closure, PE load rollback, and MADT BSP compaction.</summary>
+        private static void TestKernelHardeningInvariants()
         {
             ResetKernelWorld();
             Assert(KernelAudit.VerifyStorageLayouts(), "KernelAudit.VerifyStorageLayouts returned false");
@@ -1099,13 +1099,13 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong vmo1) == KernelStatus.Ok, "VmoCreate 1 failed");
             Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong vmo2) == KernelStatus.Ok, "VmoCreate 2 failed");
             Assert(VmoStore.Map(taskA, 0, vmo1, TestVirtBase, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Initial VmoMap failed");
-            Assert(VmoStore.Map(taskA, 0, vmo2, TestVirtBase, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Busy, "Overlapping VmoMap must return Busy (K09)");
+            Assert(VmoStore.Map(taskA, 0, vmo2, TestVirtBase, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Busy, "Overlapping VmoMap must return Busy");
 
             Assert(VmoStore.Revoke(taskA, vmo1) == KernelStatus.Ok, "VmoRevoke failed");
-            Assert(VmoStore.Grant(taskA, vmo1, RightsMask.Read, out _) == KernelStatus.Revoked, "Post-revoke VmoGrant must return Revoked (K15)");
+            Assert(VmoStore.Grant(taskA, vmo1, RightsMask.Read, out _) == KernelStatus.Revoked, "Post-revoke VmoGrant must return Revoked");
 
             const ulong LargeVmoBytes = 2176UL * PageTables.Page4K;
-            Assert(VmoStore.Create(taskA, LargeVmoBytes, 0, out ulong largeVmo) == KernelStatus.Ok, "8.5 MB multi-frame-list VMO create failed (S04)");
+            Assert(VmoStore.Create(taskA, LargeVmoBytes, 0, out ulong largeVmo) == KernelStatus.Ok, "8.5 MB multi-frame-list VMO create failed");
             ulong sentinelA = 0x1122_3344_5566_7788UL;
             ulong sentinelB = 0x8877_6655_4433_2211UL;
             ulong readBackA = 0;
@@ -1115,7 +1115,7 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.ReadBytes(taskA, largeVmo, 513UL * PageTables.Page4K, (byte*)&readBackA, 8UL) == KernelStatus.Ok && readBackA == sentinelA, "Large VMO cross-list read A mismatch");
             Assert(VmoStore.ReadBytes(taskA, largeVmo, 2175UL * PageTables.Page4K, (byte*)&readBackB, 8UL) == KernelStatus.Ok && readBackB == sentinelB, "Large VMO cross-list read B mismatch");
             Assert(VmoStore.Map(taskA, 0, largeVmo, TestVirtBase + 0x20_0000UL, 512UL * PageTables.Page4K, 4UL * PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Large VMO offset map failed");
-            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit failed on 8.5 MB VMO with offset PTE mapping (V02)");
+            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit failed on 8.5 MB VMO with offset PTE mapping");
 
             Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch0A, out ulong ch0B) == KernelStatus.Ok, "Channel 0 create failed");
             Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch1A, out ulong ch1B) == KernelStatus.Ok, "Channel 1 create failed");
@@ -1127,13 +1127,13 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.WriteBytes(taskB, waitArrVmo, 0UL, (byte*)waitArr, 16UL) == KernelStatus.Ok, "Wait array write failed");
             TaskManager.InvalidateHandleSlot(taskA, HandleCodec.GetSlotIndex(ch1A));
             ChannelStore.BeginWait(taskB, 5u, 0u, waitArrVmo, 0UL, 2u, WaitMode.WaitAll, 0UL, 100UL, out KernelStatus waitAllClosedSt, out ulong waitAllClosedIdx, out bool waitAllBlk);
-            Assert(!waitAllBlk && waitAllClosedSt == KernelStatus.PeerClosed && waitAllClosedIdx == 1UL, "WaitAll must report PeerClosed on index 1 even when index 0 is unsignaled (K11)");
+            Assert(!waitAllBlk && waitAllClosedSt == KernelStatus.PeerClosed && waitAllClosedIdx == 1UL, "WaitAll must report PeerClosed on index 1 even when index 0 is unsignaled");
 
             TaskManager.TotalWakeupCount = 0;
             ChannelStore.BeginWait(taskA, 6u, 0u, 0UL, moveChA, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 200UL, out _, out _, out bool movedBlk);
             Assert(movedBlk, "Expected thread 6 to block on moveChA");
             Assert(ChannelStore.TransferHandle(taskA, ch0A, moveChA, 201UL, out _) == KernelStatus.Ok, "Transferring moveChA failed");
-            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle, "Transferring waited channel must cancel caller wait with InvalidHandle (K11)");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle, "Transferring waited channel must cancel caller wait with InvalidHandle");
             Assert(ChannelStore.TransferHandle(taskB, ch0B, 0UL, 202UL, out ulong recvMoveCh) == KernelStatus.Ok && recvMoveCh != 0, "Dequeue moved channel failed");
 
             TaskControlBlock* taskC = TaskManager.CreateHostTask(TaskFlags.None);
@@ -1143,13 +1143,13 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(taskC);
             TaskControlBlock* taskCReused = TaskManager.CreateHostTask(TaskFlags.None);
             Assert(taskCReused != null && taskCReused->TaskId == oldTaskCId, "Expected task slot reuse");
-            Assert(VmoStore.Map(taskA, capC, vmo2, TestVirtBase + 0x40_0000UL, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.InvalidHandle, "Stale Task handle must fail generation check after slot reuse (K08)");
+            Assert(VmoStore.Map(taskA, capC, vmo2, TestVirtBase + 0x40_0000UL, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.InvalidHandle, "Stale Task handle must fail generation check after slot reuse");
             TaskManager.DestroyHostTask(taskCReused);
 
             Assert(TaskManager.TryInsertHandle(taskA, ObjectKind.Thread, RightsMask.AllThread, 9u, 0, out ulong staleThHandle, out _) && staleThHandle != 0, "Insert thread handle failed");
             TaskManager.HostThreadGenerations[8] = 2u;
             ChannelStore.BeginWait(taskA, 7u, 0u, 0UL, staleThHandle, 1u, WaitMode.WaitAny, 0UL, 300UL, out KernelStatus staleThSt, out _, out bool staleThBlk);
-            Assert(!staleThBlk && staleThSt == KernelStatus.Ok, "Stale Thread handle after generation bump must satisfy wait immediately (K08)");
+            Assert(!staleThBlk && staleThSt == KernelStatus.Ok, "Stale Thread handle after generation bump must satisfy wait immediately");
 
             byte[] validPe = BuildTestPe32PlusImage(PePreferredBase, makeRwx: false);
             ulong preFailFree = PhysicalAllocator.FreeFrameCount;
@@ -1158,7 +1158,7 @@ namespace Basalt.Kernel.Tests
                 Assert(PeImageLoader.LoadPe32Plus(taskB, pePtr, (nuint)validPe.Length, TestVirtBase, out _, out _) == KernelStatus.Ok, "First PE load into taskB failed");
                 ulong afterFirstLoadFree = PhysicalAllocator.FreeFrameCount;
                 Assert(PeImageLoader.LoadPe32Plus(taskB, pePtr, (nuint)validPe.Length, TestVirtBase, out _, out _) == KernelStatus.Busy, "Overlapping PE load must fail with Busy");
-                Assert(PhysicalAllocator.FreeFrameCount == afterFirstLoadFree, "Failed PeImageLoader must rollback all created section VMOs with zero frame leaks (V04)");
+                Assert(PhysicalAllocator.FreeFrameCount == afterFirstLoadFree, "Failed PeImageLoader must rollback all created section VMOs with zero frame leaks");
             }
             Assert(preFailFree > PhysicalAllocator.FreeFrameCount, "Expected PE load to consume frames");
 
@@ -1172,7 +1172,7 @@ namespace Basalt.Kernel.Tests
                 apicStorage->Ids[3] = 3u;
             }
             AcpiMadt.SyncBspApicId(0x105u);
-            Assert(AcpiMadt.DiscoveredCpuCount == 3u && AcpiMadt.GetApicId(0u) == 0x105u && AcpiMadt.GetApicId(1u) == 2u && AcpiMadt.GetApicId(2u) == 3u, "SyncBspApicId must compact duplicate out without inserting stale oldBsp (S06)");
+            Assert(AcpiMadt.DiscoveredCpuCount == 3u && AcpiMadt.GetApicId(0u) == 0x105u && AcpiMadt.GetApicId(1u) == 2u && AcpiMadt.GetApicId(2u) == 3u, "SyncBspApicId must compact duplicate out without inserting stale oldBsp");
 
             TaskManager.DestroyHostTask(taskB);
             TaskManager.DestroyHostTask(taskA);
@@ -1181,8 +1181,8 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 12 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
-        /// <summary>Suite 13: verifies Stage 4 BootOptions stage=4, PicoTrapRegister bounds/W^X/non-Pico checks, full 15-GPR reflection, non-canonical RSP capture, re-entrancy guard, and post-revoke safety.</summary>
-        private static void TestStage4PicoTrapReflection()
+        /// <summary>Suite 13: verifies BootOptions pico-isolation profile, PicoTrapRegister bounds/W^X/non-Pico checks, full 15-GPR reflection, non-canonical RSP capture, re-entrancy guard, and post-revoke safety.</summary>
+        private static void TestPicoTrapReflection()
         {
             ResetKernelWorld();
             Assert(KernelAudit.VerifyStorageLayouts(), "Storage layout verification failed in Suite 13");
@@ -1287,8 +1287,8 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 13 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
-        /// <summary>Suite 14: verifies Stage 5 BootOptions stage=5, ACPI MCFG/DMAR/IVRS parsers, PCIe ECAM/MSI-X, IommuRequired fail-closed, VT-d/AMD-Vi SLPTs, Calls 12..14, IrqEvent WaitSetWait, and HW-01 teardown.</summary>
-        private static void TestStage5IommuAndPcieGrants()
+        /// <summary>Suite 14: verifies ACPI MCFG/DMAR/IVRS parsers, PCIe ECAM/MSI-X, IommuRequired fail-closed, VT-d/AMD-Vi SLPTs, Calls 12..14, IrqEvent WaitSetWait, and synchronous DMA teardown.</summary>
+        private static void TestIommuAndPcieGrants()
         {
             ResetKernelWorld();
             Assert(KernelAudit.VerifyStorageLayouts(), "Storage layout verification failed in Suite 14");
@@ -1637,8 +1637,8 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"PCI-PM/MSI regression leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
-        /// <summary>Suite 15: verifies Stage 6 RingVmoGeneration ABA guard, undelivered inbox cleanup, FrozenTaskSnapshot layout, Pico epoch invalidation, and strict MapProt validation.</summary>
-        private static void TestStage6FreezeInspectorAndAbiHardening()
+        /// <summary>Suite 15: verifies RingVmoGeneration ABA guard, undelivered inbox cleanup, FrozenTaskSnapshot layout, Pico epoch invalidation, and strict MapProt validation.</summary>
+        private static void TestFreezeInspectorAndAbiHardening()
         {
             ResetKernelWorld();
             Assert(KernelAudit.VerifyStorageLayouts(), "Suite 15 VerifyStorageLayouts failed");
@@ -2011,14 +2011,14 @@ namespace Basalt.Kernel.Tests
             IommuDomainStore.ResetAllForTests();
         }
 
-        /// <summary>Suite 17: verifies Wave 3A 64 MB VMO scaling, 256 handles per task, physical MMIO WC GOP VMO auditing and DMA rejection, and PCIe Class 0x03 4 GB ReBAR + DMAR bridge discovery.</summary>
-        private static void TestWave3APlatformScalingAndGopVmo()
+        /// <summary>Suite 17: verifies 64 MB VMO scaling, 256 handles per task, physical MMIO WC GOP VMO auditing and DMA rejection, and PCIe Class 0x03 4 GB ReBAR + DMAR bridge discovery.</summary>
+        private static void TestPlatformScalingAndGopVmo()
         {
             ResetKernelWorld();
             ulong baseline = PhysicalAllocator.FreeFrameCount;
 
             TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
-            Assert(task != null, "Wave 3A CreateHostTask failed");
+            Assert(task != null, "Platform scaling CreateHostTask failed");
 
             const ulong Size64MB = 64UL * 1024UL * 1024UL;
             Assert(VmoStore.Create(task, Size64MB, 0, out ulong bigVmo) == KernelStatus.Ok, "64 MB VmoCreate failed");
@@ -2060,8 +2060,8 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed with > 250 concurrent handles");
 
             TaskManager.DestroyHostTask(task);
-            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Wave 3A teardown leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
-            Assert(KernelAudit.VerifyAll().Passed, "Post-teardown Wave 3A audit failed");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Platform scaling teardown leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+            Assert(KernelAudit.VerifyAll().Passed, "Post-teardown platform scaling audit failed");
 
             AcpiIommu.Reset();
             byte[] mcfg = new byte[44 + 16];

@@ -3,7 +3,7 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns satisfying MEM-05 across up to 1,024 CPUs.</summary>
+    /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns across up to 1,024 CPUs.</summary>
     internal static unsafe class TlbShootdown
     {
         /// <summary>Atomic serialization guard ensuring one active cross-core shootdown round at a time.</summary>

@@ -11,7 +11,7 @@ namespace Basalt.Kernel.Tests
     /// <summary>Suite 24 verifying deterministic PE32+ Authenticode signing, tamper rejection, UEFI Secure Boot EFI_VARIABLE_AUTHENTICATION_2 payloads, and NVRAM.REQ wire invariants.</summary>
     internal static class AuthenticodeAndInstallerTests
     {
-        /// <summary>Executes all Milestone 4 Authenticode, Secure Boot, and installer contract unit checks.</summary>
+        /// <summary>Executes all Authenticode, Secure Boot, and installer contract unit checks.</summary>
         internal static void RunAll()
         {
             VerifyDeterministicCertificatesAndModulus();

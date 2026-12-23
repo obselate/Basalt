@@ -283,18 +283,6 @@ namespace Basalt.Sip.Common
         /// <summary>Maximum byte length of a UTF-8 HTTPS request path stored at UrlPathRingOffset.</summary>
         public const uint UrlPathMaxBytes = 512U;
 
-        /// <summary>Deterministic Ed25519 Root CA public key word 0 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
-        public const ulong DefaultRootCaPub0 = 0xA33E30DE9827724AUL;
-
-        /// <summary>Deterministic Ed25519 Root CA public key word 1 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
-        public const ulong DefaultRootCaPub1 = 0xF5BFD718F5771E13UL;
-
-        /// <summary>Deterministic Ed25519 Root CA public key word 2 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
-        public const ulong DefaultRootCaPub2 = 0xE5426F8CDD6E2325UL;
-
-        /// <summary>Deterministic Ed25519 Root CA public key word 3 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
-        public const ulong DefaultRootCaPub3 = 0x6E2868096A352246UL;
-
         /// <summary>Byte size of the shared NET.USB SPSC Ethernet packet ring VMO (128 KB).</summary>
         public const ulong UsbNetRingVmoBytes = 131072UL;
 
@@ -321,14 +309,5 @@ namespace Basalt.Sip.Common
 
         /// <summary>Default static gateway/peer IPv4 address (10.0.2.2) packed in big-endian host order.</summary>
         public const uint GatewayIpv4 = 0x0A000202U;
-
-        /// <summary>Expected deterministic 64-bit FNV-1a digest of the 34-byte TCP HTTP response payload.</summary>
-        public const ulong ExpectedTcpRespFnv = 0x71605B6F1545D0ECUL;
-
-        /// <summary>Expected packed 3-byte ASCII command received via hardware USB HID keyboard ("ls\n").</summary>
-        public const ulong ExpectedUsbKeyAscii = 0x00000000000A736CUL;
-
-        /// <summary>Combined deterministic 64-bit interactive I/O verification digest validated by QemuStageRunner.</summary>
-        public const ulong ExpectedIoDigest = 0x71635C6F154FA380UL;
     }
 }

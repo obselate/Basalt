@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest a change to the Base OS, hardware support or developer tools.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/obselate/Basalt/blob/main/SECURITY.md). Keep keys, personal data and raw logs out of issues.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Base OS
+        - Hardware support
+        - SDK and development tools
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe a specific task and what prevents you from completing it today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like?
+      description: Give an example of the behavior you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround
+      description: How do you handle this today, if at all?

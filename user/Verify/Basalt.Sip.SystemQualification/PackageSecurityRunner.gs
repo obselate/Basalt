@@ -1,10 +1,11 @@
 package Basalt.Sip.SystemQualification
 
+import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import Basalt.Sip.Shell
 
-/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` (`BSLTSIG1`) tamper/magic/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
+/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` (`BSLTSIG1`) tamper/magic/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS, capability-diff upgrade gating, publisher key rotation, neutral package bundles, dependencies, detached launches, HID injection, GOP leasing, declarative `file open` QOI resolution, and clean revocation.
 public shared class PackageSecurityRunner {
     /// Disjoint 4 KB NET.IP client session ring base.
     private const PkgNetRingBase uint64 = 0x0000008020830000UL
@@ -15,23 +16,86 @@ public shared class PackageSecurityRunner {
     /// Disjoint 4 KB scratch window for directory/service listing and QOI file staging.
     private const PkgScratchBase uint64 = 0x0000008020850000UL
 
-    /// Disjoint 4 KB HID.IN client session ring base for Surface SAM input verification.
-    private const PkgSamHidRingBase uint64 = 0x0000008020860000UL
+    /// Disjoint 4 KB HID.IN client session ring base for HID injection verification.
+    private const PkgHidRingBase uint64 = 0x0000008020860000UL
 
     /// Disjoint 8 KB scratch window for foreground `KindApp` shared stdio VMO verification.
     private const PkgAppStdioBase uint64 = 0x0000008020870000UL
 
+    /// Disjoint 4 KB secondary fixture service session ring base.
+    private const PkgAuxSvcRingBase uint64 = 0x0000008020880000UL
+
     /// Disjoint 2 MB extracted PE32+ executable staging VMO base for `KindApp` CLI packing.
     private const PkgAppExeBase uint64 = 0x0000008022800000UL
 
-    /// 8-byte little-endian ASCII service tag for the optional Surface SAM driver package ("SVC.SAM").
-    private const ServiceTagSvcSam uint64 = 0x004D41532E435653UL
+    /// 8-byte little-endian ASCII service tag for the sample packaged key-value service ("SVC.KV").
+    private const ServiceTagSvcKv uint64 = 0x0000564B2E435653UL
 
-    /// `SVC.SAM` RPC opcode injecting simulated SSH v2 RX wire bytes and returning captured TX bytes.
-    private const SamOpInjectSimRx uint32 = 2U
+    /// Fixture `SVC.KV` RPC opcode returning service version, scoped storage readiness, and write count.
+    private const KvOpQueryInfo uint32 = 1U
 
-    /// `SVC.SAM` RPC opcode loading a raw HID Report Descriptor for a specific Surface HID instance ID.
-    private const SamOpLoadSimReportDesc uint32 = 3U
+    /// Fixture `SVC.KV` RPC opcode persisting an 8-byte key and 8-byte value into scoped `/apps/<id>/data/kv.bin`.
+    private const KvOpPutRecord uint32 = 2U
+
+    /// Fixture `SVC.KV` RPC opcode reading back the persisted 8-byte key and 8-byte value from scoped `/apps/<id>/data/kv.bin`.
+    private const KvOpGetRecord uint32 = 3U
+
+    /// Fixture `SVC.KV` RPC opcode attempting a brokered `NET.IP` connection through Supervisor.
+    private const KvOpCheckNetConnect uint32 = 4U
+
+    /// Fixture `SVC.KV` RPC opcode triggering a controlled page fault when `arg0 == 0xFA017UL`.
+    private const KvOpInjectFault uint32 = 5U
+
+    /// Fixture `SVC.KV` RPC opcode verifying read-only `DirOpOpenPkgRoot` access to `assets/kv-asset.txt`.
+    private const KvOpCheckPkgRootRead uint32 = 6U
+
+    /// Fixture `SVC.KV` RPC opcode exercising filtered `DirOpAcquirePciDevice` capability gating.
+    private const KvOpCheckPciLease uint32 = 7U
+
+    /// Fixture `SVC.KV` RPC opcode exercising filtered `DirOpAttachNetLink` capability gating.
+    private const KvOpCheckNetLinkAttach uint32 = 8U
+
+    /// Fixture `SVC.KV` RPC opcode connecting to `HID.IN` and injecting a synthetic HID event.
+    private const KvOpCheckHidInject uint32 = 9U
+
+    /// Fixture `SVC.KV` RPC opcode requesting an attenuated UEFI GOP framebuffer handle.
+    private const KvOpCheckGopLease uint32 = 10U
+
+    /// Fixture `SVC.KV` RPC opcode launching a detached installed `KindApp`.
+    private const KvOpCheckDetachedLaunch uint32 = 11U
+
+    /// Fixture `SVC.KV` RPC opcode attempting a filtered `DirOpConnect` to caller-specified service tag `arg0`.
+    private const KvOpCheckServiceConnect uint32 = 12U
+
+    /// Controlled guard magic for `KvOpInjectFault`.
+    private const KvFaultGuardMagic uint64 = 0xFA017UL
+
+    /// Deterministic Ed25519 test Root CA public key word 0 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub0 uint64 = 0xA33E30DE9827724AUL
+
+    /// Deterministic Ed25519 test Root CA public key word 1 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub1 uint64 = 0xF5BFD718F5771E13UL
+
+    /// Deterministic Ed25519 test Root CA public key word 2 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub2 uint64 = 0xE5426F8CDD6E2325UL
+
+    /// Deterministic Ed25519 test Root CA public key word 3 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub3 uint64 = 0x6E2868096A352246UL
+
+    /// 8-byte little-endian ASCII service tag for neutral bundle component 1 ("SVC.B1").
+    private const ServiceTagSvcB1 uint64 = 0x000031422E435653UL
+
+    /// 8-byte little-endian ASCII service tag for neutral bundle component 2 ("SVC.B2").
+    private const ServiceTagSvcB2 uint64 = 0x000032422E435653UL
+
+    /// 8-byte little-endian ASCII service tag for dependent fixture service ("SVC.DEP").
+    private const ServiceTagSvcDep uint64 = 0x005045442E435653UL
+
+    /// 8-byte little-endian ASCII service tag for Tier-1 official fixture service ("SVC.OFF").
+    private const ServiceTagSvcOff uint64 = 0x0046464F2E435653UL
+
+    /// 8-byte little-endian ASCII service tag for driver-bridge fixture service ("SVC.DRV").
+    private const ServiceTagSvcDrv uint64 = 0x005652442E435653UL
 
     /// Disjoint 2 MB HTTPS download and tamper-mutation VMO mapping base.
     private const PkgDlBufBase uint64 = 0x0000008022000000UL
@@ -59,7 +123,7 @@ public shared class PackageSecurityRunner {
         return VerifyDynamicPackageTableScaling(ctx)
     }
 
-    /// Runs the complete Milestone 3 offline + HTTPS TLS 1.3 + dynamic service + respawn + capability-diff + rotation + Tier-1 + declarative handler + revocation suite.
+    /// Runs the complete offline + HTTPS TLS 1.3 + dynamic service + respawn + capability-diff + rotation + Tier-1 + declarative handler + revocation suite.
     /// @param ctx Active shell IPC context connected to SUP.DIR and FS.ROOT.
     /// @returns 0 on full pass, or a non-zero `0xDEAD92xx` diagnostic error code.
     public func RunAll(ctx ShellContext) uint64 {
@@ -114,6 +178,11 @@ public shared class PackageSecurityRunner {
     /// @param dlVmo Reusable 2 MB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
     /// @returns 0 on full pass, or a `0xDEAD92xx` diagnostic error code.
     private func ExecuteOnlineChecks(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
+        let neutralErr = VerifyNeutralBaseCapabilities(ctx, netEp, dlVmo)
+        if neutralErr != 0UL {
+            return neutralErr
+        }
+
         var bpkgBytes uint64 = 0UL
         if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.kvstore-1.0.0.bpkg", out bpkgBytes) {
             return 0xDEAD9212UL
@@ -132,7 +201,7 @@ public shared class PackageSecurityRunner {
         if inst1 != SipServiceProtocol.RpcOk ||
             r0 != uint64(BpkgProtocol.TierPublisher) ||
             r1 != uint64(BpkgProtocol.KindService) ||
-            r2 != BpkgProtocol.ServiceTagSvcKv ||
+            r2 != ServiceTagSvcKv ||
             r3 != uint64(BpkgProtocol.CapStorageApp) {
             return 0xDEAD9218UL
         }
@@ -235,18 +304,14 @@ public shared class PackageSecurityRunner {
         }
         var dummyHealthy uint32 = 0U
         var dummyRestarts uint32 = 0U
-        if FindServiceStatus(ctx, BpkgProtocol.ServiceTagSvcKv, out dummyHealthy, out dummyRestarts) {
+        if FindServiceStatus(ctx, ServiceTagSvcKv, out dummyHealthy, out dummyRestarts) {
             return 0xDEAD923FUL
         }
         let kindAppErr = VerifyKindAppCliExecution(ctx, netEp, dlVmo)
         if kindAppErr != 0UL {
             return kindAppErr
         }
-        let samErr = VerifySurfaceSamDriverPackage(ctx, netEp, dlVmo)
-        if samErr != 0UL {
-            return samErr
-        }
-        return WifiPackageRunner.VerifyIwlwifiDriverPackage(ctx, netEp, dlVmo)
+        return 0UL
     }
 
     /// Exercises Tier-3 local-dev packing, valid install, traversal/tamper rejections, and clean removal offline.
@@ -791,7 +856,7 @@ public shared class PackageSecurityRunner {
         if !ShellServiceConnector.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
-            BpkgProtocol.ServiceTagSvcKv,
+            ServiceTagSvcKv,
             PkgKvRingBase,
             ctx.AllocReqId(),
             out kvEp,
@@ -807,7 +872,7 @@ public shared class PackageSecurityRunner {
         if SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpQueryInfo,
+            KvOpQueryInfo,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -830,7 +895,7 @@ public shared class PackageSecurityRunner {
         if SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpPutRecord,
+            KvOpPutRecord,
             0U,
             ctx.AllocReqId(),
             0xBA5A1701UL,
@@ -851,7 +916,7 @@ public shared class PackageSecurityRunner {
         let netDenySt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckNetConnect,
+            KvOpCheckNetConnect,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -873,7 +938,7 @@ public shared class PackageSecurityRunner {
         let pkgRoSt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckPkgRootRead,
+            KvOpCheckPkgRootRead,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -895,7 +960,7 @@ public shared class PackageSecurityRunner {
         let pciCommsDenySt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckPciLease,
+            KvOpCheckPciLease,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -917,7 +982,7 @@ public shared class PackageSecurityRunner {
         let pciNvmeDenySt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckPciLease,
+            KvOpCheckPciLease,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -939,7 +1004,7 @@ public shared class PackageSecurityRunner {
         let netBridgeDenySt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckNetLinkAttach,
+            KvOpCheckNetLinkAttach,
             0U,
             ctx.AllocReqId(),
             0x175ABA005452UL,
@@ -961,10 +1026,10 @@ public shared class PackageSecurityRunner {
         let _ = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpInjectFault,
+            KvOpInjectFault,
             0U,
             ctx.AllocReqId(),
-            BpkgProtocol.KvFaultGuardMagic,
+            KvFaultGuardMagic,
             0UL,
             0UL,
             0UL,
@@ -982,9 +1047,7 @@ public shared class PackageSecurityRunner {
         while polls < 120 {
             var healthy uint32 = 0U
             var restarts uint32 = 0U
-            if FindServiceStatus(ctx, BpkgProtocol.ServiceTagSvcKv, out healthy, out restarts) &&
-                healthy != 0U &&
-                restarts >= 1U {
+            if FindServiceStatus(ctx, ServiceTagSvcKv, out healthy, out restarts) && healthy != 0U && restarts >= 1U {
                 respawned = true
                 break
             }
@@ -999,7 +1062,7 @@ public shared class PackageSecurityRunner {
         if !ShellServiceConnector.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
-            BpkgProtocol.ServiceTagSvcKv,
+            ServiceTagSvcKv,
             PkgKvRingBase,
             ctx.AllocReqId(),
             out kvEp,
@@ -1010,7 +1073,7 @@ public shared class PackageSecurityRunner {
         let getSt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpGetRecord,
+            KvOpGetRecord,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -1040,7 +1103,7 @@ public shared class PackageSecurityRunner {
         if !ShellServiceConnector.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
-            BpkgProtocol.ServiceTagSvcKv,
+            ServiceTagSvcKv,
             PkgKvRingBase,
             ctx.AllocReqId(),
             out kvEp,
@@ -1055,7 +1118,7 @@ public shared class PackageSecurityRunner {
         let netAllowSt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpCheckNetConnect,
+            KvOpCheckNetConnect,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -1076,7 +1139,7 @@ public shared class PackageSecurityRunner {
         let getSt = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,
-            BpkgProtocol.KvOpGetRecord,
+            KvOpGetRecord,
             0U,
             ctx.AllocReqId(),
             0UL,
@@ -1207,7 +1270,7 @@ public shared class PackageSecurityRunner {
             return 0xDEAD923CUL
         }
 
-        let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)
+        let exec = CommandExecutor(ctx, 0UL, 2000000000UL)
         let parsedCmd = ParsedCommandLine()
         let tbl = ConsoleTable()
         let cmdStr = "file open /users/default/work/card.qoi"
@@ -1249,68 +1312,337 @@ public shared class PackageSecurityRunner {
         }
     }
 
-    /// Fetches, installs, and exercises the Tier-1 `basalt.surface-sam` (`SVC.SAM`) package over SSH v2 simulation (CRC NAK, ACK, keyboard and mouse HID reports delivered to `HID.IN`) and verifies clean removal.
+    /// Verifies multi-component bundles, `requires[]` gating, denied/allowed capability boundaries, GOP leasing, detached `KindApp` launches, HID injection, and Tier-1 official services using neutral fixtures.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
     /// @param dlVmo Reusable 2 MB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
-    /// @returns 0 on full pass, or a `0xDEAD925x` diagnostic error code.
-    private func VerifySurfaceSamDriverPackage(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
+    /// @returns 0 on full pass, or a `0xDEAD925x`/`0xDEAD926x` diagnostic error code.
+    private func VerifyNeutralBaseCapabilities(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
         var bpkgBytes uint64 = 0UL
-        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/basalt.surface-sam-1.0.0.bpkg", out bpkgBytes) {
-            return 0xDEAD9250UL
-        }
-
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
-        let expectedCaps = uint64(BpkgProtocol.CapPciComms | BpkgProtocol.CapUsbHid | BpkgProtocol.CapStorageApp)
-        let instSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
-        if instSt != SipServiceProtocol.RpcOk ||
-            r0 != uint64(BpkgProtocol.TierOfficialRelease) ||
-            r1 != uint64(BpkgProtocol.KindService) ||
-            r2 != ServiceTagSvcSam ||
-            r3 != expectedCaps {
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.dep-1.0.0.bpkg", out bpkgBytes) {
+            return 0xDEAD9250UL
+        }
+        let depMissingSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if depMissingSt != BpkgProtocol.RpcErrPkgMissingDep {
+            let _ = CallPkgRemove(ctx, "acme.dep", BpkgProtocol.PkgFlagPurgeAppData)
             return 0xDEAD9251UL
         }
 
-        var samEp uint64 = 0UL
-        var samRingVmo uint64 = 0UL
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.bundle-1.0.0.bpkg", out bpkgBytes) {
+            return 0xDEAD9252UL
+        }
+        let bunSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if bunSt != SipServiceProtocol.RpcOk ||
+            r0 != uint64(BpkgProtocol.TierPublisher) ||
+            r1 != uint64(BpkgProtocol.KindBundle) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9253UL
+        }
+        var h1 uint32 = 0U
+        var rs1 uint32 = 0U
+        var h2 uint32 = 0U
+        var rs2 uint32 = 0U
+        if !FindServiceStatus(ctx, ServiceTagSvcB1, out h1, out rs1) ||
+            h1 == 0U ||
+            !FindServiceStatus(ctx, ServiceTagSvcB2, out h2, out rs2) ||
+            h2 == 0U {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9254UL
+        }
+
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.dep-1.0.0.bpkg", out bpkgBytes) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9255UL
+        }
+        let depSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if depSt != SipServiceProtocol.RpcOk || r1 != uint64(BpkgProtocol.KindService) || r2 != ServiceTagSvcDep {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9256UL
+        }
+
+        var b1Ep uint64 = 0UL
+        var b1Ring uint64 = 0UL
         if !ShellServiceConnector.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
-            ServiceTagSvcSam,
+            ServiceTagSvcB1,
             PkgKvRingBase,
             ctx.AllocReqId(),
-            out samEp,
-            out samRingVmo
+            out b1Ep,
+            out b1Ring
         ) {
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9252UL
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9257UL
         }
 
-        var hidEp uint64 = 0UL
-        var hidRingVmo uint64 = 0UL
+        let b1HidDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckHidInject,
+            InputNetworkProtocol.HidInjectFlagMotion,
+            ctx.AllocReqId(),
+            0UL,
+            1UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let b1GopDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckGopLease,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let b1GpuDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTags.GpuVulkan,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let b1CompDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTags.UiComp,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let b1PciDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckPciLease,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0x078000UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let qoiId = "basalt.qoi-inspector"
+        let _ = WriteDirRingLiteral(PkgKvRingBase, qoiId)
+        let b1DetDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckDetachedLaunch,
+            0U,
+            ctx.AllocReqId(),
+            uint64(qoiId.Length),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        CloseKv(b1Ep, b1Ring)
+        if b1HidDeny != SipServiceProtocol.RpcErrDenied ||
+            b1GopDeny != SipServiceProtocol.RpcErrDenied ||
+            b1GpuDeny != SipServiceProtocol.RpcErrDenied ||
+            b1CompDeny != SipServiceProtocol.RpcErrDenied ||
+            b1PciDeny != SipServiceProtocol.RpcErrDenied ||
+            b1DetDeny != SipServiceProtocol.RpcErrDenied {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9258UL
+        }
+
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/basalt.qoi-inspector-1.0.0.bpkg", out bpkgBytes) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9259UL
+        }
+        let qoiInstSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if qoiInstSt != SipServiceProtocol.RpcOk {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925AUL
+        }
+
+        var b2Ep uint64 = 0UL
+        var b2Ring uint64 = 0UL
         if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            ServiceTagSvcB2,
+            PkgAuxSvcRingBase,
+            ctx.AllocReqId(),
+            out b2Ep,
+            out b2Ring
+        ) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925BUL
+        }
+        let b2GopOk = SipServiceProtocol.CallSessionBlocking(
+            b2Ep,
+            PkgAuxSvcRingBase,
+            KvOpCheckGopLease,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if b2GopOk != SipServiceProtocol.RpcOk || r0 == 0UL {
+            CloseAuxSvc(b2Ep, b2Ring)
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925CUL
+        }
+
+        let _ = WriteDirRingLiteral(PkgAuxSvcRingBase, qoiId)
+        var tag1 uint64 = 0UL
+        let det1St = SipServiceProtocol.CallSessionBlocking(
+            b2Ep,
+            PkgAuxSvcRingBase,
+            KvOpCheckDetachedLaunch,
+            0U,
+            ctx.AllocReqId(),
+            uint64(qoiId.Length),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out tag1,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = WriteDirRingLiteral(PkgAuxSvcRingBase, qoiId)
+        var tag2 uint64 = 0UL
+        let det2St = SipServiceProtocol.CallSessionBlocking(
+            b2Ep,
+            PkgAuxSvcRingBase,
+            KvOpCheckDetachedLaunch,
+            0U,
+            ctx.AllocReqId(),
+            uint64(qoiId.Length),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out tag2,
+            out r1,
+            out r2,
+            out r3
+        )
+        CloseAuxSvc(b2Ep, b2Ring)
+        if det1St != SipServiceProtocol.RpcOk ||
+            det2St != SipServiceProtocol.RpcOk ||
+            tag1 == 0UL ||
+            tag2 == 0UL ||
+            tag1 == tag2 {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925DUL
+        }
+
+        var reapPolls int32 = 0
+        while reapPolls < 20 {
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, 5000000UL, out wIdx)
+            let _ = FindServiceStatus(ctx, ServiceTagSvcB2, out h2, out rs2)
+            reapPolls = reapPolls + 1
+        }
+
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.drvbridge-1.0.0.bpkg", out bpkgBytes) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925EUL
+        }
+        let drvSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if drvSt != SipServiceProtocol.RpcOk || r2 != ServiceTagSvcDrv {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD925FUL
+        }
+
+        var drvEp uint64 = 0UL
+        var drvRing uint64 = 0UL
+        var hidEp uint64 = 0UL
+        var hidRing uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            ServiceTagSvcDrv,
+            PkgKvRingBase,
+            ctx.AllocReqId(),
+            out drvEp,
+            out drvRing
+        ) ||
+            !ShellServiceConnector
+            .ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
             InputNetworkProtocol.ServiceTagHidIn,
-            PkgSamHidRingBase,
+            PkgHidRingBase,
             ctx.AllocReqId(),
             out hidEp,
-            out hidRingVmo
+            out hidRing
         ) {
-            CloseKv(samEp, samRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9253UL
+            if drvEp != 0UL {
+                CloseKv(drvEp, drvRing)
+            }
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9260UL
         }
 
         var drain int32 = 0
         while drain < 16 {
             let drSt = SipServiceProtocol.CallSessionBlocking(
                 hidEp,
-                PkgSamHidRingBase,
+                PkgHidRingBase,
                 InputNetworkProtocol.HidOpAwaitEvents,
                 0U,
                 ctx.AllocReqId(),
@@ -1333,7 +1665,7 @@ public shared class PackageSecurityRunner {
 
         if SipServiceProtocol.CallSessionBlocking(
             hidEp,
-            PkgSamHidRingBase,
+            PkgHidRingBase,
             InputNetworkProtocol.HidOpQueryStatus,
             0U,
             ctx.AllocReqId(),
@@ -1347,193 +1679,41 @@ public shared class PackageSecurityRunner {
             out r1,
             out r2,
             out r3
-        ) != SipServiceProtocol
-            .RpcOk {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9254UL
+        ) != SipServiceProtocol.RpcOk {
+            CloseSvcAndHid(drvEp, drvRing, hidEp, hidRing)
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9261UL
         }
-        let baseX = r1 & 0xFFFFFFFFUL
-        let baseY = r1 >> 32
         let baseKeys = r2 & 0xFFFFFFFFUL
         let baseMoves = r2 >> 32
-        let baseBtns = r3 & 0xFFFFFFFFUL
 
-        let kbdDesc = [40]uint8{}
-        kbdDesc[0] = 0x05U
-        kbdDesc[1] = 0x01U
-        kbdDesc[2] = 0x09U
-        kbdDesc[3] = 0x06U
-        kbdDesc[4] = 0xA1U
-        kbdDesc[5] = 0x01U
-        kbdDesc[6] = 0x85U
-        kbdDesc[7] = 0x01U
-        kbdDesc[8] = 0x05U
-        kbdDesc[9] = 0x07U
-        kbdDesc[10] = 0x19U
-        kbdDesc[11] = 0xE0U
-        kbdDesc[12] = 0x29U
-        kbdDesc[13] = 0xE7U
-        kbdDesc[14] = 0x75U
-        kbdDesc[15] = 0x01U
-        kbdDesc[16] = 0x95U
-        kbdDesc[17] = 0x08U
-        kbdDesc[18] = 0x81U
-        kbdDesc[19] = 0x02U
-        kbdDesc[20] = 0x75U
-        kbdDesc[21] = 0x08U
-        kbdDesc[22] = 0x95U
-        kbdDesc[23] = 0x01U
-        kbdDesc[24] = 0x81U
-        kbdDesc[25] = 0x01U
-        kbdDesc[26] = 0x19U
-        kbdDesc[27] = 0x00U
-        kbdDesc[28] = 0x29U
-        kbdDesc[29] = 0x65U
-        kbdDesc[30] = 0x75U
-        kbdDesc[31] = 0x08U
-        kbdDesc[32] = 0x95U
-        kbdDesc[33] = 0x06U
-        kbdDesc[34] = 0x81U
-        kbdDesc[35] = 0x00U
-        kbdDesc[36] = 0xC0U
-
-        if !LoadSamSimReportDesc(ctx, samEp, 1UL, kbdDesc, 37) {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9255UL
-        }
-
-        let mouseDesc = [56]uint8{}
-        mouseDesc[0] = 0x05U
-        mouseDesc[1] = 0x01U
-        mouseDesc[2] = 0x09U
-        mouseDesc[3] = 0x02U
-        mouseDesc[4] = 0xA1U
-        mouseDesc[5] = 0x01U
-        mouseDesc[6] = 0x85U
-        mouseDesc[7] = 0x02U
-        mouseDesc[8] = 0x09U
-        mouseDesc[9] = 0x01U
-        mouseDesc[10] = 0xA1U
-        mouseDesc[11] = 0x00U
-        mouseDesc[12] = 0x05U
-        mouseDesc[13] = 0x09U
-        mouseDesc[14] = 0x19U
-        mouseDesc[15] = 0x01U
-        mouseDesc[16] = 0x29U
-        mouseDesc[17] = 0x03U
-        mouseDesc[18] = 0x15U
-        mouseDesc[19] = 0x00U
-        mouseDesc[20] = 0x25U
-        mouseDesc[21] = 0x01U
-        mouseDesc[22] = 0x95U
-        mouseDesc[23] = 0x03U
-        mouseDesc[24] = 0x75U
-        mouseDesc[25] = 0x01U
-        mouseDesc[26] = 0x81U
-        mouseDesc[27] = 0x02U
-        mouseDesc[28] = 0x95U
-        mouseDesc[29] = 0x01U
-        mouseDesc[30] = 0x75U
-        mouseDesc[31] = 0x05U
-        mouseDesc[32] = 0x81U
-        mouseDesc[33] = 0x01U
-        mouseDesc[34] = 0x05U
-        mouseDesc[35] = 0x01U
-        mouseDesc[36] = 0x09U
-        mouseDesc[37] = 0x30U
-        mouseDesc[38] = 0x09U
-        mouseDesc[39] = 0x31U
-        mouseDesc[40] = 0x15U
-        mouseDesc[41] = 0x81U
-        mouseDesc[42] = 0x25U
-        mouseDesc[43] = 0x7FU
-        mouseDesc[44] = 0x75U
-        mouseDesc[45] = 0x08U
-        mouseDesc[46] = 0x95U
-        mouseDesc[47] = 0x02U
-        mouseDesc[48] = 0x81U
-        mouseDesc[49] = 0x06U
-        mouseDesc[50] = 0xC0U
-        mouseDesc[51] = 0xC0U
-
-        if !LoadSamSimReportDesc(ctx, samEp, 3UL, mouseDesc, 52) {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9256UL
-        }
-
-        let report = [16]uint8{}
-        let wire = [64]uint8{}
-        report[0] = 0x01U
-        report[1] = 0x02U
-        report[2] = 0x00U
-        report[3] = 0x16U
-        var k int32 = 4
-        while k < 9 {
-            report[k] = 0U
-            k = k + 1
-        }
-        let kbdFrameLen = BuildSshHidEventFrame(0x2AU, 1U, report, 9, wire)
-
-        wire[18] = wire[18] ^ 0x01U
-        var txType uint8 = 0U
-        var txSeq uint8 = 0U
-        if !InjectSamSimFrame(ctx, samEp, wire, kbdFrameLen, out txType, out txSeq) ||
-            txType != 0x04U ||
-            txSeq != 0x00U {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9257UL
-        }
-
-        wire[18] = wire[18] ^ 0x01U
-        if !InjectSamSimFrame(ctx, samEp, wire, kbdFrameLen, out txType, out txSeq) ||
-            txType != 0x40U ||
-            txSeq != 0x2AU {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9258UL
-        }
-
-        report[1] = 0x00U
-        report[3] = 0x00U
-        let kbdUpLen = BuildSshHidEventFrame(0x2BU, 1U, report, 9, wire)
-        if !InjectSamSimFrame(ctx, samEp, wire, kbdUpLen, out txType, out txSeq) || txType != 0x40U || txSeq != 0x2BU {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD9259UL
-        }
-
-        report[0] = 0x02U
-        report[1] = 0x01U
-        report[2] = 0x14U
-        report[3] = 0xF6U
-        let mouseDownLen = BuildSshHidEventFrame(0x2CU, 3U, report, 4, wire)
-        if !InjectSamSimFrame(ctx, samEp, wire, mouseDownLen, out txType, out txSeq) ||
-            txType != 0x40U ||
-            txSeq != 0x2CU {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD925AUL
-        }
-
-        report[1] = 0x00U
-        report[2] = 0x00U
-        report[3] = 0x00U
-        let mouseUpLen = BuildSshHidEventFrame(0x2DU, 3U, report, 4, wire)
-        if !InjectSamSimFrame(ctx, samEp, wire, mouseUpLen, out txType, out txSeq) ||
-            txType != 0x40U ||
-            txSeq != 0x2DU {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD925BUL
+        let expectedKey = (uint64(InputNetworkProtocol.ModShift) << 16) | 0x53UL
+        let injSt = SipServiceProtocol.CallSessionBlocking(
+            drvEp,
+            PkgKvRingBase,
+            KvOpCheckHidInject,
+            InputNetworkProtocol.HidInjectFlagKey | InputNetworkProtocol.HidInjectFlagMotion,
+            ctx.AllocReqId(),
+            expectedKey,
+            (10UL << 32) | 20UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if injSt != SipServiceProtocol.RpcOk {
+            CloseSvcAndHid(drvEp, drvRing, hidEp, hidRing)
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9262UL
         }
 
         let evSt = SipServiceProtocol.CallSessionBlocking(
             hidEp,
-            PkgSamHidRingBase,
+            PkgHidRingBase,
             InputNetworkProtocol.HidOpAwaitEvents,
             0U,
             ctx.AllocReqId(),
@@ -1548,16 +1728,15 @@ public shared class PackageSecurityRunner {
             out r2,
             out r3
         )
-        let expectedKey = (uint64(InputNetworkProtocol.ModShift) << 16) | 0x53UL
         if evSt != SipServiceProtocol.RpcOk || (r0 & 0xFFFFFFFFUL) != expectedKey {
-            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
-            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-            return 0xDEAD925CUL
+            CloseSvcAndHid(drvEp, drvRing, hidEp, hidRing)
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9263UL
         }
 
         let qsSt = SipServiceProtocol.CallSessionBlocking(
             hidEp,
-            PkgSamHidRingBase,
+            PkgHidRingBase,
             InputNetworkProtocol.HidOpQueryStatus,
             0U,
             ctx.AllocReqId(),
@@ -1572,200 +1751,117 @@ public shared class PackageSecurityRunner {
             out r2,
             out r3
         )
-        let newX = r1 & 0xFFFFFFFFUL
-        let newY = r1 >> 32
         let newKeys = r2 & 0xFFFFFFFFUL
         let newMoves = r2 >> 32
-        let newBtns = r3 & 0xFFFFFFFFUL
-        CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+        CloseSvcAndHid(drvEp, drvRing, hidEp, hidRing)
+        if qsSt != SipServiceProtocol.RpcOk || newKeys != (baseKeys + 1UL) || newMoves != (baseMoves + 1UL) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9264UL
+        }
 
-        let rmSam = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
-        if qsSt != SipServiceProtocol.RpcOk ||
-            newKeys != (baseKeys + 1UL) ||
-            newMoves != (baseMoves + 1UL) ||
-            newBtns != (baseBtns + 1UL) ||
-            (newX == baseX && newY == baseY) {
-            return 0xDEAD925DUL
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/basalt.official-svc-1.0.0.bpkg", out bpkgBytes) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9265UL
         }
-        if rmSam != SipServiceProtocol.RpcOk {
-            return 0xDEAD925EUL
+        let offSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if offSt != SipServiceProtocol.RpcOk ||
+            r0 != uint64(BpkgProtocol.TierOfficialRelease) ||
+            r1 != uint64(BpkgProtocol.KindService) ||
+            r2 != ServiceTagSvcOff {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9266UL
         }
-        var dummyHealthy uint32 = 0U
-        var dummyRestarts uint32 = 0U
-        if FindServiceStatus(ctx, ServiceTagSvcSam, out dummyHealthy, out dummyRestarts) {
-            return 0xDEAD925FUL
+
+        var offEp uint64 = 0UL
+        var offRing uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            ServiceTagSvcOff,
+            PkgKvRingBase,
+            ctx.AllocReqId(),
+            out offEp,
+            out offRing
+        ) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9267UL
+        }
+        let offInfoSt = SipServiceProtocol.CallSessionBlocking(
+            offEp,
+            PkgKvRingBase,
+            KvOpQueryInfo,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        CloseKv(offEp, offRing)
+        if offInfoSt != SipServiceProtocol.RpcOk || r0 != 0x00010000UL || r1 != 1UL {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD9268UL
+        }
+
+        let rmOff = CallPkgRemove(ctx, "basalt.official-svc", BpkgProtocol.PkgFlagPurgeAppData)
+        let rmDrv = CallPkgRemove(ctx, "acme.drvbridge", BpkgProtocol.PkgFlagPurgeAppData)
+        let rmDep = CallPkgRemove(ctx, "acme.dep", BpkgProtocol.PkgFlagPurgeAppData)
+        let rmBun = CallPkgRemove(ctx, "acme.bundle", BpkgProtocol.PkgFlagPurgeAppData)
+        let rmQoi = CallPkgRemove(ctx, "basalt.qoi-inspector", BpkgProtocol.PkgFlagPurgeAppData)
+        if rmOff != SipServiceProtocol.RpcOk ||
+            rmDrv != SipServiceProtocol.RpcOk ||
+            rmDep != SipServiceProtocol.RpcOk ||
+            rmBun != SipServiceProtocol.RpcOk ||
+            rmQoi != SipServiceProtocol.RpcOk {
+            return 0xDEAD9269UL
+        }
+
+        var dummyH uint32 = 0U
+        var dummyR uint32 = 0U
+        if FindServiceStatus(ctx, ServiceTagSvcB1, out dummyH, out dummyR) ||
+            FindServiceStatus(ctx, ServiceTagSvcB2, out dummyH, out dummyR) ||
+            FindServiceStatus(ctx, ServiceTagSvcDep, out dummyH, out dummyR) ||
+            FindServiceStatus(ctx, ServiceTagSvcDrv, out dummyH, out dummyR) ||
+            FindServiceStatus(ctx, ServiceTagSvcOff, out dummyH, out dummyR) {
+            return 0xDEAD926AUL
         }
         return 0UL
     }
 
-    /// Loads one raw HID Report Descriptor into `SVC.SAM` via `SamOpLoadSimReportDesc`.
+    /// Best-effort cleanup removing all five temporary neutral fixture packages if an intermediate check fails.
     /// @param ctx Active shell IPC context.
-    /// @param samEp Connected `SVC.SAM` client endpoint handle.
-    /// @param iid Target Surface HID instance identifier.
-    /// @param desc Raw USB HID Report Descriptor bytes.
-    /// @param descLen Byte length of <paramref name="desc"/>.
-    /// @returns True when `SVC.SAM` parsed and stored the descriptor cleanly.
-    private func LoadSamSimReportDesc(ctx ShellContext, samEp uint64, iid uint64, desc[]uint8, descLen int32) bool {
-        var i int32 = 0
-        while i < descLen {
-            SipAbi.WriteU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + uint64(i), desc[i])
-            i = i + 1
-        }
-        SipAbi.MemoryFence()
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        return SipServiceProtocol.CallSessionBlocking(
-            samEp,
-            PkgKvRingBase,
-            SamOpLoadSimReportDesc,
-            0U,
-            ctx.AllocReqId(),
-            uint64(descLen),
-            iid,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        ) == SipServiceProtocol.RpcOk
+    private func CleanupNeutralPackages(ctx ShellContext) void {
+        let _ = CallPkgRemove(ctx, "basalt.official-svc", BpkgProtocol.PkgFlagPurgeAppData)
+        let _ = CallPkgRemove(ctx, "acme.drvbridge", BpkgProtocol.PkgFlagPurgeAppData)
+        let _ = CallPkgRemove(ctx, "acme.dep", BpkgProtocol.PkgFlagPurgeAppData)
+        let _ = CallPkgRemove(ctx, "acme.bundle", BpkgProtocol.PkgFlagPurgeAppData)
+        let _ = CallPkgRemove(ctx, "basalt.qoi-inspector", BpkgProtocol.PkgFlagPurgeAppData)
     }
 
-    /// Sends one simulated SSH v2 RX wire frame to `SVC.SAM` and validates the 10-byte ACK/NAK response framing.
-    /// @param ctx Active shell IPC context.
-    /// @param samEp Connected `SVC.SAM` client endpoint handle.
-    /// @param frame Wire-encoded SSH v2 frame bytes.
-    /// @param frameLen Byte length of <paramref name="frame"/>.
-    /// @param outTxType Receives the captured SSH control frame type (`0x40` ACK or `0x04` NAK).
-    /// @param outTxSeq Receives the captured SSH control frame sequence number.
-    /// @returns True when a valid 10-byte `AA 55 ... FF FF` control frame was returned.
-    private func InjectSamSimFrame(
-        ctx ShellContext,
-        samEp uint64,
-        frame[]uint8,
-        frameLen int32,
-        out outTxType uint8,
-        out outTxSeq uint8
-    ) bool {
-        outTxType = 0U
-        outTxSeq = 0U
-        var i int32 = 0
-        while i < frameLen {
-            SipAbi.WriteU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + uint64(i), frame[i])
-            i = i + 1
-        }
-        SipAbi.MemoryFence()
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        if SipServiceProtocol.CallSessionBlocking(
-            samEp,
-            PkgKvRingBase,
-            SamOpInjectSimRx,
-            0U,
-            ctx.AllocReqId(),
-            uint64(frameLen),
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        ) != SipServiceProtocol.RpcOk ||
-            r0 != 10UL {
-            return false
-        }
-        let b0 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 0UL)
-        let b1 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 1UL)
-        let b8 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 8UL)
-        let b9 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 9UL)
-        if b0 != 0xAAU || b1 != 0x55U || b8 != 0xFFU || b9 != 0xFFU {
-            return false
-        }
-        outTxType = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 2UL)
-        outTxSeq = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 5UL)
-        return true
+    /// Closes an ephemeral secondary fixture service session mapped at <see cref="PkgAuxSvcRingBase"/>.
+    /// @param ep Client endpoint handle.
+    /// @param ringVmo Client 4 KB ring VMO handle.
+    private func CloseAuxSvc(ep uint64, ringVmo uint64) void {
+        let _ = SipAbi.CapRevoke(ep, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgAuxSvcRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(ringVmo, 1UL)
     }
 
-    /// Encodes one sequenced SSH v2 `DATA_SEQ` Surface HID input-report event frame (`TC=0x15, TID=0x02, CID=0x00, RQID=0x0015`).
-    /// @param seq SSH sequence number (`0..255`).
-    /// @param iid Surface HID instance identifier.
-    /// @param report Raw HID input report bytes.
-    /// @param reportLen Byte length of <paramref name="report"/>.
-    /// @param dst Output wire frame buffer.
-    /// @returns Exact encoded wire byte length.
-    private func BuildSshHidEventFrame(seq uint8, iid uint8, report[]uint8, reportLen int32, dst[]uint8) int32 {
-        let payLen = 8 + reportLen
-        dst[0] = 0xAAU
-        dst[1] = 0x55U
-        dst[2] = 0x80U
-        dst[3] = uint8(payLen & 0xFF)
-        dst[4] = uint8((payLen >> 8) & 0xFF)
-        dst[5] = seq
-        let hdrCrc = ComputeSshCrc16(dst, 2, 4)
-        dst[6] = uint8(hdrCrc & 0xFFU)
-        dst[7] = uint8((hdrCrc >> 8) & 0xFFU)
-
-        dst[8] = 0x80U
-        dst[9] = 0x15U
-        dst[10] = 0x00U
-        dst[11] = 0x02U
-        dst[12] = iid
-        dst[13] = 0x15U
-        dst[14] = 0x00U
-        dst[15] = 0x00U
-        var i int32 = 0
-        while i < reportLen {
-            dst[16 + i] = report[i]
-            i = i + 1
-        }
-        let payCrc = ComputeSshCrc16(dst, 8, payLen)
-        dst[8 + payLen] = uint8(payCrc & 0xFFU)
-        dst[9 + payLen] = uint8((payCrc >> 8) & 0xFFU)
-        return 10 + payLen
-    }
-
-    /// Computes CRC-16/CCITT-FALSE (`0xFFFF` initial value, `0x1021` polynomial) over a byte slice.
-    /// @param buf Source byte array.
-    /// @param off Starting byte offset.
-    /// @param len Byte length.
-    /// @returns Computed 16-bit CRC value.
-    private func ComputeSshCrc16(buf[]uint8, off int32, len int32) uint16 {
-        var crc uint32 = 0xFFFFU
-        var i int32 = 0
-        while i < len {
-            crc = crc ^ (uint32(buf[off + i]) << 8)
-            var b int32 = 0
-            while b < 8 {
-                if (crc & 0x8000U) != 0U {
-                    crc = ((crc << 1) ^ 0x1021U) & 0xFFFFU
-                } else {
-                    crc = (crc << 1) & 0xFFFFU
-                }
-                b = b + 1
-            }
-            i = i + 1
-        }
-        return uint16(crc)
-    }
-
-    /// Closes both the `SVC.SAM` and `HID.IN` test sessions and unmaps their 4 KB ring VMOs.
-    /// @param samEp `SVC.SAM` client endpoint handle.
-    /// @param samRingVmo `SVC.SAM` client ring VMO handle.
+    /// Closes both a fixture service session mapped at <see cref="PkgKvRingBase"/> and a `HID.IN` session mapped at <see cref="PkgHidRingBase"/>.
+    /// @param svcEp Service client endpoint handle.
+    /// @param svcRingVmo Service client ring VMO handle.
     /// @param hidEp `HID.IN` client endpoint handle.
     /// @param hidRingVmo `HID.IN` client ring VMO handle.
-    private func CloseSamAndHid(samEp uint64, samRingVmo uint64, hidEp uint64, hidRingVmo uint64) void {
-        CloseKv(samEp, samRingVmo)
+    private func CloseSvcAndHid(svcEp uint64, svcRingVmo uint64, hidEp uint64, hidRingVmo uint64) void {
+        CloseKv(svcEp, svcRingVmo)
         let _ = SipAbi.CapRevoke(hidEp, 0UL)
-        let _ = SipAbi.VmoUnmap(0UL, hidRingVmo, PkgSamHidRingBase, 0UL, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, hidRingVmo, PkgHidRingBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(hidRingVmo, 1UL)
     }
 
@@ -2218,7 +2314,7 @@ public shared class PackageSecurityRunner {
             return 0xDEAD927CUL
         }
 
-        let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)
+        let exec = CommandExecutor(ctx, 0UL, 2000000000UL)
         let parsedCmd = ParsedCommandLine()
         let tbl = ConsoleTable()
         let cmdStr = "pkg run local.kvcli echo console-ok"
@@ -2496,10 +2592,10 @@ public shared class PackageSecurityRunner {
     /// Writes the deterministic Ed25519 test fixture Root CA public key into a session ring pin slot.
     /// @param pinAddr Mapped virtual address of `PinnedKeyRingOffset`.
     private func WriteDefaultTestCaPin(pinAddr uint64) void {
-        SipAbi.WriteU64(pinAddr + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
-        SipAbi.WriteU64(pinAddr + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
-        SipAbi.WriteU64(pinAddr + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
-        SipAbi.WriteU64(pinAddr + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
+        SipAbi.WriteU64(pinAddr + 0UL, TestRootCaPub0)
+        SipAbi.WriteU64(pinAddr + 8UL, TestRootCaPub1)
+        SipAbi.WriteU64(pinAddr + 16UL, TestRootCaPub2)
+        SipAbi.WriteU64(pinAddr + 24UL, TestRootCaPub3)
     }
 
     /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.

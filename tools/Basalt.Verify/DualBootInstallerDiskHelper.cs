@@ -42,6 +42,9 @@ namespace Basalt.Verify
             0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
         ];
 
+        /// <summary>Starting LBA of the single GPT BasaltFS partition created by <see cref="BuildBasaltFsDataDisk"/> (1 MB).</summary>
+        internal const ulong BasaltDataPartitionFirstLba = 2048UL;
+
         /// <summary>Dedicated BasaltFS GPT partition type GUID matching SipServiceProtocol.BasaltFsPartitionGuidLow/High.</summary>
         private static readonly byte[] BasaltFsTypeGuid =
         [
@@ -51,6 +54,9 @@ namespace Basalt.Verify
 
         /// <summary>Deterministic 4,096-byte canary stored in \EFI\Microsoft\Boot\bootmgfw.efi on the dual-boot target ESP.</summary>
         private static readonly byte[] BootMgfwCanary = BuildBootMgfwCanary();
+
+        /// <summary>Deterministic 2,200,000-byte foreign fallback EFI loader canary exceeding the installer's 2 MB staging buffer.</summary>
+        private static readonly byte[] ForeignFallbackLoaderCanary = BuildForeignFallbackLoaderCanary();
 
         /// <summary>Builds a 320 MB GPT live USB installer disk wrapping the signed 254 MB Base OS ESP plus a 64 MB BasaltFS partition.</summary>
         /// <param name="baseEspPath">Existing signed 256 MB Base OS ESP raw disk image path.</param>
@@ -102,10 +108,125 @@ namespace Basalt.Verify
             fs.Flush(flushToDisk: false);
         }
 
-        /// <summary>Builds a 256 MB dual-boot GPT target disk containing a 48 MB FAT32 ESP with \EFI\Microsoft\Boot\bootmgfw.efi, a 32 MB foreign Basic Data partition canary, and ~174 MB unallocated space.</summary>
+        /// <summary>Builds a sparse GPT disk image of <paramref name="totalBytes"/> containing one empty 8-sector-aligned BasaltFS partition starting at LBA 2048.</summary>
+        /// <param name="diskPath">Destination raw disk image path.</param>
+        /// <param name="totalBytes">Total disk size in bytes (must be at least 32 MB and a multiple of 512 bytes).</param>
+        internal static void BuildBasaltFsDataDisk(string diskPath, ulong totalBytes)
+        {
+            if (totalBytes < 32UL * 1024UL * 1024UL || (totalBytes & 511UL) != 0UL)
+            {
+                throw new ArgumentOutOfRangeException(nameof(totalBytes), "BasaltFS data disk must be at least 32 MB and 512-byte aligned");
+            }
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            ulong totalSectors = totalBytes / 512UL;
+            ulong lastUsable = totalSectors - 34UL;
+            ulong partSectors = ((lastUsable - BasaltDataPartitionFirstLba) + 1UL) & ~7UL;
+            ulong partLast = BasaltDataPartitionFirstLba + partSectors - 1UL;
+
+            byte[] entries = new byte[16384];
+            BasaltFsTypeGuid.CopyTo(entries, 0);
+            byte[] uniqGuid =
+            [
+                0xB5, 0xA1, 0x70, 0xD1, 0x00, 0x00, 0x40, 0x00,
+                0x80, 0x00, 0xBA, 0x5A, 0x17, 0x00, 0x00, 0xD1
+            ];
+            uniqGuid.CopyTo(entries, 16);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), BasaltDataPartitionFirstLba);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), partLast);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(48, 8), 0UL);
+            Encoding.Unicode.GetBytes("BasaltFS").CopyTo(entries, 56);
+
+            byte[] diskGuid =
+            [
+                0xD1, 0x00, 0x00, 0x17, 0x5A, 0xBA, 0x40, 0x00,
+                0x80, 0x00, 0x42, 0x41, 0x53, 0x41, 0x4C, 0x54
+            ];
+            uint entriesCrc = ComputeCrc32(entries);
+            byte[] mbr = BuildProtectiveMbr(totalSectors);
+            byte[] primaryHdr = BuildGptHeader(1UL, totalSectors - 1UL, 2UL, lastUsable, diskGuid, entriesCrc);
+            byte[] backupHdr = BuildGptHeader(totalSectors - 1UL, 1UL, totalSectors - 33UL, lastUsable, diskGuid, entriesCrc);
+
+            using var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            fs.SetLength((long)totalBytes);
+            WriteAt(fs, 0L, mbr);
+            WriteAt(fs, 512L, primaryHdr);
+            WriteAt(fs, 1024L, entries);
+            WriteAt(fs, (long)((totalSectors - 33UL) * 512UL), entries);
+            WriteAt(fs, (long)((totalSectors - 1UL) * 512UL), backupHdr);
+            fs.Flush(flushToDisk: false);
+        }
+
+        /// <summary>Reads at most <paramref name="maxBytes"/> starting at the GPT BasaltFS partition offset (<see cref="BasaltDataPartitionFirstLba"/>).</summary>
+        /// <param name="diskPath">Raw GPT disk image path created by <see cref="BuildBasaltFsDataDisk"/>.</param>
+        /// <param name="maxBytes">Maximum leading partition bytes to read.</param>
+        /// <returns>Byte array holding the leading slice of the BasaltFS partition.</returns>
+        internal static byte[] ReadBasaltPartitionPrefixBytes(string diskPath, int maxBytes)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long startOff = (long)(BasaltDataPartitionFirstLba * 512UL);
+            if (fs.Length <= startOff)
+            {
+                return [];
+            }
+            fs.Seek(startOff, SeekOrigin.Begin);
+            int toRead = (int)Math.Min(fs.Length - startOff, maxBytes);
+            byte[] buf = new byte[toRead];
+            int total = 0;
+            while (total < toRead)
+            {
+                int n = fs.Read(buf, total, toRead - total);
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return buf;
+        }
+
+        /// <summary>Builds a 64 MB MBR disk containing a foreign Linux partition and a stale BasaltFS superblock magic at LBA 8 to verify whole-disk write refusal.</summary>
+        /// <param name="diskPath">Destination 64 MB disk image path.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildMbrWithStaleLba8BasaltDisk(string diskPath, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 131072UL;
+            byte[] mbr = new byte[512];
+            mbr[0x1BE + 4] = 0x83;
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(0x1BE + 8, 4), 2048u);
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(0x1BE + 12, 4), (uint)(totalSectors - 2048UL));
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+
+            byte[] staleSb = new byte[512];
+            BinaryPrimitives.WriteUInt64LittleEndian(staleSb.AsSpan(0, 8), 0xBA5A174653563031UL);
+            BinaryPrimitives.WriteUInt64LittleEndian(staleSb.AsSpan(8, 8), 7UL);
+
+            byte[] canary = new byte[4096];
+            Encoding.ASCII.GetBytes("FOREIGN_MBR_DATA_STALE_LBA8_CANARY").CopyTo(canary, 0);
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, 0L, mbr);
+                WriteAt(fs, 8L * 512L, staleSb);
+                WriteAt(fs, 2048L * 512L, canary);
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Builds a 256 MB dual-boot GPT target disk containing a 48 MB FAT32 ESP with \EFI\Microsoft\Boot\bootmgfw.efi and a >2 MB foreign fallback loader, a 32 MB foreign Basic Data partition canary, and ~174 MB unallocated space.</summary>
         /// <param name="diskPath">Destination 256 MB target raw disk image path.</param>
         /// <param name="foreignCanarySha256">Receives the SHA-256 digest of the entire 32 MB foreign Basic Data partition.</param>
-        internal static void BuildDualBootTargetDisk(string diskPath, out byte[] foreignCanarySha256)
+        /// <param name="isArm64">True to populate \EFI\BOOT\BOOTAA64.EFI, false for \EFI\BOOT\BOOTX64.EFI.</param>
+        internal static void BuildDualBootTargetDisk(string diskPath, out byte[] foreignCanarySha256, bool isArm64 = false)
         {
             if (File.Exists(diskPath))
             {
@@ -155,11 +276,15 @@ namespace Basalt.Verify
             WriteAt(fs, (long)((TargetDiskTotalSectors - 33UL) * 512UL), entries);
             WriteAt(fs, (long)((TargetDiskTotalSectors - 1UL) * 512UL), backupHdr);
 
+            string fallbackRel = isArm64 ? "EFI/BOOT/BOOTAA64.EFI" : "EFI/BOOT/BOOTX64.EFI";
             FormatFat32PartitionWithFiles(
                 fs,
                 TargetEspFirstLba,
                 (uint)TargetEspSectorCount,
-                [("EFI/MICROSOFT/BOOT/BOOTMGFW.EFI", BootMgfwCanary)]);
+                [
+                    ("EFI/MICROSOFT/BOOT/BOOTMGFW.EFI", BootMgfwCanary),
+                    (fallbackRel, ForeignFallbackLoaderCanary)
+                ]);
 
             byte[] foreignBytes = new byte[TargetForeignSectorCount * 512UL];
             ulong rng = 0x57494E313143414EUL;
@@ -328,9 +453,17 @@ namespace Basalt.Verify
             }
 
             string kernName = isArm64 ? "BOOTAA64.EFI" : "BOOTX64.EFI";
+            string backupRel = isArm64 ? "EFI/BOOT/BOOTAA64.OLD" : "EFI/BOOT/BOOTX64.OLD";
+            byte[] backupBytes = ReadFileBytes(fs, fat, backupRel);
+            if (!backupBytes.AsSpan().SequenceEqual(ForeignFallbackLoaderCanary))
+            {
+                throw new InvalidOperationException($"NON-DESTRUCTIVE VIOLATION: {backupRel} did not preserve the original >2 MB foreign fallback loader byte-for-byte");
+            }
+
             string[] expectedFiles =
             [
                 $"EFI/BOOT/{kernName}",
+                backupRel,
                 "EFI/BOOT/BASALT.SLOT",
                 $"EFI/BASALT/{kernName}",
                 "EFI/BASALT/BOOT.CFG",
@@ -352,6 +485,291 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"Installed target ESP missing required file '{relPath}'");
                 }
             }
+        }
+
+        /// <summary>Verifies that the preserved foreign fallback backup (`BOOTX64.OLD` or `BOOTAA64.OLD`) on the dual-boot ESP still matches the original 2.2 MB foreign loader byte-for-byte.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="isArm64">True for BOOTAA64.OLD, false for BOOTX64.OLD.</param>
+        internal static void VerifyForeignFallbackBackupIntact(string diskPath, bool isArm64)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, TargetEspFirstLba);
+            string backupRel = isArm64 ? "EFI/BOOT/BOOTAA64.OLD" : "EFI/BOOT/BOOTX64.OLD";
+            byte[] backupBytes = ReadFileBytes(fs, fat, backupRel);
+            if (!backupBytes.AsSpan().SequenceEqual(ForeignFallbackLoaderCanary))
+            {
+                throw new InvalidOperationException($"Foreign fallback backup '{backupRel}' was modified or lost");
+            }
+        }
+
+        /// <summary>Verifies that <paramref name="relPath"/> is absent from the FAT32 ESP starting at <paramref name="espFirstLba"/>.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="relPath">Slash-delimited relative path expected to be absent.</param>
+        internal static void VerifyEspFileAbsent(string diskPath, ulong espFirstLba, string relPath)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            if (TryFindPath(fs, fat, relPath, out _, out _, out _, out _))
+            {
+                throw new InvalidOperationException($"Expected ESP file '{relPath}' to be absent, but it exists");
+            }
+        }
+
+        /// <summary>Flips one byte inside the trailing Authenticode signature region of <paramref name="relPath"/> so signature verification fails while the rest of the PE image stays identical.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="relPath">Slash-delimited relative path on the ESP.</param>
+        internal static void TamperEspFileTailByte(string diskPath, ulong espFirstLba, string relPath)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            if (!TryFindPath(fs, fat, relPath, out uint firstCl, out uint fileSize, out _, out _) || fileSize < 1024u)
+            {
+                throw new InvalidOperationException($"Cannot locate sufficiently large ESP file '{relPath}' for tail tamper");
+            }
+            uint clBytes = fat.SecPerClus * 512u;
+            uint targetByte = fileSize - 32u;
+            uint clSteps = targetByte / clBytes;
+            uint inClOff = targetByte % clBytes;
+            uint targetCl = AdvanceCluster(fs, fat, firstCl, clSteps);
+            long bytePos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(targetCl - 2u) * fat.SecPerClus)) * 512UL) + inClOff;
+            fs.Seek(bytePos, SeekOrigin.Begin);
+            int orig = fs.ReadByte();
+            fs.Seek(bytePos, SeekOrigin.Begin);
+            fs.WriteByte((byte)(orig ^ 0x40));
+            fs.Flush(flushToDisk: false);
+        }
+
+        /// <summary>Builds a 256 MB MBR-partitioned disk containing a foreign partition and canary bytes to test installer MBR refusal and erase override.</summary>
+        /// <param name="diskPath">Destination raw disk image path.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildMbrDisk(string diskPath, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 524288UL;
+            byte[] mbr = new byte[512];
+            mbr[0x1BE + 4] = 0x83;
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(0x1BE + 8, 4), 2048u);
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(0x1BE + 12, 4), (uint)(totalSectors - 2048UL));
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+
+            byte[] payload = new byte[4096];
+            Encoding.ASCII.GetBytes("FOREIGN_MBR_USER_DATA_CANARY_V1").CopyTo(payload, 0);
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, 0L, mbr);
+                WriteAt(fs, 2048L * 512L, payload);
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Builds a 256 MB raw unpartitioned disk containing an ext4 superblock magic (0xEF53 at byte 1080) to test non-empty data refusal.</summary>
+        /// <param name="diskPath">Destination raw disk image path.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildRawFilesystemDisk(string diskPath, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 524288UL;
+            byte[] ext4Sb = new byte[2048];
+            BinaryPrimitives.WriteUInt16LittleEndian(ext4Sb.AsSpan(1080, 2), 0xEF53);
+            Encoding.ASCII.GetBytes("RAW_EXT4_FILESYSTEM_CANARY").CopyTo(ext4Sb, 1144);
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, 0L, ext4Sb);
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Builds a 256 MB GPT disk with a corrupted primary GPT header CRC-32 to test damaged-GPT refusal.</summary>
+        /// <param name="diskPath">Destination raw disk image path.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildDamagedGptDisk(string diskPath, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 524288UL;
+            byte[] entries = new byte[16384];
+            BasicDataTypeGuid.CopyTo(entries, 0);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), 2048UL);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), 65535UL);
+
+            byte[] diskGuid = [0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            uint entCrc = ComputeCrc32(entries);
+            byte[] mbr = BuildProtectiveMbr(totalSectors);
+            byte[] primaryHdr = BuildGptHeader(1UL, totalSectors - 1UL, 2UL, totalSectors - 34UL, diskGuid, entCrc);
+            primaryHdr[16] ^= 0xFF;
+            byte[] backupHdr = BuildGptHeader(totalSectors - 1UL, 1UL, totalSectors - 33UL, totalSectors - 34UL, diskGuid, entCrc);
+            backupHdr[16] ^= 0xFF;
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, 0L, mbr);
+                WriteAt(fs, 512L, primaryHdr);
+                WriteAt(fs, 1024L, entries);
+                WriteAt(fs, (long)((totalSectors - 33UL) * 512UL), entries);
+                WriteAt(fs, (long)((totalSectors - 1UL) * 512UL), backupHdr);
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Builds a 256 MB disk whose LBA 0..33 are all zero while the final LBA still holds a surviving backup GPT header signature.</summary>
+        /// <param name="diskPath">Destination raw disk image path.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildBackupOnlyGptDisk(string diskPath, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 524288UL;
+            byte[] entries = new byte[16384];
+            byte[] diskGuid = [0x10, 0x20, 0x30, 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            uint entCrc = ComputeCrc32(entries);
+            byte[] backupHdr = BuildGptHeader(totalSectors - 1UL, 1UL, totalSectors - 33UL, totalSectors - 34UL, diskGuid, entCrc);
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, (long)((totalSectors - 33UL) * 512UL), entries);
+                WriteAt(fs, (long)((totalSectors - 1UL) * 512UL), backupHdr);
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Builds a 256 MB disk with a valid GPT whose AlternateLBA points to 192 MB (sector 393215), with either non-zero tail metadata (refused as gpt-bad) or zeroed trailing 33 sectors (accepted as grown VM disk).</summary>
+        /// <param name="diskPath">Destination 256 MB raw disk image path.</param>
+        /// <param name="zeroTrailing33">True to leave the final 33 sectors all zero (grown virtual disk), false to place non-zero RAID metadata at the end.</param>
+        /// <param name="diskSha256">Receives the full-disk SHA-256 digest before boot.</param>
+        internal static void BuildBadAlternateLbaGptDisk(string diskPath, bool zeroTrailing33, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSectors = 524288UL;
+            const ulong oldTotalSectors = 393216UL;
+            byte[] entries = new byte[16384];
+            BasicDataTypeGuid.CopyTo(entries, 0);
+            entries[16] = 0x51;
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), 2048UL);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), 65535UL);
+            Encoding.Unicode.GetBytes("OldData").CopyTo(entries, 56);
+
+            byte[] diskGuid = [0x33, 0x44, 0x55, 0x66, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            uint entCrc = ComputeCrc32(entries);
+            byte[] mbr = BuildProtectiveMbr(oldTotalSectors);
+            byte[] primaryHdr = BuildGptHeader(1UL, oldTotalSectors - 1UL, 2UL, oldTotalSectors - 34UL, diskGuid, entCrc);
+            byte[] oldBackupHdr = BuildGptHeader(oldTotalSectors - 1UL, 1UL, oldTotalSectors - 33UL, oldTotalSectors - 34UL, diskGuid, entCrc);
+
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength((long)(totalSectors * 512UL));
+                WriteAt(fs, 0L, mbr);
+                WriteAt(fs, 512L, primaryHdr);
+                WriteAt(fs, 1024L, entries);
+                WriteAt(fs, (long)((oldTotalSectors - 33UL) * 512UL), entries);
+                WriteAt(fs, (long)((oldTotalSectors - 1UL) * 512UL), oldBackupHdr);
+                if (!zeroTrailing33)
+                {
+                    byte[] raidTail = new byte[512];
+                    Encoding.ASCII.GetBytes("MDRAID_TAIL_METADATA_CANARY").CopyTo(raidTail, 0);
+                    WriteAt(fs, (long)((totalSectors - 4UL) * 512UL), raidTail);
+                }
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Finds the starting LBA and sector count of the first GPT BasaltFS partition on <paramref name="diskPath"/>.</summary>
+        /// <param name="diskPath">Raw GPT disk image path.</param>
+        /// <param name="firstLba">Receives the BasaltFS partition starting 512-byte LBA.</param>
+        /// <param name="sectorCount">Receives the BasaltFS partition length in 512-byte sectors.</param>
+        internal static void FindBasaltPartitionBounds(string diskPath, out ulong firstLba, out ulong sectorCount)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            byte[] entries = new byte[16384];
+            ReadAt(fs, 1024L, entries);
+            for (int i = 0; i < 128; i++)
+            {
+                int off = i * 128;
+                if (entries.AsSpan(off, 16).SequenceEqual(BasaltFsTypeGuid))
+                {
+                    ulong f = BinaryPrimitives.ReadUInt64LittleEndian(entries.AsSpan(off + 32, 8));
+                    ulong l = BinaryPrimitives.ReadUInt64LittleEndian(entries.AsSpan(off + 40, 8));
+                    if (l >= f)
+                    {
+                        firstLba = f;
+                        sectorCount = (l - f) + 1UL;
+                        return;
+                    }
+                }
+            }
+            throw new InvalidOperationException($"No GPT BasaltFS partition found in '{diskPath}'");
+        }
+
+        /// <summary>Computes the streaming SHA-256 digest of a contiguous sector range inside <paramref name="diskPath"/>.</summary>
+        /// <param name="diskPath">Raw disk image path.</param>
+        /// <param name="firstLba">Starting 512-byte LBA.</param>
+        /// <param name="sectorCount">Number of 512-byte sectors to hash.</param>
+        /// <returns>32-byte SHA-256 digest.</returns>
+        internal static byte[] ComputeRangeSha256(string diskPath, ulong firstLba, ulong sectorCount)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            fs.Seek((long)(firstLba * 512UL), SeekOrigin.Begin);
+            ulong remaining = sectorCount * 512UL;
+            byte[] buf = new byte[65536];
+            while (remaining > 0UL)
+            {
+                int want = (int)Math.Min((ulong)buf.Length, remaining);
+                int n = fs.Read(buf, 0, want);
+                if (n <= 0)
+                {
+                    throw new EndOfStreamException("Unexpected EOF while hashing sector range");
+                }
+                sha.AppendData(buf, 0, n);
+                remaining -= (ulong)n;
+            }
+            return sha.GetHashAndReset();
+        }
+
+        /// <summary>Replaces both BasaltFS superblock magics inside the GPT BasaltFS partition with the unrecognized pre-release value 0xBA5A174653563032 and returns the resulting partition bounds and SHA-256 digest.</summary>
+        /// <param name="diskPath">Installed GPT disk image path.</param>
+        /// <param name="firstLba">Receives the BasaltFS partition starting 512-byte LBA.</param>
+        /// <param name="sectorCount">Receives the BasaltFS partition length in 512-byte sectors.</param>
+        /// <param name="partitionSha256">Receives the SHA-256 digest of the entire BasaltFS partition after mutation.</param>
+        internal static void CorruptBasaltSuperblocks(string diskPath, out ulong firstLba, out ulong sectorCount, out byte[] partitionSha256)
+        {
+            FindBasaltPartitionBounds(diskPath, out firstLba, out sectorCount);
+            byte[] magic = new byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(magic, 0xBA5A174653563032UL);
+            using (var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                long pBase = (long)(firstLba * 512UL);
+                WriteAt(fs, pBase + 0L, magic);
+                WriteAt(fs, pBase + 4096L, magic);
+                fs.Flush(flushToDisk: false);
+            }
+            partitionSha256 = ComputeRangeSha256(diskPath, firstLba, sectorCount);
         }
 
         /// <summary>Creates a test-only 64 MB superfloppy FAT32 disk image containing `TESTCA.DER` for isolated QEMU HTTPS tests.</summary>
@@ -396,6 +814,220 @@ namespace Basalt.Verify
                 }
             }
             return string.Empty;
+        }
+
+        /// <summary>Reads the complete bytes of one file from a FAT32 ESP starting at <paramref name="espFirstLba"/>.</summary>
+        /// <param name="diskPath">Raw GPT disk or hybrid ISO path.</param>
+        /// <param name="espFirstLba">Starting 512-byte LBA of the FAT32 ESP partition.</param>
+        /// <param name="relPath">Slash-delimited relative path inside the ESP.</param>
+        /// <returns>File payload bytes.</returns>
+        internal static byte[] ReadEspFileBytes(string diskPath, ulong espFirstLba, string relPath)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            return ReadFileBytes(fs, fat, relPath);
+        }
+
+        /// <summary>Locates the starting 512-byte LBA of the embedded FAT32 ESP inside a GPT hybrid ISO or raw ESP disk image.</summary>
+        /// <param name="imagePath">Raw GPT disk or hybrid ISO image path.</param>
+        /// <param name="espFirstLba">Receives the ESP starting 512-byte LBA on success.</param>
+        /// <returns>True when a valid GPT EFI System Partition entry was found.</returns>
+        internal static bool TryFindEspStartLba(string imagePath, out ulong espFirstLba)
+        {
+            espFirstLba = 0UL;
+            using var fs = new FileStream(imagePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length < 34L * 512L)
+            {
+                return false;
+            }
+            byte[] hdr = new byte[512];
+            byte[] entries = new byte[16384];
+            ReadAt(fs, 512L, hdr);
+            if (BinaryPrimitives.ReadUInt64LittleEndian(hdr.AsSpan(0, 8)) != 0x5452415020494645UL)
+            {
+                return false;
+            }
+            ReadAt(fs, 1024L, entries);
+            for (int i = 0; i < 128; i++)
+            {
+                int off = i * 128;
+                if (entries.AsSpan(off, 16).SequenceEqual(EspTypeGuid))
+                {
+                    ulong f = BinaryPrimitives.ReadUInt64LittleEndian(entries.AsSpan(off + 32, 8));
+                    ulong l = BinaryPrimitives.ReadUInt64LittleEndian(entries.AsSpan(off + 40, 8));
+                    if (f >= 34UL && l > f)
+                    {
+                        espFirstLba = f;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Verifies that a shippable Base OS FAT32 ESP contains the exact EFI/BOOT and EFI/BASALT file inventory and matching PE32+ machine types.</summary>
+        /// <param name="imagePath">Raw ESP disk or hybrid ISO path.</param>
+        /// <param name="espFirstLba">Starting 512-byte LBA of the FAT32 ESP partition.</param>
+        /// <param name="isArm64">True for ARM64 (0xAA64 / BOOTAA64.EFI), false for x64 (0x8664 / BOOTX64.EFI).</param>
+        /// <param name="label">Diagnostic media label used in error messages.</param>
+        internal static void VerifyBaseEspInventoryAndMachines(string imagePath, ulong espFirstLba, bool isArm64, string label)
+        {
+            string expectedBoot = isArm64 ? "BOOTAA64.EFI" : "BOOTX64.EFI";
+            ushort expectedMachine = isArm64 ? (ushort)0xAA64 : (ushort)0x8664;
+            string[] expectedBasalt =
+            [
+                "AHCI.EXE",
+                "BOOT.CFG",
+                "CONSOLE.EXE",
+                "FS.EXE",
+                "NET.EXE",
+                "NVME.EXE",
+                "SUPERVISOR.EXE",
+                "XHCI.EXE"
+            ];
+
+            using var fs = new FileStream(imagePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+
+            List<string> bootList = ListFatDirFileNames(fs, fat, "EFI/BOOT");
+            if (bootList.Count != 1 || !string.Equals(bootList[0], expectedBoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"{label}: EFI/BOOT inventory mismatch (found: {string.Join(", ", bootList)})");
+            }
+
+            List<string> basaltList = ListFatDirFileNames(fs, fat, "EFI/BASALT");
+            basaltList.Sort(StringComparer.OrdinalIgnoreCase);
+            if (basaltList.Count != expectedBasalt.Length)
+            {
+                throw new InvalidOperationException($"{label}: EFI/BASALT inventory count mismatch (expected {expectedBasalt.Length}, found {basaltList.Count}: {string.Join(", ", basaltList)})");
+            }
+            for (int i = 0; i < expectedBasalt.Length; i++)
+            {
+                if (!string.Equals(basaltList[i], expectedBasalt[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"{label}: EFI/BASALT inventory mismatch (expected {expectedBasalt[i]}, found {basaltList[i]})");
+                }
+            }
+
+            VerifyEmbeddedPeMachine(ReadFileBytes(fs, fat, $"EFI/BOOT/{expectedBoot}"), expectedMachine, $"{label}:EFI/BOOT/{expectedBoot}");
+            foreach (string name in expectedBasalt)
+            {
+                if (name.EndsWith(".EXE", StringComparison.OrdinalIgnoreCase))
+                {
+                    VerifyEmbeddedPeMachine(ReadFileBytes(fs, fat, $"EFI/BASALT/{name}"), expectedMachine, $"{label}:EFI/BASALT/{name}");
+                }
+            }
+        }
+
+        /// <summary>Lists all non-directory filenames inside a FAT32 directory path.</summary>
+        /// <param name="fs">Open raw disk stream.</param>
+        /// <param name="fat">Parsed FAT32 partition geometry.</param>
+        /// <param name="dirRelPath">Slash-delimited relative directory path.</param>
+        /// <returns>List of discovered uppercase filenames.</returns>
+        private static List<string> ListFatDirFileNames(FileStream fs, Fat32Context fat, string dirRelPath)
+        {
+            if (!TryFindPath(fs, fat, dirRelPath, out uint dirCl, out _, out _, out _) || dirCl < 2u)
+            {
+                throw new InvalidOperationException($"Missing FAT32 directory '{dirRelPath}'");
+            }
+            var names = new List<string>();
+            int clBytes = (int)(fat.SecPerClus * 512u);
+            byte[] buf = new byte[clBytes];
+            char[] lfnChars = new char[130];
+            bool lfnActive = false;
+            byte lfnChk = 0;
+            uint cur = dirCl;
+            for (int hops = 0; hops < 64 && cur >= 2u && cur < 0x0FFF_FFF8u; hops++)
+            {
+                long clPos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(cur - 2u) * fat.SecPerClus)) * 512UL);
+                ReadAt(fs, clPos, buf);
+                for (int off = 0; off < clBytes; off += 32)
+                {
+                    byte b0 = buf[off];
+                    if (b0 == 0x00)
+                    {
+                        return names;
+                    }
+                    if (b0 == 0xE5)
+                    {
+                        lfnActive = false;
+                        continue;
+                    }
+                    byte attr = buf[off + 11];
+                    if (attr == 0x0F)
+                    {
+                        int seq = b0 & 0x1F;
+                        if ((b0 & 0x40) != 0)
+                        {
+                            Array.Fill(lfnChars, '\0');
+                            lfnActive = true;
+                            lfnChk = buf[off + 13];
+                        }
+                        else if (buf[off + 13] != lfnChk)
+                        {
+                            lfnActive = false;
+                        }
+                        if (lfnActive && seq >= 1 && seq <= 10)
+                        {
+                            int[] offs = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+                            int baseIdx = (seq - 1) * 13;
+                            for (int i = 0; i < 13; i++)
+                            {
+                                ushort u = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(off + offs[i], 2));
+                                lfnChars[baseIdx + i] = (u == 0x0000 || u == 0xFFFF) ? '\0' : (char)u;
+                            }
+                        }
+                        continue;
+                    }
+                    if ((attr & 0x08) != 0 || (attr & 0x10) != 0)
+                    {
+                        lfnActive = false;
+                        continue;
+                    }
+                    byte[] s11 = new byte[11];
+                    Buffer.BlockCopy(buf, off, s11, 0, 11);
+                    string resolved;
+                    if (lfnActive && ComputeShortChecksum(s11) == lfnChk)
+                    {
+                        int len = Array.IndexOf(lfnChars, '\0');
+                        resolved = new string(lfnChars, 0, len < 0 ? lfnChars.Length : len);
+                    }
+                    else
+                    {
+                        string baseP = Encoding.ASCII.GetString(s11, 0, 8).TrimEnd(' ');
+                        string extP = Encoding.ASCII.GetString(s11, 8, 3).TrimEnd(' ');
+                        resolved = extP.Length > 0 ? $"{baseP}.{extP}" : baseP;
+                    }
+                    lfnActive = false;
+                    names.Add(resolved.ToUpperInvariant());
+                }
+                cur = ReadFatEntry(fs, fat, cur);
+            }
+            return names;
+        }
+
+        /// <summary>Verifies that <paramref name="peBytes"/> starts with a valid PE32+ header matching <paramref name="expectedMachine"/>.</summary>
+        /// <param name="peBytes">Raw PE32+ executable bytes.</param>
+        /// <param name="expectedMachine">Expected COFF machine identifier (0x8664 or 0xAA64).</param>
+        /// <param name="label">Diagnostic image identifier.</param>
+        private static void VerifyEmbeddedPeMachine(byte[] peBytes, ushort expectedMachine, string label)
+        {
+            if (peBytes.Length < 0x100 || peBytes[0] != (byte)'M' || peBytes[1] != (byte)'Z')
+            {
+                throw new InvalidOperationException($"{label}: invalid DOS MZ header");
+            }
+            int peOff = BinaryPrimitives.ReadInt32LittleEndian(peBytes.AsSpan(0x3C, 4));
+            if (peOff < 0x40 || peOff + 26 > peBytes.Length ||
+                peBytes[peOff] != (byte)'P' || peBytes[peOff + 1] != (byte)'E' || peBytes[peOff + 2] != 0 || peBytes[peOff + 3] != 0)
+            {
+                throw new InvalidOperationException($"{label}: invalid PE signature");
+            }
+            ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(peBytes.AsSpan(peOff + 4, 2));
+            ushort optMagic = BinaryPrimitives.ReadUInt16LittleEndian(peBytes.AsSpan(peOff + 24, 2));
+            if (machine != expectedMachine || optMagic != 0x020B)
+            {
+                throw new InvalidOperationException($"{label}: PE32+ machine mismatch (expected 0x{expectedMachine:X4}/0x020B, got 0x{machine:X4}/0x{optMagic:X4})");
+            }
         }
 
         /// <summary>Reads and CRC-32-validates `\EFI\BOOT\BASALT.SLOT` from Partition 1 of <paramref name="diskPath"/>.</summary>
@@ -561,6 +1193,79 @@ namespace Basalt.Verify
                 fs.Flush(flushToDisk: false);
             }
             espSha256 = ComputeFileSha256(dstEspPath);
+        }
+
+        /// <summary>Builds a tampered ESP copy that alters one Base SIP and appends its replacement SHA-256 line after `# sig_rsa2048=` in `BOOT.CFG` to test trailing-line bypass rejection.</summary>
+        /// <param name="baseEspPath">Source Base OS ESP disk image path.</param>
+        /// <param name="dstEspPath">Destination ESP disk image path.</param>
+        /// <param name="sipName">Canonical Base SIP filename such as `CONSOLE.EXE`.</param>
+        internal static void BuildAppendedSipHashBypassEsp(string baseEspPath, string dstEspPath, string sipName)
+        {
+            string tempEsp = dstEspPath + ".stage.tmp";
+            File.Copy(baseEspPath, tempEsp, overwrite: true);
+            try
+            {
+                string relSip = $"EFI/BASALT/{sipName}";
+                TamperEspFileByte(tempEsp, 2048UL, relSip);
+                string origCfg;
+                string tamperedHex;
+                using (var fs = new FileStream(tempEsp, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    Fat32Context fat = OpenFat32Partition(fs, 2048UL);
+                    byte[] sipBytes = ReadFileBytes(fs, fat, relSip);
+                    tamperedHex = Convert.ToHexString(SHA256.HashData(sipBytes)).ToLowerInvariant();
+                    origCfg = Encoding.ASCII.GetString(ReadFileBytes(fs, fat, "EFI/BASALT/BOOT.CFG"));
+                }
+                string appendedCfg = origCfg.EndsWith('\n')
+                    ? $"{origCfg}# sip.{sipName}={tamperedHex}\n"
+                    : $"{origCfg}\n# sip.{sipName}={tamperedHex}\n";
+                BuildCustomBootCfgEsp(tempEsp, dstEspPath, appendedCfg, out _);
+            }
+            finally
+            {
+                if (File.Exists(tempEsp))
+                {
+                    File.Delete(tempEsp);
+                }
+            }
+        }
+
+        /// <summary>Builds an ESP copy whose `BOOT.CFG` strips the signed manifest marker and adds one extra non-Base EXE inside `\EFI\BASALT` to test strict release enforcement without Secure Boot.</summary>
+        /// <param name="baseEspPath">Source release-signed Base OS ESP disk image path.</param>
+        /// <param name="dstEspPath">Destination ESP disk image path.</param>
+        internal static void BuildStrippedMarkerExtraExeEsp(string baseEspPath, string dstEspPath)
+        {
+            BuildCustomBootCfgEsp(baseEspPath, dstEspPath, "root=SUPERVISOR profile=default auto_halt=0\n", out _);
+            using var fs = new FileStream(dstEspPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Fat32Context fat = OpenFat32Partition(fs, 2048UL);
+            if (!TryFindPath(fs, fat, "EFI/BASALT", out uint dirCl, out _, out _, out _) || dirCl < 2u)
+            {
+                throw new InvalidOperationException("Failed to locate EFI/BASALT directory on ESP");
+            }
+            if (!TryFindPath(fs, fat, "EFI/BASALT/NET.EXE", out uint netCl, out uint netSize, out _, out _) || netCl < 2u)
+            {
+                throw new InvalidOperationException("Failed to locate EFI/BASALT/NET.EXE on ESP");
+            }
+            int clBytes = (int)(fat.SecPerClus * 512u);
+            byte[] buf = new byte[clBytes];
+            uint cur = dirCl;
+            for (int hops = 0; hops < 64 && cur >= 2u && cur < 0x0FFF_FFF8u; hops++)
+            {
+                long clPos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(cur - 2u) * fat.SecPerClus)) * 512UL);
+                ReadAt(fs, clPos, buf);
+                for (int off = 0; off < clBytes; off += 32)
+                {
+                    if (buf[off] == 0x00 || buf[off] == 0xE5)
+                    {
+                        byte[] entry = BuildShortEntry(Encoding.ASCII.GetBytes("EXTRA   EXE"), 0x20, netCl, netSize);
+                        WriteAt(fs, clPos + off, entry);
+                        fs.Flush(flushToDisk: false);
+                        return;
+                    }
+                }
+                cur = ReadFatEntry(fs, fat, cur);
+            }
+            throw new InvalidOperationException("No free directory slot in EFI/BASALT to insert EXTRA.EXE");
         }
 
         /// <summary>Creates a deterministic PRNG-filled raw canary disk image of <paramref name="sizeMB"/> MB and returns its SHA-256 digest.</summary>
@@ -1218,6 +1923,24 @@ namespace Basalt.Verify
             {
                 Buffer.BlockCopy(pat, 0, buf, i, pat.Length);
             }
+            return buf;
+        }
+
+        /// <summary>Builds a deterministic 2,200,000-byte foreign fallback EFI loader exceeding the 2 MB installer staging buffer to verify zero-copy cluster-chain backup preservation.</summary>
+        /// <returns>2,200,000-byte deterministic canary buffer.</returns>
+        private static byte[] BuildForeignFallbackLoaderCanary()
+        {
+            byte[] buf = new byte[2200000];
+            ulong rng = 0x464F524549474E4CUL;
+            for (int i = 0; i < buf.Length; i += 8)
+            {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(i, 8), rng);
+            }
+            buf[0] = (byte)'M';
+            buf[1] = (byte)'Z';
             return buf;
         }
 

@@ -11,12 +11,17 @@ namespace Basalt.Verify
     {
         /// <summary>Matches prohibited IEC binary data-size suffixes across source and XML documentation.</summary>
         private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.Compiled);
-        /// <summary>Logs Ring-0 line metrics and verifies comment and XML punctuation rules across src/, user/, tests/, and tools/.</summary>
+
+        /// <summary>Matches repository source file paths referenced inside THIRD-PARTY-NOTICES.txt.</summary>
+        private static readonly Regex NoticePathRx = new Regex(@"\b(?:user|tools)/[A-Za-z0-9_./-]+\.(?:cs|gs)\b", RegexOptions.Compiled);
+
+        /// <summary>Logs Ring-0 line metrics and verifies comment, XML punctuation, and notice path rules across src/, user/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
         {
             ReportRing0LineMetrics(Path.Combine(repoRoot, "src"));
             VerifyCommentsAndXmlProse(repoRoot);
+            VerifyThirdPartyNotices(repoRoot);
         }
 
         /// <summary>Counts and prints executable and XML documentation lines across src/ purely as footprint telemetry.</summary>
@@ -107,6 +112,32 @@ namespace Basalt.Verify
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Source hygiene audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
+            }
+        }
+
+        /// <summary>Verifies that root THIRD-PARTY-NOTICES.txt exists and that every repository source path it names exists.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        internal static void VerifyThirdPartyNotices(string repoRoot)
+        {
+            string noticesPath = Path.Combine(repoRoot, "THIRD-PARTY-NOTICES.txt");
+            if (!File.Exists(noticesPath))
+            {
+                throw new InvalidOperationException("Missing required THIRD-PARTY-NOTICES.txt at repository root.");
+            }
+            string text = File.ReadAllText(noticesPath);
+            var missing = new List<string>();
+            foreach (Match m in NoticePathRx.Matches(text))
+            {
+                string rel = m.Value;
+                string full = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(full))
+                {
+                    missing.Add(rel);
+                }
+            }
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException("THIRD-PARTY-NOTICES.txt references missing source path(s): " + string.Join(", ", missing.Distinct()));
             }
         }
 

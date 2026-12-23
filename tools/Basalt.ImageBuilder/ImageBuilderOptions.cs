@@ -17,8 +17,6 @@ namespace Basalt.ImageBuilder
         /// <param name="customOutArm64Efi">Optional alternate output path for BOOTAA64.EFI.</param>
         /// <param name="targetArch">Target architecture selector: x64, arm64, or all.</param>
         /// <param name="baseOnly">True to repack only the Shippable Base OS ESP image.</param>
-        /// <param name="iwlwifiUcodePath">Optional path to an Intel AX211 `.ucode` firmware file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
-        /// <param name="iwlwifiPnvmPath">Optional path to an Intel AX211 `.pnvm` calibration file to embed in `basalt.iwlwifi-1.0.0.bpkg`.</param>
         /// <param name="releaseSigning">True to enforce fail-closed external production signing keys.</param>
         /// <param name="releaseKeysDir">Path to an external directory outside the repository holding release signing keys.</param>
         /// <param name="unsignedOnly">True to emit deterministic unsigned PE32+ outputs for offline signing.</param>
@@ -35,8 +33,6 @@ namespace Basalt.ImageBuilder
             string? customOutArm64Efi,
             string targetArch,
             bool baseOnly,
-            string? iwlwifiUcodePath = null,
-            string? iwlwifiPnvmPath = null,
             bool releaseSigning = false,
             string? releaseKeysDir = null,
             bool unsignedOnly = false,
@@ -53,8 +49,6 @@ namespace Basalt.ImageBuilder
             CustomOutArm64Efi = customOutArm64Efi;
             TargetArch = targetArch;
             BaseOnly = baseOnly;
-            IwlwifiUcodePath = iwlwifiUcodePath;
-            IwlwifiPnvmPath = iwlwifiPnvmPath;
             ReleaseSigning = releaseSigning;
             ReleaseKeysDir = releaseKeysDir;
             UnsignedOnly = unsignedOnly;
@@ -85,12 +79,6 @@ namespace Basalt.ImageBuilder
 
         /// <summary>Gets a value indicating whether config-only repacking targets the Shippable Base OS ESP.</summary>
         internal bool BaseOnly { get; }
-
-        /// <summary>Gets an optional host file path to an Intel AX211 `.ucode` firmware file embedded into `basalt.iwlwifi-1.0.0.bpkg`.</summary>
-        internal string? IwlwifiUcodePath { get; }
-
-        /// <summary>Gets an optional host file path to an Intel AX211 `.pnvm` calibration file embedded into `basalt.iwlwifi-1.0.0.bpkg`.</summary>
-        internal string? IwlwifiPnvmPath { get; }
 
         /// <summary>Gets a value indicating whether fail-closed external production signing is active.</summary>
         internal bool ReleaseSigning { get; }
@@ -130,8 +118,6 @@ namespace Basalt.ImageBuilder
             string? customOutArm64Efi = null;
             string? explicitArch = null;
             bool baseOnly = false;
-            string? iwlwifiUcodePath = null;
-            string? iwlwifiPnvmPath = null;
             bool releaseSigning = false;
             string? releaseKeysDir = null;
             bool unsignedOnly = false;
@@ -177,14 +163,6 @@ namespace Basalt.ImageBuilder
                 else if (args[i] == "--base-only")
                 {
                     baseOnly = true;
-                }
-                else if (args[i] == "--iwlwifi-ucode" && i + 1 < args.Length)
-                {
-                    iwlwifiUcodePath = args[++i];
-                }
-                else if (args[i] == "--iwlwifi-pnvm" && i + 1 < args.Length)
-                {
-                    iwlwifiPnvmPath = args[++i];
                 }
                 else if (args[i] == "--release-signing")
                 {
@@ -282,8 +260,6 @@ namespace Basalt.ImageBuilder
                 customOutArm64Efi,
                 targetArch,
                 baseOnly,
-                iwlwifiUcodePath,
-                iwlwifiPnvmPath,
                 releaseSigning,
                 releaseKeysDir,
                 unsignedOnly,

@@ -35,7 +35,19 @@ public shared class NetworkSecurityRunner {
     /// Expected host link-local IPv6 lower 64 bits (5055:0aff:fe00:0202).
     private const PeerIpv6Lo uint64 = 0x50550AFFFE000202UL
 
-    /// Runs every Milestone 2 networking and TLS 1.3 security verification check against NET.IP, returning 0 on pass or a unique diagnostic error code.
+    /// Deterministic Ed25519 test Root CA public key word 0 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub0 uint64 = 0xA33E30DE9827724AUL
+
+    /// Deterministic Ed25519 test Root CA public key word 1 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub1 uint64 = 0xF5BFD718F5771E13UL
+
+    /// Deterministic Ed25519 test Root CA public key word 2 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub2 uint64 = 0xE5426F8CDD6E2325UL
+
+    /// Deterministic Ed25519 test Root CA public key word 3 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    private const TestRootCaPub3 uint64 = 0x6E2868096A352246UL
+
+    /// Runs every networking and TLS 1.3 security verification check against NET.IP, returning 0 on pass or a unique diagnostic error code.
     /// @param ctx Active shell IPC context connected to SUP.DIR.
     /// @returns 0 when every check passed, or a non-zero 0xDEAD91xx diagnostic code.
     public func RunAll(ctx ShellContext) uint64 {
@@ -420,7 +432,7 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD912BUL
         }
 
-        let webPkiErr = RunMilestone8Checks(ctx, netEp, payVmo)
+        let webPkiErr = RunWebPkiAndIpv6Checks(ctx, netEp, payVmo)
         if webPkiErr != 0UL {
             return webPkiErr
         }
@@ -428,12 +440,12 @@ public shared class NetworkSecurityRunner {
         return 0UL
     }
 
-    /// Executes Milestone 8 WebPKI multi-cert chains, HTTP redirects/downgrade/loop checks, 5 MB HTTPS streaming, concurrent multi-socket + listener TCP, DHCPv4 renewal, and SLAAC global IPv6 HTTPS checks.
+    /// Executes WebPKI multi-cert chains, HTTP redirects/downgrade/loop checks, 5 MB HTTPS streaming, concurrent multi-socket + listener TCP, DHCPv4 renewal, and SLAAC global IPv6 HTTPS checks.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
     /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
     /// @returns 0 on full pass, or a 0xDEAD913x diagnostic code.
-    private func RunMilestone8Checks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
+    private func RunWebPkiAndIpv6Checks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -741,9 +753,9 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD913DUL | (uint64(uint32(stV6) & 0xFFU) << 32)
         }
 
-        let phaseCErr = RunPhaseCAdversarialChecks(ctx, netEp, payVmo)
-        if phaseCErr != 0UL {
-            return phaseCErr
+        let advNetErr = RunAdversarialNetChecks(ctx, netEp, payVmo)
+        if advNetErr != 0UL {
+            return advNetErr
         }
 
         if SipServiceProtocol.CallSessionBlocking(
@@ -773,12 +785,12 @@ public shared class NetworkSecurityRunner {
         return 0UL
     }
 
-    /// Executes Phase C adversarial network, TLS 1.3, HTTP smuggling, DNS loop, SNTP time-warp, and client-RPC DoS probes against NET.IP.
+    /// Executes adversarial network, TLS 1.3, HTTP smuggling, DNS loop, SNTP time-warp, and client-RPC DoS probes against NET.IP.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
     /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
     /// @returns 0 when every adversarial probe was rejected cleanly, or a 0xDEAD914x diagnostic code.
-    private func RunPhaseCAdversarialChecks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
+    private func RunAdversarialNetChecks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -1013,22 +1025,10 @@ public shared class NetworkSecurityRunner {
     private func RunHttpsStream5MbCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
         WriteLiteralToRing(NetSecRingBase + SipServiceProtocol.RingPathOffset, "pkg.basalt.os")
         WriteLiteralToRing(NetSecRingBase + InputNetworkProtocol.UrlPathRingOffset, "/v1/stream5m.bin")
-        SipAbi.WriteU64(
-            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
-            InputNetworkProtocol.DefaultRootCaPub0
-        )
-        SipAbi.WriteU64(
-            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
-            InputNetworkProtocol.DefaultRootCaPub1
-        )
-        SipAbi.WriteU64(
-            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
-            InputNetworkProtocol.DefaultRootCaPub2
-        )
-        SipAbi.WriteU64(
-            NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
-            InputNetworkProtocol.DefaultRootCaPub3
-        )
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, TestRootCaPub0)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, TestRootCaPub1)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, TestRootCaPub2)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, TestRootCaPub3)
         SipAbi.MemoryFence()
 
         var r0 uint64 = 0UL
@@ -1547,22 +1547,10 @@ public shared class NetworkSecurityRunner {
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, 0x0102030405060708UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, 0x090A0B0C0D0E0F10UL)
         } else if (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U {
-            SipAbi.WriteU64(
-                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL,
-                InputNetworkProtocol.DefaultRootCaPub0
-            )
-            SipAbi.WriteU64(
-                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL,
-                InputNetworkProtocol.DefaultRootCaPub1
-            )
-            SipAbi.WriteU64(
-                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL,
-                InputNetworkProtocol.DefaultRootCaPub2
-            )
-            SipAbi.WriteU64(
-                NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL,
-                InputNetworkProtocol.DefaultRootCaPub3
-            )
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, TestRootCaPub0)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, TestRootCaPub1)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, TestRootCaPub2)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, TestRootCaPub3)
         }
         SipAbi.MemoryFence()
 

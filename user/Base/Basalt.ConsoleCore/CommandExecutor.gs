@@ -2,16 +2,10 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes all nine Basalt interactive console nouns (`system`, `service`, `task`, `device`, `volume`, `file`, `window`, `cap`, `pkg`) against live Ring-3 services and Ring-0 telemetry.
+/// Executes all nine Basalt interactive console nouns (`system`, `service`, `device`, `volume`, `file`, `cap`, `pkg`, `net`, `install`) against live Ring-3 services and Ring-0 telemetry.
 public class CommandExecutor {
     /// Temporary 256 KB scratch mapping base for FS reads, RPC list VMOs, and binary header checks.
     private const ScratchBase uint64 = 0x0000008010100000UL
-
-    /// Base virtual address for per-task 4 KB PicoHost control VMOs (stride 4 KB, up to 8 concurrent tasks).
-    private const PicoCtrlBase uint64 = 0x0000008016000000UL
-
-    /// Maximum concurrent user-launched Pico-process tasks tracked by the interactive console.
-    private const MaxTasks int32 = 8
 
     /// Maximum user-created VMO capabilities tracked by the `cap` noun.
     private const MaxCaps int32 = 16
@@ -21,12 +15,6 @@ public class CommandExecutor {
 
     /// Mapped virtual base address of read-only BasaltBootInfo v1, or 0 if unavailable.
     public var BootInfoBase uint64
-
-    /// Connected UI.COMP compositor channel endpoint handle.
-    public var CompEp uint64
-
-    /// Mapped virtual base address of the 4 KB UI.COMP session ring.
-    public var CompRingBase uint64
 
     /// Calibrated TSC frequency in Hertz.
     public var TscHz uint64
@@ -42,9 +30,6 @@ public class CommandExecutor {
 
     /// Non-zero when the console requested a full screen clear.
     public var ClearRequested bool = false
-
-    /// Requested window open target (0 = none, 1 = console, 2 = inspector).
-    public var OpenWindowRequest uint32 = 0U
 
     /// Requested interactive console modal mode (0 = none, 1 = file view pager, 2 = file edit text editor).
     public var InteractiveMode uint32 = 0U
@@ -76,57 +61,6 @@ public class CommandExecutor {
     /// Valid byte length of <see cref="HomePath"/>.
     public var HomePathLen int32 = 0
 
-    /// Staged read-only VMO handles for first-boot `/apps` and `/lib` seeding.
-    private var _stageVmos[]uint64 = [16]uint64{}
-
-    /// Exact byte lengths for each staged image in <see cref="_stageVmos"/>.
-    private var _stageBytes[]uint64 = [16]uint64{}
-
-    /// Read-only PICOHOST.EXE VMO handle for launching user ELF/PE apps.
-    private var _picoHostVmo uint64 = 0UL
-
-    /// Exact byte length of PICOHOST.EXE.
-    private var _picoHostBytes uint64 = 0UL
-
-    /// True once shared PICOHOST.EXE template VMOs are prepared.
-    private var _picoReady bool = false
-
-    /// Tracked user task active flags.
-    private var _taskActive[]uint32 = [8]uint32{}
-
-    /// Tracked user task identifiers.
-    private var _taskIds[]uint32 = [8]uint32{}
-
-    /// Tracked user task kernel Task handles.
-    private var _taskHandles[]uint64 = [8]uint64{}
-
-    /// Tracked user task kernel Thread handles.
-    private var _taskThreads[]uint64 = [8]uint64{}
-
-    /// Tracked user task bootstrap channel endpoints.
-    private var _taskBootEps[]uint64 = [8]uint64{}
-
-    /// Tracked user task bootstrap channel ring VMOs.
-    private var _taskBootRings[]uint64 = [8]uint64{}
-
-    /// Tracked user task 4 KB control VMOs.
-    private var _taskCtrlVmos[]uint64 = [8]uint64{}
-
-    /// Tracked user task binary name chunks (first 8 bytes).
-    private var _taskName0[]uint64 = [8]uint64{}
-
-    /// Tracked user task binary name chunks (second 8 bytes).
-    private var _taskName1[]uint64 = [8]uint64{}
-
-    /// Tracked user task guest kind (1=ELF64, 2=PE32+).
-    private var _taskKinds[]uint32 = [8]uint32{}
-
-    /// Private writable section VMOs for tracked user tasks (MaxTasks * 16).
-    private var _taskPrivVmos[]uint64 = [128]uint64{}
-
-    /// Next monotonic user task identifier.
-    private var _nextTaskId uint32 = 1U
-
     /// Tracked user capability active flags.
     private var _capActive[]uint32 = [16]uint32{}
 
@@ -154,6 +88,12 @@ public class CommandExecutor {
     /// Last cached volume backend identifier (1=NVMe, 2=USB-GPT, 3=RAMDisk, 4=SATA-AHCI).
     public var CachedVolumeKind uint32 = 0U
 
+    /// True when FS.EXE left an unrecognized physical BasaltFS volume untouched and temporary RAM storage is active.
+    public var IsHeldUnrecognizedVolume bool = false
+
+    /// Physical disk kind held untouched when <see cref="IsHeldUnrecognizedVolume"/> is true (1=NVMe, 2=USB-GPT, 4=SATA-AHCI).
+    public var HeldDiskKind uint32 = 0U
+
     /// Last cached volume total 4 KB blocks.
     public var CachedVolumeTotalBlocks uint64 = 0UL
 
@@ -166,27 +106,11 @@ public class CommandExecutor {
     /// Initializes the command executor with live IPC channels and system metadata.
     /// @param ctx Active shell IPC context.
     /// @param bootInfoBase Mapped virtual base address of read-only BasaltBootInfo v1.
-    /// @param compEp Connected UI.COMP channel endpoint.
-    /// @param compRingBase Mapped virtual base address of the UI.COMP session ring.
     /// @param tscHz Platform calibrated TSC frequency in Hertz.
-    /// @param picoHostVmo Read-only PICOHOST.EXE image VMO handle.
-    /// @param picoHostBytes Exact byte length of PICOHOST.EXE.
-    public init(
-        ctx ShellContext,
-        bootInfoBase uint64,
-        compEp uint64,
-        compRingBase uint64,
-        tscHz uint64,
-        picoHostVmo uint64,
-        picoHostBytes uint64
-    ) {
+    public init(ctx ShellContext, bootInfoBase uint64, tscHz uint64) {
         Ctx = ctx
         BootInfoBase = bootInfoBase
-        CompEp = compEp
-        CompRingBase = compRingBase
         TscHz = tscHz
-        _picoHostVmo = picoHostVmo
-        _picoHostBytes = picoHostBytes
         CwdInode = 1U
         CwdPath[0] = 47U
         CwdPathLen = 1
@@ -205,23 +129,9 @@ public class CommandExecutor {
         }
     }
 
-    /// Registers one staged boot binary VMO so first-boot volume seeding can populate `/apps` and `/lib`.
-    /// @param slot Zero-based staged slot index (0..15).
-    /// @param vmo Read-only VMO handle with RightsGrant.
-    /// @param byteLen Exact image byte length.
-    public func RegisterStagedBinary(slot int32, vmo uint64, byteLen uint64) void {
-        if slot >= 0 && slot < 16 {
-            _stageVmos[slot] = vmo
-            _stageBytes[slot] = byteLen
-        }
-    }
-
-    /// Seeds default workspace welcome note and optional staged foreign demo binaries without adding extra directories to root "/".
+    /// Seeds the default workspace welcome note without adding extra directories to root "/".
     public func SeedDefaultVolumeIfEmpty() void {
         var parentIno uint32 = 0U
-        var appsId uint32 = 0U
-        var appsKind uint32 = 0U
-        var appsLen uint64 = 0UL
         var leafOff int32 = 0
         var leafLen int32 = 0
 
@@ -260,56 +170,6 @@ public class CommandExecutor {
                     "Basalt OS interactive workspace.\nTry: system audit\nTry: file list / | sort name\nTry: file info /users/default/work/welcome.txt\nTry: service list\n"
                 )
                 let _ = WriteBytesFile(workId, "welcome.txt", msg, 0, mLen)
-            }
-        }
-
-        pLen = 0
-        TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/apps")
-        if ResolvePathUtf8(
-            pBuf,
-            0,
-            pLen,
-            out parentIno,
-            out appsId,
-            out appsKind,
-            out appsLen,
-            out leafOff,
-            out leafLen
-        ) &&
-            appsId != 0U &&
-            appsKind == 1U {
-            pLen = 0
-            TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/apps/app_elf.elf")
-            var checkIno uint32 = 0U
-            var checkKind uint32 = 0U
-            var checkLen uint64 = 0UL
-            if ResolvePathUtf8(
-                pBuf,
-                0,
-                pLen,
-                out parentIno,
-                out checkIno,
-                out checkKind,
-                out checkLen,
-                out leafOff,
-                out leafLen
-            ) &&
-                checkIno == 0U {
-                SeedStagedFile(appsId, "app_elf.elf", 0)
-                SeedStagedFile(appsId, "app_pe.exe", 1)
-                SeedStagedFile(appsId, "app_rust.elf", 2)
-                SeedStagedFile(appsId, "app_c_elf.elf", 3)
-                SeedStagedFile(appsId, "app_c_win.exe", 4)
-                SeedStagedFile(appsId, "scene.dll", 5)
-                SeedStagedFile(appsId, "qoiconv.elf", 6)
-                SeedStagedFile(appsId, "brotli.elf", 7)
-                SeedStagedFile(appsId, "ldbasalt.so", 8)
-                SeedStagedFile(appsId, "libcpp.so", 9)
-                SeedStagedFile(appsId, "app_cpp.elf", 10)
-                SeedStagedFile(appsId, "mathcp.dll", 11)
-                SeedStagedFile(appsId, "enginecp.dll", 12)
-                SeedStagedFile(appsId, "addoncp.dll", 13)
-                SeedStagedFile(appsId, "app_dx12.exe", 14)
             }
         }
         ConsoleUserAndKeymapHandler.LoadPersistedConfig(this)
@@ -391,14 +251,28 @@ public class CommandExecutor {
             out b3
         ) == SipServiceProtocol
             .RpcOk {
-            if b0 == SipServiceProtocol.ServiceTagBlockAhci {
-                CachedVolumeKind = 4U
-            } else if b0 == SipServiceProtocol.ServiceTagBlockUsb {
-                CachedVolumeKind = 2U
-            } else if b3 == SipServiceProtocol.RamDiskSerialMagic {
+            if b3 == SipServiceProtocol.HeldVolumeSerialMagic {
+                IsHeldUnrecognizedVolume = true
                 CachedVolumeKind = 3U
+                HeldDiskKind = if b0 == SipServiceProtocol.ServiceTagBlockAhci {
+                    4U
+                } else if b0 == SipServiceProtocol.ServiceTagBlockUsb {
+                    2U
+                } else {
+                    1U
+                }
             } else {
-                CachedVolumeKind = 1U
+                IsHeldUnrecognizedVolume = false
+                HeldDiskKind = 0U
+                if b3 == SipServiceProtocol.RamDiskSerialMagic {
+                    CachedVolumeKind = 3U
+                } else if b0 == SipServiceProtocol.ServiceTagBlockAhci {
+                    CachedVolumeKind = 4U
+                } else if b0 == SipServiceProtocol.ServiceTagBlockUsb {
+                    CachedVolumeKind = 2U
+                } else {
+                    CachedVolumeKind = 1U
+                }
             }
         }
     }
@@ -410,7 +284,6 @@ public class CommandExecutor {
     /// @param result Reusable output table receiving structured command output.
     public func ExecuteLine(line[]uint8, len int32, parsed ParsedCommandLine, result ConsoleTable) void {
         ClearRequested = false
-        OpenWindowRequest = 0U
         InteractiveMode = ConsolePagerEditor.ModeNone
         InteractivePathLen = 0
         result.Reset(ConsoleTable.KindEmpty)
@@ -440,16 +313,12 @@ public class CommandExecutor {
             ExecuteSystem(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "service") {
             ExecuteService(line, st, result)
-        } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "task") {
-            ExecuteTask(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "device") {
             ExecuteDevice(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "volume") {
             ExecuteVolume(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "file") {
             ExecuteFile(line, st, result)
-        } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "window") {
-            ExecuteWindow(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "cap") {
             ExecuteCap(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "pkg") {
@@ -460,11 +329,7 @@ public class CommandExecutor {
             InstallCommandHandler.Execute(this, line, st, result)
         } else {
             result.SetError(
-                if CompEp != 0UL {
-                    "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
-                } else {
-                    "Unknown noun. Nouns: system, service, task, device, volume, file, cap, pkg, net, install (or help)"
-                }
+                "Unknown noun. Nouns: system, service, device, volume, file, cap, pkg, net, install (or help)"
             )
             return
         }
@@ -730,42 +595,6 @@ public class CommandExecutor {
         }
     }
 
-    /// Populates a structured `task list` table of tracked user Pico-process tasks after reaping any exited threads.
-    /// @param result Destination table populated with tracked tasks.
-    public func PopulateTaskList(result ConsoleTable) void {
-        ReapExitedTasks()
-        result.Reset(ConsoleTable.KindTable)
-        let _ = result.AddColumn("id", true)
-        let _ = result.AddColumn("kind", false)
-        let _ = result.AddColumn("state", false)
-        let _ = result.AddColumn("binary", false)
-        let tmp = [32]uint8{}
-        var i int32 = 0
-        while i < MaxTasks {
-            if _taskActive[i] != 0U {
-                let row = result.AddRow()
-                if row >= 0 {
-                    result.SetCellU64(row, 0, uint64(_taskIds[i]))
-                    result.SetCellLiteral(
-                        row,
-                        1,
-                        if _taskKinds[i] == 1U {
-                            "elf64"
-                        } else {
-                            "win64"
-                        },
-                        uint64(_taskKinds[i])
-                    )
-                    result.SetCellLiteral(row, 2, "running", 1UL)
-                    var tLen int32 = 0
-                    TextBuf.AppendName16(tmp, ref tLen, 32, _taskName0[i], _taskName1[i])
-                    result.SetCellSlice(row, 3, tmp, 0, tLen, 0UL)
-                }
-            }
-            i = i + 1
-        }
-    }
-
     /// Requests Supervisor to restart a named service tag directly (used by both console and inspector).
     /// @param serviceTag 8-byte uppercase ASCII service tag.
     /// @param action Action code (1=start, 2=stop, 3=restart).
@@ -812,10 +641,6 @@ public class CommandExecutor {
                 result.SetText("service [list] | inspect <tag> | start <tag> | stop <tag> | restart <tag>")
                 return
             }
-            if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "task") {
-                result.SetText("task [list] | run <path> [wait:true|false] | inspect <id> | stop <id>")
-                return
-            }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "device") {
                 result.SetText("device [list] | inspect <bdf>")
                 return
@@ -830,16 +655,6 @@ public class CommandExecutor {
                 )
                 return
             }
-            if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "window") {
-                if CompEp == 0UL {
-                    result.SetError("Desktop compositor package not installed (UI.COMP offline)")
-                    return
-                }
-                result.SetText(
-                    "window [list] | focus <id> | move <id> x:<n> y:<n> | resize <id> w:<n> h:<n> | close <id> | open console|inspector"
-                )
-                return
-            }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "cap") {
                 result.SetText("cap [list] | create size:<bytes> | attenuate <id> rights:ro|rw | revoke <id>")
                 return
@@ -850,7 +665,7 @@ public class CommandExecutor {
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "install") {
                 result.SetText(
-                    "install [status] | inspect | run [target:nvme|ahci] | update [target:nvme|ahci] | rollback [target:nvme|ahci]"
+                    "install [status] | inspect | run [target:nvme|ahci] [confirm:erase] | update [target:nvme|ahci] | rollback [target:nvme|ahci]"
                 )
                 return
             }
@@ -861,13 +676,9 @@ public class CommandExecutor {
         let _ = result.AddColumn("verbs", false)
         AddHelpRow(result, "system", "status", "version audit memory cpus compat keymap user log reboot halt")
         AddHelpRow(result, "service", "list", "inspect start stop restart")
-        AddHelpRow(result, "task", "list", "run inspect stop")
         AddHelpRow(result, "device", "list", "inspect")
         AddHelpRow(result, "volume", "status", "list mount unmount sync format")
         AddHelpRow(result, "file", "list", "cd read view edit write mkdir copy move remove hash")
-        if CompEp != 0UL {
-            AddHelpRow(result, "window", "list", "focus move resize close open")
-        }
         AddHelpRow(result, "cap", "list", "create attenuate revoke")
         AddHelpRow(result, "pkg", "list", "info sync search install remove run")
         AddHelpRow(result, "net", "status", "dhcp dns ping fetch time")
@@ -950,7 +761,15 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "volume_backend",
-                if CachedVolumeKind == 4U {
+                if IsHeldUnrecognizedVolume {
+                    if HeldDiskKind == 4U {
+                        "RAMDisk (SATA volume not recognized)"
+                    } else if HeldDiskKind == 2U {
+                        "RAMDisk (USB volume not recognized)"
+                    } else {
+                        "RAMDisk (NVMe volume not recognized)"
+                    }
+                } else if CachedVolumeKind == 4U {
                     "SATA-AHCI"
                 } else if CachedVolumeKind == 2U {
                     "USB-GPT"
@@ -1520,335 +1339,6 @@ public class CommandExecutor {
         result.SetText("Service command completed")
     }
 
-    /// Executes the `task` noun (`list`, `run`, `inspect`, `stop`).
-    /// @param line Input ASCII buffer.
-    /// @param st Parsed stage.
-    /// @param result Output table.
-    private func ExecuteTask(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
-        let hasVerb = st.VerbTok >= 0
-        let vOff = if hasVerb {
-            st.TokOffs[st.VerbTok]
-        } else {
-            0
-        }
-        let vLen = if hasVerb {
-            st.TokLens[st.VerbTok]
-        } else {
-            0
-        }
-
-        if !hasVerb || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "list") {
-            PopulateTaskList(result)
-            return
-        }
-
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "run") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: task run <path> [wait:true|false]")
-                return
-            }
-            var waitFlag = true
-            var wOff int32 = 0
-            var wLen int32 = 0
-            if st.TryGetOption(line, "wait", out wOff, out wLen) {
-                if !TextBuf.TryParseBool(line, wOff, wLen, out waitFlag) {
-                    result.SetError("wait option must be true or false")
-                    return
-                }
-            }
-            RunGuestBinary(line, st.TokOffs[st.TargetTok], st.TokLens[st.TargetTok], waitFlag, result)
-            return
-        }
-
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "inspect") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "stop") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: task inspect|stop <id>")
-                return
-            }
-            var idVal uint64 = 0UL
-            if !TextBuf.TryParseSizeOrU64(line, st.TokOffs[st.TargetTok], st.TokLens[st.TargetTok], out idVal) {
-                result.SetError("Invalid numeric task id")
-                return
-            }
-            ReapExitedTasks()
-            var slot int32 = -1
-            var i int32 = 0
-            while i < MaxTasks {
-                if _taskActive[i] != 0U && uint64(_taskIds[i]) == idVal {
-                    slot = i
-                    break
-                }
-                i = i + 1
-            }
-            if slot < 0 {
-                result.SetError("Task id not found. Run: task list")
-                return
-            }
-            if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "stop") {
-                StopTaskSlot(slot)
-                result.SetText("Task stopped and handles reclaimed")
-                return
-            }
-            result.Reset(ConsoleTable.KindKeyValue)
-            let _ = result.AddColumn("field", false)
-            let _ = result.AddColumn("value", false)
-            AddKvU64(result, "id", uint64(_taskIds[slot]))
-            AddKvLiteral(
-                result,
-                "kind",
-                if _taskKinds[slot] == 1U {
-                    "Linux ELF64 Pico-process"
-                } else {
-                    "Win64 PE32+ Pico-process"
-                }
-            )
-            let ctrlBase = PicoCtrlBase + (uint64(slot) * 4096UL)
-            AddKvU64(result, "status", SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffStatus))
-            AddKvU64(result, "traps", SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffReflectedSyscalls))
-            return
-        }
-
-        result.SetError("Unknown task verb. Try: list, run, inspect, stop")
-    }
-
-    /// Launches a BasaltFS ELF64 or Win64 PE32+ guest binary in an isolated Pico-process sandbox.
-    /// @param line Source command buffer.
-    /// @param pathOff Path token offset.
-    /// @param pathLen Path token length.
-    /// @param waitForExit True to wait for completion and capture guest stdout.
-    /// @param result Output table receiving exit status and stdout.
-    public func RunGuestBinary(line[]uint8, pathOff int32, pathLen int32, waitForExit bool, result ConsoleTable) void {
-        if _picoHostVmo == 0UL || _picoHostBytes == 0UL {
-            let pkgsIno = EnsurePkgsDirectory()
-            if pkgsIno != 0U {
-                let nameBuf = [16]uint8{}
-                var nameLen int32 = 0
-                TextBuf.AppendLiteral(nameBuf, ref nameLen, 16, "picohost.exe")
-                var pn0 uint64 = 0UL
-                var pn1 uint64 = 0UL
-                var pIno uint32 = 0U
-                var pKind uint32 = 0U
-                var pLen uint64 = 0UL
-                if TextBuf.EncodeName16(nameBuf, 0, nameLen, out pn0, out pn1) &&
-                    LookupChildEntry(pkgsIno, pn0, pn1, out pIno, out pKind, out pLen) &&
-                    pKind == 2U {
-                    var loadedVmo uint64 = 0UL
-                    var loadedBytes uint64 = 0UL
-                    if PicoProcessLauncher.FsReadRoVmo(Ctx, pIno, out loadedVmo, out loadedBytes) &&
-                        loadedVmo != 0UL &&
-                        loadedBytes > 0UL {
-                        _picoHostVmo = loadedVmo
-                        _picoHostBytes = loadedBytes
-                    }
-                }
-            }
-        }
-        if _picoHostVmo == 0UL || _picoHostBytes == 0UL {
-            result.SetError("Foreign OS compatibility package not installed (install picohost.exe to /pkgs)")
-            return
-        }
-        var fileInode uint32 = 0U
-        var fileKind uint32 = 0U
-        var parentInode uint32 = 0U
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        var fileLen uint64 = 0UL
-        if !ResolvePath(
-            line,
-            pathOff,
-            pathLen,
-            out parentInode,
-            out fileInode,
-            out fileKind,
-            out fileLen,
-            out n0,
-            out n1
-        ) ||
-            fileInode == 0U ||
-            fileKind != 2U {
-            result.SetError("Binary file not found in BasaltFS")
-            return
-        }
-
-        var guestRoVmo uint64 = 0UL
-        var guestBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(Ctx, fileInode, out guestRoVmo, out guestBytes) {
-            result.SetError("Failed to open binary VMO from FS.ROOT")
-            return
-        }
-
-        var mapped uint64 = 0UL
-        var guestKind uint64 = 0UL
-        var detectedFmt uint32 = FileFormatInspector.FormatBinary
-        if SipAbi.VmoMap(0UL, guestRoVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
-            let sampleLen = if guestBytes < 4096UL {
-                guestBytes
-            } else {
-                4096UL
-            }
-            detectedFmt = FileFormatInspector.Classify(ScratchBase, sampleLen, guestBytes)
-            if detectedFmt == FileFormatInspector.FormatElf64X64 {
-                guestKind = 1UL
-            } else if detectedFmt == FileFormatInspector.FormatPe64X64 {
-                guestKind = 2UL
-            }
-            let _ = SipAbi.VmoUnmap(0UL, guestRoVmo, ScratchBase, 0UL, 4096UL)
-        }
-        if guestKind == 0UL {
-            let _ = SipAbi.CapRevoke(guestRoVmo, 1UL)
-            if detectedFmt == FileFormatInspector.FormatElf64Arm64 ||
-                detectedFmt == FileFormatInspector.FormatPe64Arm64 {
-                result.SetError("Executable targets ARM64, host is x86_64")
-            } else {
-                result.SetError("File is not an x86_64 ELF64 or Win64 PE32+ executable")
-            }
-            return
-        }
-
-        if !_picoReady {
-            if !PicoProcessLauncher.PrepareSharedPicoHostTemplate(_picoHostVmo, _picoHostBytes) {
-                let _ = SipAbi.CapRevoke(guestRoVmo, 1UL)
-                result.SetError("Failed to prepare shared PICOHOST.EXE template")
-                return
-            }
-            _picoReady = true
-        }
-
-        ReapExitedTasks()
-        var slot int32 = -1
-        var i int32 = 0
-        while i < MaxTasks {
-            if _taskActive[i] == 0U {
-                slot = i
-                break
-            }
-            i = i + 1
-        }
-        if slot < 0 {
-            let _ = SipAbi.CapRevoke(guestRoVmo, 1UL)
-            result.SetError("Maximum 8 concurrent tasks active. Stop a task first")
-            return
-        }
-
-        var ctrlVmo uint64 = 0UL
-        let ctrlBase = PicoCtrlBase + (uint64(slot) * 4096UL)
-        if SipAbi.VmoCreate(4096UL, out ctrlVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ctrlVmo,
-            ctrlBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L {
-            if ctrlVmo != 0UL {
-                let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
-            }
-            let _ = SipAbi.CapRevoke(guestRoVmo, 1UL)
-            result.SetError("Failed to allocate Pico control VMO")
-            return
-        }
-
-        let winX = uint64(80 + (slot * 36))
-        let winY = uint64(110 + (slot * 28))
-        let winXY = (winY << 32) | winX
-        let winWH = (260UL << 32) | 380UL
-        PicoProcessLauncher.InitControlVmo(
-            ctrlBase,
-            guestKind,
-            TscHz,
-            guestBytes,
-            parentInode,
-            winXY,
-            winWH,
-            uint64(10 + slot),
-            n0,
-            n1
-        )
-
-        let privTmp = [16]uint64{}
-        var taskCap uint64 = 0UL
-        var threadCap uint64 = 0UL
-        var bootEp uint64 = 0UL
-        var bootRing uint64 = 0UL
-        let taskId = _nextTaskId
-        _nextTaskId = _nextTaskId + 1U
-        if !PicoProcessLauncher.LaunchSharedPicoSandbox(
-            Ctx,
-            0x7A5C0000UL + uint64(taskId),
-            ctrlVmo,
-            guestRoVmo,
-            privTmp,
-            out taskCap,
-            out threadCap,
-            out bootEp,
-            out bootRing
-        ) {
-            let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ctrlBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
-            result.SetError("Failed to launch Pico-process sandbox")
-            return
-        }
-
-        _taskActive[slot] = 1U
-        _taskIds[slot] = taskId
-        _taskHandles[slot] = taskCap
-        _taskThreads[slot] = threadCap
-        _taskBootEps[slot] = bootEp
-        _taskBootRings[slot] = bootRing
-        _taskCtrlVmos[slot] = ctrlVmo
-        _taskName0[slot] = n0
-        _taskName1[slot] = n1
-        _taskKinds[slot] = uint32(guestKind)
-        var p int32 = 0
-        while p < 16 {
-            _taskPrivVmos[(slot * 16) + p] = privTmp[p]
-            p = p + 1
-        }
-
-        if !waitForExit {
-            result.Reset(ConsoleTable.KindText)
-            TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "Launched task ")
-            TextBuf.AppendU64(result.TextPool, ref result.TextLen, 4096, uint64(taskId))
-            TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, " in background")
-            return
-        }
-
-        var wIdx uint64 = 0UL
-        let _ = SipAbi.WaitSetWait(0UL, threadCap, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
-        SipAbi.MemoryFence()
-        let exitCode = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffGuestExitCode)
-        let traps = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffReflectedSyscalls)
-        let outLen = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffStdoutLen)
-
-        result.Reset(ConsoleTable.KindText)
-        if outLen > 0UL {
-            let capBytes = if outLen < PicoLauncherProtocol.MaxStdoutBlobBytes {
-                outLen
-            } else {
-                PicoLauncherProtocol.MaxStdoutBlobBytes
-            }
-            var b uint64 = 0UL
-            while b < capBytes && result.TextLen < 3800 {
-                TextBuf.AppendByte(
-                    result.TextPool,
-                    ref result.TextLen,
-                    4096,
-                    SipAbi.ReadU8(ctrlBase + PicoLauncherProtocol.OffStdoutBlob + b)
-                )
-                b = b + 1UL
-            }
-            if result.TextLen > 0 && result.TextPool[result.TextLen - 1] != 10U {
-                TextBuf.AppendByte(result.TextPool, ref result.TextLen, 4096, 10U)
-            }
-        }
-        TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "exit=")
-        TextBuf.AppendU64(result.TextPool, ref result.TextLen, 4096, exitCode)
-        TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, " traps=")
-        TextBuf.AppendU64(result.TextPool, ref result.TextLen, 4096, traps)
-        StopTaskSlot(slot)
-    }
-
     /// Executes the `device` noun (`list`, `inspect`).
     /// @param line Input ASCII buffer.
     /// @param st Parsed stage.
@@ -1956,7 +1446,15 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "backend",
-                if CachedVolumeKind == 4U {
+                if IsHeldUnrecognizedVolume {
+                    if HeldDiskKind == 4U {
+                        "RAMDisk (SATA volume not recognized)"
+                    } else if HeldDiskKind == 2U {
+                        "RAMDisk (USB volume not recognized)"
+                    } else {
+                        "RAMDisk (NVMe volume not recognized)"
+                    }
+                } else if CachedVolumeKind == 4U {
                     "BLK.AHCI (PCIe SATA AHCI)"
                 } else if CachedVolumeKind == 2U {
                     "BLK.USB (GPT BasaltFS)"
@@ -2066,6 +1564,7 @@ public class CommandExecutor {
             CwdInode = 1U
             CwdPath[0] = 47U
             CwdPathLen = 1
+            RefreshStatusTelemetry()
             SeedDefaultVolumeIfEmpty()
             result.SetText("BasaltFS formatted cleanly (/system, /pkgs, /apps, /users, /volumes)")
             return
@@ -2979,7 +2478,7 @@ public class CommandExecutor {
             }
             var roVmo uint64 = 0UL
             var bLen uint64 = 0UL
-            if !PicoProcessLauncher.FsReadRoVmo(Ctx, si, out roVmo, out bLen) {
+            if !FsRootClient.FsReadRoVmo(Ctx, si, out roVmo, out bLen) {
                 result.SetError("Failed to read source file")
                 return
             }
@@ -3049,292 +2548,6 @@ public class CommandExecutor {
         result.SetError(
             "Unknown file verb. Try: list, cd, read, view, edit, write, mkdir, copy, move, remove, hash, info, open"
         )
-    }
-
-    /// Executes the `window` noun (`list`, `focus`, `move`, `resize`, `close`, `open`).
-    /// @param line Input ASCII buffer.
-    /// @param st Parsed stage.
-    /// @param result Output table.
-    private func ExecuteWindow(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
-        if CompEp == 0UL {
-            result.SetError("Desktop compositor package not installed (UI.COMP offline)")
-            return
-        }
-        let hasVerb = st.VerbTok >= 0
-        let vOff = if hasVerb {
-            st.TokOffs[st.VerbTok]
-        } else {
-            0
-        }
-        let vLen = if hasVerb {
-            st.TokLens[st.VerbTok]
-        } else {
-            0
-        }
-
-        if !hasVerb || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "list") {
-            result.Reset(ConsoleTable.KindTable)
-            let _ = result.AddColumn("id", true)
-            let _ = result.AddColumn("title", false)
-            let _ = result.AddColumn("x", true)
-            let _ = result.AddColumn("y", true)
-            let _ = result.AddColumn("w", true)
-            let _ = result.AddColumn("h", true)
-            let _ = result.AddColumn("focused", false)
-
-            var outVmo uint64 = 0UL
-            var outGrant uint64 = 0UL
-            let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-            if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
-                if outVmo != 0UL {
-                    let _ = SipAbi.CapRevoke(outVmo, 1UL)
-                }
-                result.SetError("Failed to allocate window list VMO")
-                return
-            }
-            if !SipServiceProtocol.SendHandleBlocking(CompEp, outGrant) {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
-                result.SetError("UI.COMP transfer failed")
-                return
-            }
-            var r0 uint64 = 0UL
-            var r1 uint64 = 0UL
-            var r2 uint64 = 0UL
-            var r3 uint64 = 0UL
-            let stRpc = SipServiceProtocol.CallSessionBlocking(
-                CompEp,
-                CompRingBase,
-                VulkanCapsuleProtocol.CompOpListWindows,
-                0U,
-                Ctx.AllocReqId(),
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            var mapped uint64 = 0UL
-            if stRpc != SipServiceProtocol.RpcOk || SipAbi.VmoMap(
-                0UL,
-                outVmo,
-                ScratchBase,
-                0UL,
-                4096UL,
-                SipAbi.ProtRead,
-                out mapped
-            ) != 0L {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
-                result.SetError("Window listing failed")
-                return
-            }
-            let tmp = [32]uint8{}
-            var i uint64 = 0UL
-            while i < r0 && i < 64UL {
-                let rec = ScratchBase + (i * 64UL)
-                let winId = SipAbi.ReadU32(rec + 0x00UL)
-                let wx = SipAbi.ReadU32(rec + 0x04UL)
-                let wy = SipAbi.ReadU32(rec + 0x08UL)
-                let ww = SipAbi.ReadU32(rec + 0x0CUL)
-                let wh = SipAbi.ReadU32(rec + 0x10UL)
-                let focused = SipAbi.ReadU32(rec + 0x1CUL)
-                let t0 = SipAbi.ReadU64(rec + 0x20UL)
-                let t1 = SipAbi.ReadU64(rec + 0x28UL)
-                let row = result.AddRow()
-                if row >= 0 {
-                    result.SetCellU64(row, 0, uint64(winId))
-                    var tLen int32 = 0
-                    TextBuf.AppendName16(tmp, ref tLen, 32, t0, t1)
-                    result.SetCellSlice(row, 1, tmp, 0, tLen, 0UL)
-                    result.SetCellU64(row, 2, uint64(wx))
-                    result.SetCellU64(row, 3, uint64(wy))
-                    result.SetCellU64(row, 4, uint64(ww))
-                    result.SetCellU64(row, 5, uint64(wh))
-                    result.SetCellLiteral(
-                        row,
-                        6,
-                        if focused != 0U {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        uint64(focused)
-                    )
-                }
-                i = i + 1UL
-            }
-            let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            return
-        }
-
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: window open console|inspector")
-                return
-            }
-            let tOff = st.TokOffs[st.TargetTok]
-            let tLen = st.TokLens[st.TargetTok]
-            if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "console") {
-                OpenWindowRequest = 1U
-                result.SetText("Opening Console window")
-                return
-            }
-            if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "inspector") || TextBuf.EqualsIgnoreCase(
-                line,
-                tOff,
-                tLen,
-                "files"
-            ) ||
-                TextBuf.EqualsIgnoreCase(line, tOff, tLen, "system") {
-                OpenWindowRequest = 2U
-                result.SetText("Opening Inspector window")
-                return
-            }
-            result.SetError("Unknown window target. Try: console, inspector")
-            return
-        }
-
-        if st.TargetTok < 0 {
-            result.SetError("Missing window id. Run: window list")
-            return
-        }
-        var winId uint64 = 0UL
-        if !TextBuf.TryParseSizeOrU64(line, st.TokOffs[st.TargetTok], st.TokLens[st.TargetTok], out winId) ||
-            winId == 0UL {
-            result.SetError("Invalid window id")
-            return
-        }
-
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "focus") {
-            let stRpc = SipServiceProtocol.CallSessionBlocking(
-                CompEp,
-                CompRingBase,
-                VulkanCapsuleProtocol.CompOpFocusWindow,
-                0U,
-                Ctx.AllocReqId(),
-                winId,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            result.SetText(
-                if stRpc == SipServiceProtocol.RpcOk {
-                    "Window focused"
-                } else {
-                    "Window focus failed"
-                }
-            )
-            return
-        }
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "close") {
-            let stRpc = SipServiceProtocol.CallSessionBlocking(
-                CompEp,
-                CompRingBase,
-                VulkanCapsuleProtocol.CompOpCloseWindow,
-                0U,
-                Ctx.AllocReqId(),
-                winId,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            result.SetText(
-                if stRpc == SipServiceProtocol.RpcOk {
-                    "Window closed"
-                } else {
-                    "Window close failed"
-                }
-            )
-            return
-        }
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "move") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "resize") {
-            let isMove = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "move")
-            var aOff int32 = 0
-            var aLen int32 = 0
-            var bOff int32 = 0
-            var bLen int32 = 0
-            var v0 uint64 = 0UL
-            var v1 uint64 = 0UL
-            let ok = if isMove {
-                st.TryGetOption(line, "x", out aOff, out aLen) && st.TryGetOption(line, "y", out bOff, out bLen) &&
-                    TextBuf.TryParseSizeOrU64(line, aOff, aLen, out v0) && TextBuf.TryParseSizeOrU64(
-                    line,
-                    bOff,
-                    bLen,
-                    out v1
-                )
-            } else {
-                st.TryGetOption(line, "w", out aOff, out aLen) && st.TryGetOption(line, "h", out bOff, out bLen) &&
-                    TextBuf.TryParseSizeOrU64(line, aOff, aLen, out v0) && TextBuf.TryParseSizeOrU64(
-                    line,
-                    bOff,
-                    bLen,
-                    out v1
-                )
-            }
-            if !ok {
-                result.SetError(
-                    if isMove {
-                        "Usage: window move <id> x:<n> y:<n>"
-                    } else {
-                        "Usage: window resize <id> w:<n> h:<n>"
-                    }
-                )
-                return
-            }
-            let op = if isMove {
-                VulkanCapsuleProtocol.CompOpMoveWindow
-            } else {
-                VulkanCapsuleProtocol.CompOpResizeWindow
-            }
-            let stRpc = SipServiceProtocol.CallSessionBlocking(
-                CompEp,
-                CompRingBase,
-                op,
-                0U,
-                Ctx.AllocReqId(),
-                winId,
-                (v1 << 32) | (v0 & 0xFFFFFFFFUL),
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            result.SetText(
-                if stRpc == SipServiceProtocol.RpcOk {
-                    "Window updated"
-                } else {
-                    "Window update failed"
-                }
-            )
-            return
-        }
-        result.SetError("Unknown window verb. Try: list, focus, move, resize, close, open")
     }
 
     /// Executes the `cap` noun (`list`, `create`, `attenuate`, `revoke`).
@@ -3581,7 +2794,7 @@ public class CommandExecutor {
 
         var srcRoVmo uint64 = 0UL
         var vmoBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(Ctx, fileInode, out srcRoVmo, out vmoBytes) || srcRoVmo == 0UL {
+        if !FsRootClient.FsReadRoVmo(Ctx, fileInode, out srcRoVmo, out vmoBytes) || srcRoVmo == 0UL {
             return false
         }
         var attenuatedVmo uint64 = 0UL
@@ -3626,72 +2839,6 @@ public class CommandExecutor {
         return true
     }
 
-    /// Ensures `/pkgs` exists in the BasaltFS root directory and returns its inode ID.
-    /// @returns Non-zero inode identifier for `/pkgs`, or 0 on failure.
-    private func EnsurePkgsDirectory() uint32 {
-        let nameBuf = [8]uint8{}
-        var nameLen int32 = 0
-        TextBuf.AppendLiteral(nameBuf, ref nameLen, 8, "pkgs")
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        let _ = TextBuf.EncodeName16(nameBuf, 0, nameLen, out n0, out n1)
-        var ino uint32 = 0U
-        var kind uint32 = 0U
-        var bLen uint64 = 0UL
-        if LookupChildEntry(1U, n0, n1, out ino, out kind, out bLen) && kind == 1U {
-            return ino
-        }
-        var created uint32 = 0U
-        if PicoProcessLauncher.FsMkdir(Ctx, 1U, n0, n1, out created) && created != 0U {
-            return created
-        }
-        return 0U
-    }
-
-    /// Reaps any background user Pico-tasks whose main thread has already exited.
-    private func ReapExitedTasks() void {
-        var i int32 = 0
-        while i < MaxTasks {
-            if _taskActive[i] != 0U {
-                var idx uint64 = 0UL
-                if SipAbi.WaitSetWait(0UL, _taskThreads[i], 1UL, SipAbi.WaitAny, 0UL, out idx) == 0L {
-                    StopTaskSlot(i)
-                }
-            }
-            i = i + 1
-        }
-    }
-
-    /// Stops and reclaims all resources for tracked user task <paramref name="slot"/>.
-    /// @param slot Zero-based task slot index.
-    private func StopTaskSlot(slot int32) void {
-        let privTmp = [16]uint64{}
-        var p int32 = 0
-        while p < 16 {
-            privTmp[p] = _taskPrivVmos[(slot * 16) + p]
-            _taskPrivVmos[(slot * 16) + p] = 0UL
-            p = p + 1
-        }
-        PicoProcessLauncher.TeardownSandbox(
-            _taskHandles[slot],
-            _taskThreads[slot],
-            _taskBootEps[slot],
-            _taskBootRings[slot],
-            privTmp
-        )
-        let ctrlBase = PicoCtrlBase + (uint64(slot) * 4096UL)
-        if _taskCtrlVmos[slot] != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _taskCtrlVmos[slot], ctrlBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(_taskCtrlVmos[slot], 1UL)
-            _taskCtrlVmos[slot] = 0UL
-        }
-        _taskHandles[slot] = 0UL
-        _taskThreads[slot] = 0UL
-        _taskBootEps[slot] = 0UL
-        _taskBootRings[slot] = 0UL
-        _taskActive[slot] = 0U
-    }
-
     /// Finds the active capability slot matching <paramref name="idVal"/>.
     /// @param idVal Capability numeric ID.
     /// @returns Slot index or -1.
@@ -3704,34 +2851,6 @@ public class CommandExecutor {
             i = i + 1
         }
         return -1
-    }
-
-    /// Seeds one staged boot binary into BasaltFS directory <paramref name="dirInode"/>.
-    /// @param dirInode Target parent directory inode.
-    /// @param fileName Filename literal (max 16 chars).
-    /// @param stageSlot Index into <see cref="_stageVmos"/>.
-    private func SeedStagedFile(dirInode uint32, fileName string, stageSlot int32) void {
-        if stageSlot < 0 || stageSlot >= 16 || _stageVmos[stageSlot] == 0UL || _stageBytes[stageSlot] == 0UL {
-            return
-        }
-        let buf = [16]uint8{}
-        var len int32 = 0
-        TextBuf.AppendLiteral(buf, ref len, 16, fileName)
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        if !TextBuf.EncodeName16(buf, 0, len, out n0, out n1) {
-            return
-        }
-        var outIno uint32 = 0U
-        let _ = PicoProcessLauncher.FsWriteFromExistingVmo(
-            Ctx,
-            dirInode,
-            n0,
-            n1,
-            _stageVmos[stageSlot],
-            _stageBytes[stageSlot],
-            out outIno
-        )
     }
 
     /// Writes an ASCII slice into a new or replaced BasaltFS file by literal name.
@@ -3792,7 +2911,7 @@ public class CommandExecutor {
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, vmo, ScratchBase, 0UL, allocBytes)
         var outIno uint32 = 0U
-        let ok = PicoProcessLauncher.FsWriteFromExistingVmo(Ctx, dirInode, n0, n1, vmo, uint64(len), out outIno)
+        let ok = FsRootClient.FsWriteFromExistingVmo(Ctx, dirInode, n0, n1, vmo, uint64(len), out outIno)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         return ok
     }
@@ -3921,7 +3040,7 @@ public class CommandExecutor {
         }
         var roVmo uint64 = 0UL
         var readLen uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(Ctx, ino, out roVmo, out readLen) {
+        if !FsRootClient.FsReadRoVmo(Ctx, ino, out roVmo, out readLen) {
             return false
         }
         let copyLen = if readLen > uint64(outCap) {

@@ -3,7 +3,7 @@ package Basalt.Sip.AbiFuzzer
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Ring-3 G# Stage 6 qualification SIP implementing 10M adversarial ABI fuzzing, 4-core FreezeOnFault target, and cross-SIP ping-pong latency.
+/// Ring-3 G# ABI qualification SIP implementing 10M adversarial ABI fuzzing, 4-core FreezeOnFault target, and cross-SIP ping-pong latency.
 public shared class AbiFuzzerProgram {
     /// Default coordination VMO Ring-3 virtual base address.
     public const CoordBase uint64 = 0x0000008001000000UL
@@ -58,7 +58,7 @@ public shared class AbiFuzzerProgram {
     @DllImport("sip_abi", EntryPoint = "AbiFuzzGetSiblingStubAddr")
     public func GetSiblingStubAddr() uint64;
 
-    /// Returns the executable address of AbiFuzzWaitHelperStub for Round 2 Ring-3 contract qualification.
+    /// Returns the executable address of AbiFuzzWaitHelperStub for Ring-3 contract qualification.
     /// @returns User-executable instruction pointer of AbiFuzzWaitHelperStub.
     @DllImport("sip_abi", EntryPoint = "AbiFuzzGetWaitHelperStubAddr")
     public func GetWaitHelperStubAddr() uint64;
@@ -362,7 +362,7 @@ public shared class AbiFuzzerProgram {
         var o1 uint64 = 0UL
 
         RunDeterministicContractSweep(devCap, vmoBase, epA, epB, ref regLeaks, ref outZeroErrors, ref unexpectedOk)
-        RunRound2Ring3Qualifications(coordVaddr, ref regLeaks, ref outZeroErrors, ref unexpectedOk)
+        RunRing3ContractQualifications(coordVaddr, ref regLeaks, ref outZeroErrors, ref unexpectedOk)
 
         var c0 uint64 = 0UL
         var c1 uint64 = 0UL
@@ -1020,7 +1020,7 @@ public shared class AbiFuzzerProgram {
     /// @param regLeaks Counter incremented on any register preservation or zeroing violation.
     /// @param outZeroErrors Counter incremented on any non-zero RDX/R8 negative return output.
     /// @param unexpectedOk Counter incremented if any ABI contract assertion fails.
-    private func RunRound2Ring3Qualifications(
+    private func RunRing3ContractQualifications(
         coordVaddr uint64,
         ref regLeaks uint64,
         ref outZeroErrors uint64,

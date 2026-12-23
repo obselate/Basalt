@@ -278,7 +278,7 @@ public shared class UsbMassStorage {
                 return SipServiceProtocol.RpcErrDenied
             }
             outR0 = TotalBlocks512
-            outR1 = 512UL
+            outR1 = 512UL | (uint64(SipServiceProtocol.DiskLayoutData) << 48)
             outR2 = VisibleBlocks512
             outR3 = SerialWord
             return SipServiceProtocol.RpcOk
@@ -286,7 +286,8 @@ public shared class UsbMassStorage {
 
         if opCode == SipServiceProtocol.BlkOpWriteDiskProvision ||
             opCode == SipServiceProtocol.BlkOpFlushDiskRaw ||
-            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition ||
+            opCode == SipServiceProtocol.BlkOpAuthorizeErase {
             return SipServiceProtocol.RpcErrDenied
         }
 

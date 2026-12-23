@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Pure-C# NIST FIPS 204 finalized ML-DSA-87 post-quantum digital signature implementation matching Ring-3 Basalt MlDsa87 bit-for-bit.</summary>
+    /// <summary>NIST FIPS 204 finalized ML-DSA-87 post-quantum digital signature implementation matching Ring-3 Basalt MlDsa87. Keccak-f[1600] follows tiny_sha3 (MIT). See THIRD-PARTY-NOTICES.txt.</summary>
     internal static class MlDsa87Signer
     {
         /// <summary>ML-DSA prime modulus q = 2^23 - 2^13 + 1.</summary>

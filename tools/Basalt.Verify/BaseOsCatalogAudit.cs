@@ -89,10 +89,9 @@ namespace Basalt.Verify
             int baseVerified = capabilityRows.Count(r => r.tier == "base" && r.status == "verified");
             int baseBounded = capabilityRows.Count(r => r.tier == "base" && r.status == "bounded");
             int baseMissing = capabilityRows.Count(r => r.tier == "base" && r.status == "missing");
-            int pkgTier = capabilityRows.Count(r => r.tier == "package");
 
             Console.WriteLine(
-                $"[VERIFY] Base OS catalog audit ok (projects={trackedProjectCount}, base_sips={baseSipCount}, base_verified={baseVerified}, base_bounded={baseBounded}, base_missing={baseMissing}, package_tier={pkgTier}, platforms={platformRows.Count})");
+                $"[VERIFY] Base OS catalog audit ok (projects={trackedProjectCount}, base_sips={baseSipCount}, base_verified={baseVerified}, base_bounded={baseBounded}, base_missing={baseMissing}, platforms={platformRows.Count})");
 
             if (printSummaryTable)
             {
@@ -414,9 +413,9 @@ namespace Basalt.Verify
                 {
                     errors.Add($"[CATALOG] Duplicate capability id '{id}'");
                 }
-                if (tier != "base" && tier != "package")
+                if (tier != "base")
                 {
-                    errors.Add($"[CATALOG] Capability '{id}' has invalid tier '{tier}' (expected base or package)");
+                    errors.Add($"[CATALOG] Capability '{id}' has invalid tier '{tier}' (expected base)");
                 }
                 if (status != "verified" && status != "bounded" && status != "missing")
                 {
@@ -598,29 +597,25 @@ namespace Basalt.Verify
             List<string> baseEspFiles,
             List<string> errors)
         {
-            string agentsPath = Path.Combine(repoRoot, "AGENTS.md");
+            string verificationPath = Path.Combine(repoRoot, "docs", "verification.md");
             string readmePath = Path.Combine(repoRoot, "README.md");
             string archPath = Path.Combine(repoRoot, "docs", "architecture.md");
             string roadmapPath = Path.Combine(repoRoot, "docs", "roadmap.md");
 
-            if (!File.Exists(agentsPath))
+            if (!File.Exists(verificationPath))
             {
-                errors.Add("[CATALOG] Missing AGENTS.md");
+                errors.Add("[CATALOG] Missing docs/verification.md");
             }
             else
             {
-                string agentsText = File.ReadAllText(agentsPath);
-                if (!agentsText.Contains($"{compiledAssemblyCount} compiled assemblies", StringComparison.Ordinal))
+                string verificationText = File.ReadAllText(verificationPath);
+                if (!verificationText.Contains($"all {compiledAssemblyCount} assemblies", StringComparison.Ordinal))
                 {
-                    errors.Add($"[CATALOG] AGENTS.md must reflect '{compiledAssemblyCount} compiled assemblies'");
+                    errors.Add($"[CATALOG] docs/verification.md must reflect 'all {compiledAssemblyCount} assemblies'");
                 }
-                if (!agentsText.Contains($"{hostTestSuiteCount} suites", StringComparison.Ordinal))
+                if (!verificationText.Contains($"all {hostTestSuiteCount} host test suites", StringComparison.Ordinal))
                 {
-                    errors.Add($"[CATALOG] AGENTS.md must reflect '{hostTestSuiteCount} suites'");
-                }
-                if (!agentsText.Contains("docs/base-os-catalog.json", StringComparison.Ordinal))
-                {
-                    errors.Add("[CATALOG] AGENTS.md must reference docs/base-os-catalog.json");
+                    errors.Add($"[CATALOG] docs/verification.md must reflect 'all {hostTestSuiteCount} host test suites'");
                 }
             }
 
@@ -631,10 +626,10 @@ namespace Basalt.Verify
             else
             {
                 string readmeText = File.ReadAllText(readmePath);
-                if (!readmeText.Contains($"{compiledAssemblyCount}", StringComparison.Ordinal) ||
-                    !readmeText.Contains($"{hostTestSuiteCount}", StringComparison.Ordinal))
+                if (!readmeText.Contains($"{compiledAssemblyCount} assemblies", StringComparison.Ordinal) ||
+                    !readmeText.Contains($"{hostTestSuiteCount} host test suites", StringComparison.Ordinal))
                 {
-                    errors.Add($"[CATALOG] README.md must reflect {hostTestSuiteCount} host suites and {compiledAssemblyCount} assemblies");
+                    errors.Add($"[CATALOG] README.md must reflect '{hostTestSuiteCount} host test suites' and '{compiledAssemblyCount} assemblies'");
                 }
                 if (!readmeText.Contains("docs/base-os-catalog.json", StringComparison.Ordinal))
                 {
@@ -712,27 +707,25 @@ namespace Basalt.Verify
 
         /// <summary>Computes the required tier label for a repository-relative project path.</summary>
         /// <param name="relPath">Forward-slash repository-relative project path.</param>
-        /// <returns>Required tier string (ring0, sdk, base, package, verify, test, tool, or unknown).</returns>
+        /// <returns>Required tier string (ring0, sdk, base, verify, test, tool, or unknown).</returns>
         private static string ExpectedTierForProjectPath(string relPath)
         {
             if (relPath.StartsWith("src/", StringComparison.Ordinal)) return "ring0";
             if (relPath.StartsWith("user/Sdk/", StringComparison.Ordinal)) return "sdk";
             if (relPath.StartsWith("user/Base/", StringComparison.Ordinal)) return "base";
-            if (relPath.StartsWith("user/Packages/", StringComparison.Ordinal)) return "package";
             if (relPath.StartsWith("user/Verify/", StringComparison.Ordinal)) return "verify";
             if (relPath.StartsWith("tests/", StringComparison.Ordinal)) return "test";
             if (relPath.StartsWith("tools/", StringComparison.Ordinal)) return "tool";
             return "unknown";
         }
 
-        /// <summary>Prints a grouped plain-text summary of Base OS gaps, bounded items, verified subsystems, and package-tier exclusions.</summary>
+        /// <summary>Prints a grouped plain-text summary of Base OS gaps, bounded items, and verified subsystems.</summary>
         /// <param name="rows">Validated capability rows.</param>
         private static void PrintCapabilitySummary(List<(string id, string tier, string status, string owner, string title, string state)> rows)
         {
             PrintGroup("Base OS Missing (Required for Base OS)", rows.Where(r => r.tier == "base" && r.status == "missing"));
             PrintGroup("Base OS Bounded (Exists With Limits)", rows.Where(r => r.tier == "base" && r.status == "bounded"));
             PrintGroup("Base OS Verified", rows.Where(r => r.tier == "base" && r.status == "verified"));
-            PrintGroup("Package Tier (Excluded from Base OS ESP)", rows.Where(r => r.tier == "package"));
         }
 
         /// <summary>Prints the VM and bare-metal platform boot compatibility matrix to standard output.</summary>

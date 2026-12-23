@@ -15,7 +15,7 @@ namespace Basalt.Kernel.Platform
         /// <summary>Base pointer to the 4 KB-aligned unmanaged host memory arena.</summary>
         private static byte* _arenaBase;
 
-        /// <summary>Thread-local held lock rank bitmask simulating per-CPU SMP-03 lock order tracking.</summary>
+        /// <summary>Thread-local held lock rank bitmask simulating per-CPU lock-order tracking.</summary>
         [ThreadStatic]
         private static byte _heldLockRankMask;
 

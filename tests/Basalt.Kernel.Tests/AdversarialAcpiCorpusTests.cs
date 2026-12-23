@@ -13,7 +13,7 @@ namespace Basalt.Kernel.Tests
     /// <summary>Suite 25 covering adversarial multi-vendor ACPI FADT/DSDT S5, DMAR/IVRS/IORT/MCFG/MADT corpora, FlightRecorder integrity, and Version 4-L QR Code Reed-Solomon verification.</summary>
     internal static unsafe class AdversarialAcpiCorpusTests
     {
-        /// <summary>Executes all Milestone 5 host unit verification suites.</summary>
+        /// <summary>Executes all adversarial ACPI, FlightRecorder, and QR code host unit verification suites.</summary>
         internal static void RunAll()
         {
             VerifyAcpiFadtAndDsdtS5Variants();

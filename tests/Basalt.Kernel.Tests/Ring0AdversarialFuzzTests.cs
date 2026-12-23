@@ -20,7 +20,7 @@ namespace Basalt.Kernel.Tests
         /// <summary>Default preferred PE32+ load base inside PML4[0].</summary>
         private const ulong DefaultPeBase = 0x0000_0001_4000_0000UL;
 
-        /// <summary>Executes all Phase A host Ring-0 adversarial fuzz and concurrency stress suites using <paramref name="seed"/>.</summary>
+        /// <summary>Executes all host Ring-0 adversarial fuzz and concurrency stress suites using <paramref name="seed"/>.</summary>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         /// <param name="fuzzOps">Baseline fuzz operation budget controlling mutation iteration counts.</param>
         /// <param name="resetKernelWorld">Callback resetting the host physical arena, allocator, PML4, and kernel stores.</param>
@@ -371,6 +371,89 @@ namespace Basalt.Kernel.Tests
                     BootOptions.ParseUtf16(up, len, BootConfigSource.LoadOptions, ref cfg);
                 }
                 Assert(cfg.Profile <= 255u, $"Fuzzed UTF-16 profile out of range at iter {i}");
+            }
+
+            byte[] validKernel = new byte[256];
+            validKernel[0] = (byte)'M';
+            validKernel[1] = (byte)'Z';
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(validKernel.AsSpan(0x3C, 4), 0x80u);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(validKernel.AsSpan(0x80, 4), 0x00004550u);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(validKernel.AsSpan(0x84, 2), 0x8664);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(validKernel.AsSpan(0x98, 2), 0x020B);
+            byte[][] validSips = new byte[7][];
+            for (int s = 0; s < 7; s++)
+            {
+                validSips[s] = (byte[])validKernel.Clone();
+                validSips[s][200] = (byte)(s + 1);
+            }
+            string validBootCfg = Basalt.ImageBuilder.BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64: false,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.0",
+                validKernel,
+                validSips);
+            byte[] baseSignedBytes = System.Text.Encoding.ASCII.GetBytes(validBootCfg);
+            ulong[] sipTags =
+            [
+                0x0000_0000_4943_4841UL,
+                0x0045_4C4F_534E_4F43UL,
+                0x0000_0000_0000_5346UL,
+                0x0000_0000_0054_454EUL,
+                0x0000_0000_454D_564EUL,
+                0x5349_5652_4550_5553UL,
+                0x0000_0000_4943_4858UL
+            ];
+            byte** dataPtrs = stackalloc byte*[7];
+            nuint* lens = stackalloc nuint[7];
+            for (int i = 0; i < 200; i++)
+            {
+                int extraLen = 1 + (int)(NextRand(ref rng) % 64UL);
+                byte[] extended = new byte[baseSignedBytes.Length + extraLen];
+                Buffer.BlockCopy(baseSignedBytes, 0, extended, 0, baseSignedBytes.Length);
+                for (int j = 0; j < extraLen; j++)
+                {
+                    extended[baseSignedBytes.Length + j] = (byte)(NextRand(ref rng) & 0xFFUL);
+                }
+                fixed (byte* extPtr = extended)
+                fixed (byte* kernPtr = validKernel)
+                fixed (ulong* tagPtr = sipTags)
+                {
+                    Assert(!Basalt.Kernel.Uefi.BootSetAuthenticator.TryGetSignedLength(extPtr, extended.Length, out _), $"Trailing fuzz bytes accepted by TryGetSignedLength at iter {i}");
+                    BootConfig parsed = BootOptions.CreateDefault();
+                    System.Runtime.InteropServices.GCHandle[] pins = new System.Runtime.InteropServices.GCHandle[7];
+                    try
+                    {
+                        for (int s = 0; s < 7; s++)
+                        {
+                            pins[s] = System.Runtime.InteropServices.GCHandle.Alloc(validSips[s], System.Runtime.InteropServices.GCHandleType.Pinned);
+                            dataPtrs[s] = (byte*)pins[s].AddrOfPinnedObject();
+                            lens[s] = (nuint)validSips[s].Length;
+                        }
+                        Basalt.Kernel.Uefi.BootSetAuthResult res = Basalt.Kernel.Uefi.BootSetAuthenticator.VerifyBootSet(
+                            extPtr,
+                            extended.Length,
+                            in parsed,
+                            loadOptionsOverrideForbidden: false,
+                            expectedPeMachine: 0x8664u,
+                            kernPtr,
+                            (nuint)validKernel.Length,
+                            7u,
+                            tagPtr,
+                            dataPtrs,
+                            lens);
+                        Assert(res == Basalt.Kernel.Uefi.BootSetAuthResult.InvalidManifest, $"Trailing fuzz bytes accepted by VerifyBootSet ({res}) at iter {i}");
+                    }
+                    finally
+                    {
+                        for (int s = 0; s < 7; s++)
+                        {
+                            if (pins[s].IsAllocated)
+                            {
+                                pins[s].Free();
+                            }
+                        }
+                    }
+                }
             }
         }
 

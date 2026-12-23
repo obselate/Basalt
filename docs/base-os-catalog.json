@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 39,
+    "compiledAssemblyCount": 28,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 40
+    "trackedProjectCount": 29
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -20,11 +20,9 @@
   "consoleNouns": [
     "system",
     "service",
-    "task",
     "device",
     "volume",
     "file",
-    "window",
     "cap",
     "pkg",
     "net",
@@ -122,72 +120,6 @@
       "role": "PCIe USB xHCI 1.2 host controller, hub, HID.IN input, BLK.USB storage, and NET.USB Ethernet driver"
     },
     {
-      "path": "user/Packages/Basalt.App.Files/Basalt.App.Files.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Experimental file browser package scoped to /apps/basalt.files"
-    },
-    {
-      "path": "user/Packages/Basalt.App.Settings/Basalt.App.Settings.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Experimental desktop settings package managing themes, display info, notifications, and permissions"
-    },
-    {
-      "path": "user/Packages/Basalt.App.SystemMonitor/Basalt.App.SystemMonitor.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Experimental monitor package showing live Services, Packages, and Windows"
-    },
-    {
-      "path": "user/Packages/Basalt.App.Terminal/Basalt.App.Terminal.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Experimental graphical terminal package using shared inline title bar chrome"
-    },
-    {
-      "path": "user/Packages/Basalt.Desktop.Sdk/Basalt.Desktop.Sdk.csproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Experimental C# desktop SDK providing BasaltDesktopSession and BasaltWindow clients over UI.COMP and GPU.VK"
-    },
-    {
-      "path": "user/Packages/Basalt.Pkg.Iwlwifi/Basalt.Pkg.Iwlwifi.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional Ring-3 Intel Wi-Fi 6E AX211 and WPA2-Personal CCMP-128 station driver package (SVC.WIFI)"
-    },
-    {
-      "path": "user/Packages/Basalt.Pkg.SurfaceSam/Basalt.Pkg.SurfaceSam.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional Ring-3 Microsoft Surface System Aggregator SSH v2 keyboard and touchpad HID driver package (SVC.SAM)"
-    },
-    {
-      "path": "user/Packages/Basalt.Sip.Compositor/Basalt.Sip.Compositor.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional multi-window Vulkan desktop compositor package serving UI.COMP"
-    },
-    {
-      "path": "user/Packages/Basalt.Sip.GpuDriver/Basalt.Sip.GpuDriver.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional hardware-jailed Ring-3 Vulkan GPU driver capsule package serving GPU.VK"
-    },
-    {
-      "path": "user/Packages/Basalt.Sip.PicoHost/Basalt.Sip.PicoHost.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional Drawbridge foreign Library-OS host package for Linux ELF64 and Win64 PE32+ Pico-processes"
-    },
-    {
-      "path": "user/Packages/Basalt.Sip.Shell/Basalt.Sip.Shell.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Optional graphical desktop session and inspector window package"
-    },
-    {
       "path": "user/Sdk/Basalt.Sdk.Abi/Basalt.Sdk.Abi.csproj",
       "tier": "sdk",
       "baseEspBinary": "",
@@ -242,12 +174,6 @@
       "role": "Mid-DMA kill chaos loop and FreezeOnFault snapshot inspector"
     },
     {
-      "path": "user/Verify/Basalt.Sip.Diagnostics/Basalt.Sip.Diagnostics.gsproj",
-      "tier": "verify",
-      "baseEspBinary": "",
-      "role": "Relocated PE32+ GOP handoff, PCIe ReBAR, and SipRuntime verification binary"
-    },
-    {
       "path": "user/Verify/Basalt.Sip.KernelChecks/Basalt.Sip.KernelChecks.gsproj",
       "tier": "verify",
       "baseEspBinary": "",
@@ -264,6 +190,12 @@
       "tier": "verify",
       "baseEspBinary": "",
       "role": "End-to-end Ring-3 system qualification harness (SYSQUAL.EXE)"
+    },
+    {
+      "path": "user/Verify/Basalt.Verify.PicoTrapHost/Basalt.Verify.PicoTrapHost.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Minimal Ring-3 syscall-11 Pico-process trap host for kernel isolation checks (PICOTRAP.EXE)"
     },
     {
       "path": "user/Verify/Basalt.Verify.PkgFixture/Basalt.Verify.PkgFixture.gsproj",
@@ -452,8 +384,8 @@
       "tier": "base",
       "status": "verified",
       "owner": "CONSOLE.EXE + XHCI.EXE",
-      "currentState": "CONSOLE.EXE provides a 512-character multi-line wrapping prompt, built-in GOP and UART file view pager and file edit text editor with BasaltFS save, 6 live USB HID keyboard layout tables (us, uk, de, fr, colemak, dvorak) persisted in /system/config/keymap.cfg, multi-user /users/<account>/ workspaces via system user, and strict UI.COMP gating for window commands.",
-      "requirement": "Add a built-in file pager and text editor, keyboard layout tables, multi-user workspaces, and gate window verbs on UI.COMP availability.",
+      "currentState": "CONSOLE.EXE provides a 512-character multi-line wrapping prompt, built-in GOP and UART file view pager and file edit text editor with BasaltFS save, 6 live USB HID keyboard layout tables (us, uk, de, fr, colemak, dvorak) persisted in /system/config/keymap.cfg, and multi-user /users/<account>/ workspaces via system user.",
+      "requirement": "Add a built-in file pager and text editor, keyboard layout tables, and multi-user workspaces.",
       "files": [
         "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
         "user/Base/Basalt.ConsoleCore/ConsolePagerEditor.gs",
@@ -592,9 +524,9 @@
       "title": "Signed Base OS OTA Bundle Update",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "verified",
+      "status": "bounded",
       "owner": "CONSOLE.EXE",
-      "currentState": "Updates stage all eight verified images and a signed BOOT.CFG into BASALT.NEXT with SHA-256 readback verification and flush before committing TrialPending in BASALT.SLOT. Confirmed first boot promotes BASALT.NEXT into BASALT and persists ota.stamp while failed or unconfirmed trials roll back automatically.",
+      "currentState": "Updates derive monotonic timestamps from the semantic version, enforce a running-release anti-rollback floor, stage all eight verified images and a signed BOOT.CFG into BASALT.NEXT with SHA-256 readback verification and flush before committing TrialPending in BASALT.SLOT. Confirmed first boot promotes BASALT.NEXT into BASALT and persists ota.stamp while failed or unconfirmed trials roll back automatically. Tests simulate interruption by editing a disk image. x64 covers a damaged slot, an unconfirmed trial and a half-finished switch. ARM64 covers an unconfirmed trial.",
       "requirement": "Write and verify a complete inactive slot, commit activation once and recover the last known good slot on failure. Make rollback state durable and test interrupted updates on both architectures.",
       "files": [
         "src/Basalt.Kernel/Uefi/BasaltSlotState.cs",
@@ -651,7 +583,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
-      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir), external key generation (--keygen-release-keys), public-only anchor injection (--release-anchors-dir) into BootTrustAnchor and BaseTrustAnchors, build-time version stamping into BaseBuildInfo, dynamic Authenticode issuer and serial handling, --base-only unsigned or release builds, and scripts/release.cs automation are implemented and verified with ephemeral keys in QEMU. Provisioning real offline production keys remains an external release gate.",
+      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir), external key generation (--keygen-release-keys), public-only anchor injection (--release-anchors-dir) into BootTrustAnchor and BaseTrustAnchors, strict signed BOOT.CFG enforcement without trailing or repeated fields, build-time version and release stamp injection into BaseBuildInfo, release-iso offline and live verification, and scripts/release.cs automation are implemented and verified with ephemeral keys on x64 and staged release ISOs on both architectures. Offline key backup, key rotation, recovery-slot kernel pairing and Secure Boot revocation of v0.1.0 remain open.",
       "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
       "files": [
         "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
@@ -987,7 +919,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "CONSOLE.EXE + BOOT*.EFI",
-      "currentState": "Pure-C#/G# PE32+ RSA-2048 Authenticode, PK/KEK/db enrollment, DiskProvisionGuard foreign lockout, Boot005A NVRAM, and BASALT.PREV fallback.",
+      "currentState": "Pure-C#/G# PE32+ RSA-2048 Authenticode, PK/KEK/db enrollment, DiskProvisionGuard driver layout classification and foreign/BasaltFS lockout, explicit confirm:erase override, reinstall data and slot floor preservation, foreign .OLD fallback backup, Boot005A NVRAM, and BASALT.PREV fallback.",
       "requirement": "Install and update Base OS non-destructively alongside foreign OS partitions under active UEFI Secure Boot.",
       "files": [
         "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
@@ -1002,7 +934,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "FS.EXE",
-      "currentState": "Dual-superblock CoW volume up to 16 TB, 8.38M inodes, hashed 255B UTF-8 dirs, 5 pinned root dirs, 32 scoped sessions, and multi-GB streaming.",
+      "currentState": "Dual-superblock CoW volume up to 16 TB, 8.38M inodes, hashed 255B UTF-8 dirs, 5 pinned root dirs, up to 256 scoped sessions, non-destructive boot hold for unrecognized partitions, and multi-GB streaming.",
       "requirement": "Provide crash-consistent Copy-on-Write root storage with capability-scoped subtree sessions and zero fsck replay.",
       "files": [
         "user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs",
@@ -1091,7 +1023,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "tools/Basalt.Verify",
-      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 40 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
+      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against every project, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
       "requirement": "Reject undocumented Base OS tier additions, stale doc counts, and untracked capability state changes on every verify.sh run.",
       "files": [
         "docs/base-os-catalog.json",
@@ -1130,67 +1062,6 @@
         {
           "file": "src/Basalt.Kernel/Sched/TicklessPolicy.cs",
           "text": "internal static bool AccountWakeupSleep("
-        }
-      ]
-    },
-    {
-      "id": "pkg-tier-desktop",
-      "title": "Experimental graphical desktop",
-      "area": "Package Tier Boundary",
-      "tier": "package",
-      "status": "bounded",
-      "owner": "COMP.EXE + SHELL.EXE (.bpkg)",
-      "currentState": "The compositor and shell run in selected QEMU tests. The desktop and its applications are unfinished and excluded from the Base OS.",
-      "requirement": "Exclude windowing, compositors, and GUI apps from the Base OS ESP and install them into /pkgs/ as signed .bpkg bundles.",
-      "files": [
-        "user/Packages/Basalt.Desktop.Sdk",
-        "user/Packages/Basalt.Sip.Compositor",
-        "user/Packages/Basalt.Sip.Shell"
-      ],
-      "codeAnchors": [
-        {
-          "file": "user/Packages/Basalt.Sip.Compositor/CompositorScene.gs",
-          "text": "public shared class CompositorScene"
-        }
-      ]
-    },
-    {
-      "id": "pkg-tier-vulkan-gpu",
-      "title": "Experimental GPU support",
-      "area": "Package Tier Boundary",
-      "tier": "package",
-      "status": "bounded",
-      "owner": "GPUDRV.EXE (.bpkg)",
-      "currentState": "The optional graphics package has virtual GPU tests. Physical GPU support remains unqualified. The Base OS uses the UEFI framebuffer.",
-      "requirement": "Keep vendor 3D GPU drivers and Vulkan ICD capsules strictly out of Ring 0 and the Base OS ESP.",
-      "files": [
-        "user/Packages/Basalt.Sip.GpuDriver"
-      ],
-      "codeAnchors": [
-        {
-          "file": "user/Packages/Basalt.Sip.GpuDriver/VulkanCommandProcessor.gs",
-          "text": "public shared class VulkanCommandProcessor"
-        }
-      ]
-    },
-    {
-      "id": "pkg-tier-personalities-drivers",
-      "title": "Experimental compatibility host and device drivers",
-      "area": "Package Tier Boundary",
-      "tier": "package",
-      "status": "bounded",
-      "owner": "PICOHOST.EXE + .bpkg drivers",
-      "currentState": "The optional host runs selected Linux and Windows test programs. Wi-Fi and Surface input need hardware testing. Additional filesystem drivers, audio and a JIT are proposals.",
-      "requirement": "Keep foreign OS layers, foreign filesystems, wireless/audio stacks, and dynamic .NET JIT strictly out of the Base OS.",
-      "files": [
-        "user/Packages/Basalt.Sip.PicoHost",
-        "user/Packages/Basalt.Pkg.SurfaceSam",
-        "user/Packages/Basalt.Pkg.Iwlwifi"
-      ],
-      "codeAnchors": [
-        {
-          "file": "user/Packages/Basalt.Sip.PicoHost/PicoLibraryOsHost.gs",
-          "text": "public shared class PicoLibraryOsHost"
         }
       ]
     }

@@ -422,6 +422,13 @@ public shared class AhciController {
         let cmdEn85 = SipAbi.ReadU16(scratchVaddr + 170UL)
         let hasWc = (cmdSet82 & 0x0020U) != 0U && (cmdEn85 & 0x0020U) != 0U
 
+        let word106 = SipAbi.ReadU16(scratchVaddr + 212UL)
+        let wordsPerLogicalSector = SipAbi.ReadU32(scratchVaddr + 234UL)
+        let sectorSizeOk = !(
+            ((word106 & 0xC000U) == 0x4000U) && ((word106 & 0x1000U) != 0U) && (wordsPerLogicalSector != 256U)
+        )
+        provGuard.SectorSizeOk = sectorSizeOk
+
         outTotalSectors = totalSectors
         outSerialWord = serialWord
         outHasWriteCache = hasWc
@@ -432,7 +439,6 @@ public shared class AhciController {
             hbaIrq,
             tscHz,
             totalSectors,
-            serialWord,
             provGuard,
             out outPartBaseLba,
             out outVisibleBlocks,
@@ -441,14 +447,13 @@ public shared class AhciController {
         return true
     }
 
-    /// Scans the SATA drive read-only to populate <paramref name="provGuard"/> and locate a whole-disk BasaltFS volume, dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
+    /// Scans the SATA drive read-only to populate <paramref name="provGuard"/> and locate a whole-disk BasaltFS volume or dedicated BasaltFS GPT partition.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active port register base address.
     /// @param portBit Single-bit port mask for HBA.IS acknowledgement.
     /// @param hbaIrq Bound IrqEvent handle.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
     /// @param totalSectors Total 512-byte sectors reported by ATA IDENTIFY.
-    /// @param serialWord Unswapped 8-byte ASCII serial prefix.
     /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param outPartBaseLba Receives authorized starting 512-byte sector LBA.
     /// @param outVisibleBlocks Receives authorized 512-byte sector count.
@@ -461,7 +466,6 @@ public shared class AhciController {
         hbaIrq uint64,
         tscHz uint64,
         totalSectors uint64,
-        serialWord uint64,
         provGuard DiskProvisionGuard,
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64,
@@ -472,25 +476,84 @@ public shared class AhciController {
         outVisibleBlocks = 0UL
         outReadOnlyFat32 = false
 
-        let scratchIova = WorkIova + ScratchOffset
-        let scratchVaddr = WorkVaddr + ScratchOffset
-        SipAbi.MemZero(scratchVaddr, 4096UL)
-        if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 0UL, 8UL, scratchIova) {
+        if !provGuard.SectorSizeOk || totalSectors < 68UL {
+            let _ = provGuard.ClassifyLayout(
+                provGuard.SectorSizeOk,
+                false,
+                totalSectors,
+                false,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
             provGuard.LockForeignIntervals()
             return false
         }
 
-        if totalSectors >= 64UL && SipAbi.ReadU64(scratchVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+        let scratchIova = WorkIova + ScratchOffset
+        let scratchVaddr = WorkVaddr + ScratchOffset
+        SipAbi.MemZero(scratchVaddr, 4096UL)
+        if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 0UL, 8UL, scratchIova) {
+            let _ = provGuard.ClassifyLayout(
+                true,
+                false,
+                totalSectors,
+                false,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
+            provGuard.LockForeignIntervals()
+            return false
+        }
+
+        if SipAbi.ReadU64(scratchVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            let _ = provGuard.ClassifyLayout(
+                true,
+                true,
+                totalSectors,
+                true,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
             outPartBaseLba = 0UL
             outVisibleBlocks = totalSectors
             provGuard.LockForeignIntervals()
             return true
         }
 
-        if totalSectors >= 64UL && SipAbi.ReadU16(scratchVaddr + 510UL) == 0xAA55U && SipAbi.ReadU32(
-            scratchVaddr + 82UL
-        ) == 0x33544146U &&
+        if SipAbi.ReadU16(scratchVaddr + 510UL) == 0xAA55U && SipAbi.ReadU32(scratchVaddr + 82UL) == 0x33544146U &&
             SipAbi.ReadU8(scratchVaddr + 86UL) == 0x32U {
+            let _ = provGuard.ClassifyLayout(
+                true,
+                true,
+                totalSectors,
+                true,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
             outPartBaseLba = 0UL
             outVisibleBlocks = totalSectors
             outReadOnlyFat32 = true
@@ -498,13 +561,50 @@ public shared class AhciController {
             return true
         }
 
-        let gptSig = SipAbi.ReadU64(scratchVaddr + 512UL)
-        if gptSig != SipServiceProtocol.GptHeaderMagic && totalSectors >= 64UL {
+        var block0NonZero uint64 = 0UL
+        var zOff uint64 = 0UL
+        while zOff < 4096UL {
+            block0NonZero = block0NonZero | SipAbi.ReadU64(scratchVaddr + zOff)
+            zOff = zOff + 8UL
+        }
+
+        var hasMbrSig = false
+        var hasEe = false
+        provGuard.InspectMbr(scratchVaddr, out hasMbrSig, out hasEe)
+        let hasPrimaryGptSig = SipAbi.ReadU64(scratchVaddr + 512UL) == SipServiceProtocol.GptHeaderMagic
+        var altLba uint64 = 0UL
+        var firstUsable uint64 = 0UL
+        var lastUsable uint64 = 0UL
+        var expectedEntCrc uint32 = 0U
+        let primaryHdrOk = provGuard.VerifyPrimaryGptHeader(
+            scratchVaddr + 512UL,
+            totalSectors,
+            out altLba,
+            out firstUsable,
+            out lastUsable,
+            out expectedEntCrc
+        )
+
+        if block0NonZero == 0UL {
             SipAbi.MemZero(scratchVaddr, 4096UL)
             if SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 8UL, 8UL, scratchIova) && SipAbi.ReadU64(
                 scratchVaddr
             ) == SipServiceProtocol
                 .BasaltFsSuperblockMagic {
+                let _ = provGuard.ClassifyLayout(
+                    true,
+                    true,
+                    totalSectors,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0UL,
+                    false,
+                    false,
+                    false
+                )
                 outPartBaseLba = 0UL
                 outVisibleBlocks = totalSectors
                 provGuard.LockForeignIntervals()
@@ -512,47 +612,112 @@ public shared class AhciController {
             }
         }
 
-        if gptSig == SipServiceProtocol.GptHeaderMagic {
-            let partEntryLba = SipAbi.ReadU64(scratchVaddr + 512UL + 72UL)
-            let rawNumEntries = SipAbi.ReadU32(scratchVaddr + 512UL + 80UL)
-            let entrySize = uint64(SipAbi.ReadU32(scratchVaddr + 512UL + 84UL))
-            let numEntries = if rawNumEntries > 128U {
-                128UL
-            } else {
-                uint64(rawNumEntries)
+        var readOk = true
+        var primaryGptValid = false
+        var trailing33Zero = false
+        if primaryHdrOk {
+            var entCrc = provGuard.Crc32Init()
+            var entriesInRange = true
+            var chunk uint64 = 0UL
+            while chunk < 4UL {
+                let curLba = 2UL + (chunk * 8UL)
+                SipAbi.MemZero(scratchVaddr, 4096UL)
+                if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, curLba, 8UL, scratchIova) {
+                    readOk = false
+                    break
+                }
+                entCrc = provGuard.Crc32Update(entCrc, scratchVaddr, 4096UL)
+                var idx uint64 = 0UL
+                while idx < 32UL {
+                    let rec = scratchVaddr + (idx * 128UL)
+                    let guidLo = SipAbi.ReadU64(rec + 0UL)
+                    let guidHi = SipAbi.ReadU64(rec + 8UL)
+                    let firstLba = SipAbi.ReadU64(rec + 32UL)
+                    let lastLba = SipAbi.ReadU64(rec + 40UL)
+                    if guidLo != 0UL || guidHi != 0UL {
+                        if firstLba < firstUsable || lastLba < firstLba || lastLba > lastUsable {
+                            entriesInRange = false
+                        }
+                    }
+                    provGuard.RecordPartitionEntry(guidLo, guidHi, firstLba, lastLba, totalSectors)
+                    idx = idx + 1UL
+                }
+                chunk = chunk + 1UL
             }
-            if partEntryLba >= 2UL &&
-                partEntryLba +
-                8UL <= totalSectors &&
-                entrySize >= 128UL &&
-                entrySize <= 512UL &&
-                (entrySize & 7UL) == 0UL {
-                let entriesPerChunk = 4096UL / entrySize
-                var checked uint64 = 0UL
-                var chunkLba = partEntryLba
-                while checked < numEntries && chunkLba + 8UL <= totalSectors {
-                    SipAbi.MemZero(scratchVaddr, 4096UL)
-                    if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, chunkLba, 8UL, scratchIova) {
-                        break
-                    }
-                    var idx uint64 = 0UL
-                    while idx < entriesPerChunk && checked < numEntries {
-                        let rec = scratchVaddr + (idx * entrySize)
-                        let guidLo = SipAbi.ReadU64(rec + 0UL)
-                        let guidHi = SipAbi.ReadU64(rec + 8UL)
-                        let firstLba = SipAbi.ReadU64(rec + 32UL)
-                        let lastLba = SipAbi.ReadU64(rec + 40UL)
-                        provGuard.RecordPartitionEntry(guidLo, guidHi, firstLba, lastLba, totalSectors)
-                        idx = idx + 1UL
-                        checked = checked + 1UL
-                    }
-                    chunkLba = chunkLba + 8UL
+            if readOk && entriesInRange && provGuard.Crc32Finish(entCrc) == expectedEntCrc {
+                primaryGptValid = true
+                if altLba != (totalSectors - 1UL) {
+                    trailing33Zero = CheckRangeAllZeroAhci(
+                        abarVirt,
+                        portBase,
+                        portBit,
+                        hbaIrq,
+                        tscHz,
+                        totalSectors - 33UL,
+                        33UL,
+                        out readOk
+                    )
                 }
             }
         }
 
+        var hasBackupGptSig = false
+        var headAndTailZero = false
+        if readOk && !hasMbrSig && !hasEe && !hasPrimaryGptSig {
+            SipAbi.MemZero(scratchVaddr, 4096UL)
+            if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, totalSectors - 8UL, 8UL, scratchIova) {
+                readOk = false
+            } else {
+                hasBackupGptSig = SipAbi.ReadU64(scratchVaddr + (7UL * 512UL)) == SipServiceProtocol.GptHeaderMagic
+                if !hasBackupGptSig && block0NonZero == 0UL {
+                    let scanSec = if totalSectors < 2048UL {
+                        totalSectors
+                    } else {
+                        2048UL
+                    }
+                    let headZero = CheckRangeAllZeroAhci(
+                        abarVirt,
+                        portBase,
+                        portBit,
+                        hbaIrq,
+                        tscHz,
+                        8UL,
+                        scanSec - 8UL,
+                        out readOk
+                    )
+                    if readOk && headZero {
+                        headAndTailZero = CheckRangeAllZeroAhci(
+                            abarVirt,
+                            portBase,
+                            portBit,
+                            hbaIrq,
+                            tscHz,
+                            totalSectors - scanSec,
+                            scanSec,
+                            out readOk
+                        )
+                    }
+                }
+            }
+        }
+
+        let state = provGuard.ClassifyLayout(
+            true,
+            readOk,
+            totalSectors,
+            false,
+            hasMbrSig,
+            hasEe,
+            hasPrimaryGptSig,
+            primaryGptValid,
+            altLba,
+            trailing33Zero,
+            hasBackupGptSig,
+            headAndTailZero
+        )
         provGuard.LockForeignIntervals()
-        if provGuard.BasaltFirst >= 34UL &&
+        if state == SipServiceProtocol.DiskLayoutGpt &&
+            provGuard.BasaltFirst >= 34UL &&
             provGuard.BasaltLast >= provGuard.BasaltFirst &&
             provGuard.BasaltLast < totalSectors &&
             (provGuard.BasaltLast - provGuard.BasaltFirst + 1UL) >= 32768UL {
@@ -560,13 +725,66 @@ public shared class AhciController {
             outVisibleBlocks = (provGuard.BasaltLast - provGuard.BasaltFirst) + 1UL
             return true
         }
-
-        if serialWord == SipServiceProtocol.QemuNvmeSerialMagic {
-            outPartBaseLba = 0UL
-            outVisibleBlocks = totalSectors
-            return true
-        }
         return false
+    }
+
+    /// Scans <paramref name="sectorCount"/> 512-byte sectors starting at <paramref name="startLba"/> read-only over AHCI and returns true only if every byte is zero.
+    /// @param abarVirt Mapped ABAR virtual base address.
+    /// @param portBase Mapped active port register base address.
+    /// @param portBit Single-bit port mask for HBA.IS acknowledgement.
+    /// @param hbaIrq Bound IrqEvent handle.
+    /// @param tscHz Calibrated platform TSC frequency in Hz.
+    /// @param startLba Starting 512-byte physical sector LBA.
+    /// @param sectorCount Number of 512-byte sectors to check.
+    /// @param outReadOk Receives false if any DMA read failed.
+    /// @returns True when all reads succeeded and every byte in the range was zero.
+    private func CheckRangeAllZeroAhci(
+        abarVirt uint64,
+        portBase uint64,
+        portBit uint32,
+        hbaIrq uint64,
+        tscHz uint64,
+        startLba uint64,
+        sectorCount uint64,
+        out outReadOk bool
+    ) bool {
+        outReadOk = true
+        let scratchIova = WorkIova + ScratchOffset
+        let scratchVaddr = WorkVaddr + ScratchOffset
+        var rem = sectorCount
+        var curLba = startLba
+        while rem > 0UL {
+            let chunk = if rem >= 8UL {
+                8UL
+            } else {
+                rem
+            }
+            let readBase = if chunk == 8UL {
+                curLba
+            } else {
+                curLba + chunk - 8UL
+            }
+            let byteSkip = if chunk == 8UL {
+                0UL
+            } else {
+                (8UL - chunk) * 512UL
+            }
+            SipAbi.MemZero(scratchVaddr, 4096UL)
+            if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, readBase, 8UL, scratchIova) {
+                outReadOk = false
+                return false
+            }
+            var off = byteSkip
+            while off < 4096UL {
+                if SipAbi.ReadU64(scratchVaddr + off) != 0UL {
+                    return false
+                }
+                off = off + 8UL
+            }
+            curLba = curLba + chunk
+            rem = rem - chunk
+        }
+        return true
     }
 
     /// Populates Slot 0 Command Header, H2D Register FIS, and PRDT scatter-gather entries, issues PxCI bit 0, and awaits MSI/MSI-X completion.

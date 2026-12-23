@@ -2,7 +2,5 @@
   <ItemGroup>
     <ProjectReference Include="$(BasaltSdkRoot)\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
     <ProjectReference Include="$(BasaltSdkRoot)\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
-    <ProjectReference Include="$(BasaltSdkRoot)\user\Packages\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj"
-                      Condition="'$(BasaltUseDesktop)' == 'true'" />
   </ItemGroup>
 </Project>

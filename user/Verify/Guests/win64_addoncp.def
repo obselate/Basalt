@@ -1,4 +1,0 @@
-LIBRARY ADDONCP.DLL
-EXPORTS
-    AddonTransform @1
-    AddonOrdinalMix @2

@@ -27,6 +27,7 @@ namespace Basalt.Kernel.Tests
             TestPlatformExtStructLayout();
             TestEfiTimeConversionVectors();
             TestPreExitBootServicesCaptureAndFiltering();
+            TestReleaseStampFormula();
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -45,6 +46,38 @@ namespace Basalt.Kernel.Tests
         {
             Assert(sizeof(BasaltBootPlatformExt) == 128, $"BasaltBootPlatformExt expected 128 bytes, got {sizeof(BasaltBootPlatformExt)}");
             Assert(sizeof(EfiTime) == 16, $"EfiTime expected 16 bytes, got {sizeof(EfiTime)}");
+        }
+
+        /// <summary>Verifies deterministic monotonic version-based OTA timestamps, v0.1.0 ordering, certificate expiry bounds, and prerelease or out-of-range rejection.</summary>
+        private static void TestReleaseStampFormula()
+        {
+            ulong v011 = ReleaseStamp.FromVersion("0.1.1");
+            Assert(v011 == 1800010010UL, $"0.1.1 expected 1800010010, got {v011}");
+            Assert(v011 > 1800000200UL, "0.1.1 stamp must exceed v0.1.0 hardcoded 1800000200");
+            ulong v012 = ReleaseStamp.FromVersion("0.1.2");
+            ulong v020 = ReleaseStamp.FromVersion("0.2.0");
+            ulong v100 = ReleaseStamp.FromVersion("1.0.0");
+            ulong v101 = ReleaseStamp.FromVersion("1.0.1");
+            ulong v999 = ReleaseStamp.FromVersion("9.999.999");
+            Assert(v012 > v011 && v020 > v012 && v100 > v020 && v101 > v100 && v999 > v101, "ReleaseStamp must strictly increase across patch, minor, and major");
+            Assert(v999 < 1900000000UL, "Maximum ReleaseStamp must stay strictly below 1900000000 certificate expiry");
+            Assert(ReleaseStamp.FromVersion("v0.1.1") == v011, "Leading v prefix must parse identically");
+            Assert(ReleaseStamp.FromVersion("0.1.1-rc.1", allowPrerelease: true) == v011, "allowPrerelease should strip suffix for dev builds");
+
+            string[] badVersions = ["", "0.1", "0.1.1.0", "10.0.0", "0.1000.0", "0.0.1000", "0.1.1-rc.1", "0.1.1+build", "a.b.c", "-1.0.0"];
+            foreach (string bad in badVersions)
+            {
+                bool threw = false;
+                try
+                {
+                    _ = ReleaseStamp.FromVersion(bad, allowPrerelease: false);
+                }
+                catch (ArgumentException)
+                {
+                    threw = true;
+                }
+                Assert(threw, $"ReleaseStamp.FromVersion must reject invalid or prerelease version '{bad}'");
+            }
         }
 
         /// <summary>Verifies proleptic Gregorian UEFI EFI_TIME conversion across leap days, timezones, leap seconds, and invalid inputs.</summary>
@@ -297,6 +330,65 @@ namespace Basalt.Kernel.Tests
             byte[] badPolicyCfg = System.Text.Encoding.ASCII.GetBytes(
                 BootSetManifestBuilder.BuildSignedBootCfg(isArm64, "root=SUPERVISOR profile=memory-caps auto_halt=1", "1.0.0", kernel, sips));
             Assert(InvokeBootSetAuth(badPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "Disallowed Base OS policy must fail");
+
+            byte[] swappedConsole = MakeMinimalPe32Plus(expectedMachine, 0xEE);
+            byte[][] swappedSips = (byte[][])sips.Clone();
+            swappedSips[1] = swappedConsole;
+            string swappedConsoleHex = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(swappedConsole)).ToLowerInvariant();
+            byte[] appendedSipCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + "# sip.CONSOLE.EXE=" + swappedConsoleHex + "\n");
+            Assert(InvokeBootSetAuth(appendedSipCfg, false, expectedMachine, kernel, tags, swappedSips) == BootSetAuthResult.InvalidManifest, "Appended SIP hash after signature must fail");
+
+            byte[] swappedKernel = MakeMinimalPe32Plus(expectedMachine, 0xEF);
+            string swappedKernelHex = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(swappedKernel)).ToLowerInvariant();
+            byte[] appendedKernelCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + "# kernel_sha256=" + swappedKernelHex + "\n");
+            Assert(InvokeBootSetAuth(appendedKernelCfg, false, expectedMachine, swappedKernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Appended kernel hash after signature must fail");
+
+            byte[] appendedPolicyCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + "# policy=base-hwcheck\nroot=SUPERVISOR profile=hwcheck auto_halt=1 seed=0x1234 kpti=1\n");
+            Assert(InvokeBootSetAuth(appendedPolicyCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Appended policy and boot tokens after signature must fail");
+
+            byte[] secondSigCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + "# sig_rsa2048=" + new string('0', 512) + "\n");
+            Assert(InvokeBootSetAuth(secondSigCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Second signature line must fail");
+
+            byte[] trailingByteCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + " ");
+            Assert(InvokeBootSetAuth(trailingByteCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Single trailing byte after signature newline must fail");
+
+            byte[] extraNewlineCfg = System.Text.Encoding.ASCII.GetBytes(signedCfg + "\n");
+            Assert(InvokeBootSetAuth(extraNewlineCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, "Extra trailing newline after signature line must fail");
+
+            string crlfCfg = signedCfg.Replace("\n", "\r\n", StringComparison.Ordinal);
+            byte[] crlfBytes = System.Text.Encoding.ASCII.GetBytes(crlfCfg);
+            int crlfSigIdx = crlfCfg.IndexOf("# sig_rsa2048=", StringComparison.Ordinal);
+            byte[] crlfPrefix = System.Text.Encoding.ASCII.GetBytes(crlfCfg[..crlfSigIdx]);
+            byte[] crlfSig = AuthenticodePeSigner.SignSha256Pkcs1v15(crlfPrefix);
+            byte[] validCrlfBytes = System.Text.Encoding.ASCII.GetBytes(crlfCfg[..crlfSigIdx] + "# sig_rsa2048=" + Convert.ToHexString(crlfSig).ToLowerInvariant() + "\r\n");
+            Assert(InvokeBootSetAuth(validCrlfBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Valid CRLF v0.1.0 layout with signature last must pass");
+
+            byte[] noEolBytes = System.Text.Encoding.ASCII.GetBytes(signedCfg.TrimEnd('\n'));
+            Assert(InvokeBootSetAuth(noEolBytes, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.Ok, "Valid signed layout with no trailing newline after signature must pass");
+
+            int sigPos = signedCfg.IndexOf("# sig_rsa2048=", StringComparison.Ordinal);
+            string validPrefix = signedCfg[..sigPos];
+            string[] duplicateLines =
+            [
+                "# BASALT-BOOTSET-V1\n",
+                isArm64 ? "# arch=arm64\n" : "# arch=x64\n",
+                "# version=1.0.0\n",
+                "# policy=base-default\n",
+                "# kernel_sha256=" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(kernel)).ToLowerInvariant() + "\n",
+                "# sip.CONSOLE.EXE=" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sips[1])).ToLowerInvariant() + "\n"
+            ];
+            foreach (string dup in duplicateLines)
+            {
+                string dupPrefix = validPrefix + dup;
+                byte[] dupSig = AuthenticodePeSigner.SignSha256Pkcs1v15(System.Text.Encoding.ASCII.GetBytes(dupPrefix));
+                byte[] dupCfg = System.Text.Encoding.ASCII.GetBytes(dupPrefix + "# sig_rsa2048=" + Convert.ToHexString(dupSig).ToLowerInvariant() + "\n");
+                Assert(InvokeBootSetAuth(dupCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.InvalidManifest, $"Repeated manifest field '{dup.Trim()}' must fail");
+            }
+
+            string badHwPrefix = validPrefix.Replace("# policy=base-default\n", "# policy=base-hwcheck\n", StringComparison.Ordinal);
+            byte[] badHwSig = AuthenticodePeSigner.SignSha256Pkcs1v15(System.Text.Encoding.ASCII.GetBytes(badHwPrefix));
+            byte[] badHwCfg = System.Text.Encoding.ASCII.GetBytes(badHwPrefix + "# sig_rsa2048=" + Convert.ToHexString(badHwSig).ToLowerInvariant() + "\n");
+            Assert(InvokeBootSetAuth(badHwCfg, false, expectedMachine, kernel, tags, sips) == BootSetAuthResult.PolicyViolation, "base-hwcheck without profile=hwcheck must fail");
         }
 
         /// <summary>Verifies <see cref="BasaltSlotState"/> CRC-32 serialization, corruption rejection, and all A/B trial/rollback/promotion transitions.</summary>
@@ -552,7 +644,10 @@ namespace Basalt.Kernel.Tests
             fixed (byte* kernPtr = kernelBytes)
             fixed (ulong* tagPtr = tags)
             {
-                BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref parsed);
+                if (BootSetAuthenticator.TryGetSignedLength(cfgPtr, cfgBytes.Length, out int signedLen))
+                {
+                    BootOptions.ParseAscii(cfgPtr, signedLen, BootConfigSource.BootCfgFile, ref parsed);
+                }
                 byte** dataPtrs = stackalloc byte*[sips.Length];
                 nuint* lens = stackalloc nuint[sips.Length];
                 System.Runtime.InteropServices.GCHandle[] pins = new System.Runtime.InteropServices.GCHandle[sips.Length];

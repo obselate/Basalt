@@ -38,7 +38,6 @@ namespace Basalt.Sdk.Cli
             string sipRuntimeDll = Path.Combine(sdkRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
             string sdkAbiDll = Path.Combine(sdkRoot, "user", "Sdk", "Basalt.Sdk.Abi", "bin", "Release", "net11.0", "Basalt.Sdk.Abi.dll");
             string sdkDll = Path.Combine(sdkRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
-            string desktopSdkDll = Path.Combine(sdkRoot, "user", "Packages", "Basalt.Desktop.Sdk", "bin", "Release", "net11.0", "Basalt.Desktop.Sdk.dll");
 
             string sipAbiX64Obj = Path.Combine(objDir, "sip_abi_x64.obj");
             string sipAbiArm64Obj = Path.Combine(objDir, "sip_abi_arm64.obj");
@@ -98,10 +97,6 @@ namespace Basalt.Sdk.Cli
                 }
 
                 List<string> extraDlls = new List<string> { sdkAbiDll, sdkDll };
-                if (File.Exists(desktopSdkDll))
-                {
-                    extraDlls.Add(desktopSdkDll);
-                }
 
                 if (buildX64)
                 {

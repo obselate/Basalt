@@ -1,5 +1,6 @@
 package Basalt.Sip.Supervisor
 
+import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
@@ -2023,10 +2024,10 @@ public shared class PackageServiceHost {
         if targetTag == InputNetworkProtocol.ServiceTagNetIp || targetTag == InputNetworkProtocol.ServiceTagSvcWifi {
             return (grantedCaps & BpkgProtocol.CapNetClient) != 0U
         }
-        if targetTag == VulkanCapsuleProtocol.ServiceTagUiComp || targetTag == VulkanCapsuleProtocol.ServiceTagUiShell {
+        if targetTag == ServiceTags.UiComp || targetTag == ServiceTags.UiShell {
             return (grantedCaps & BpkgProtocol.CapUiWindow) != 0U
         }
-        if targetTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
+        if targetTag == ServiceTags.GpuVulkan {
             return (grantedCaps & (BpkgProtocol.CapPciDisplay | BpkgProtocol.CapUiWindow)) != 0U
         }
         if targetTag == InputNetworkProtocol.ServiceTagHidIn {
@@ -2405,6 +2406,25 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Returns true when bytes `buf[0..len]` exactly match ASCII literal <paramref name="lit"/>.
+    /// @param buf Source ASCII byte array.
+    /// @param len Valid byte length inside <paramref name="buf"/>.
+    /// @param lit Expected ASCII string literal.
+    /// @returns True on exact length and byte match.
+    private func EqualsIdLiteral(buf[]uint8, len int32, lit string) bool {
+        if len != lit.Length {
+            return false
+        }
+        var i int32 = 0
+        while i < len {
+            if buf[i] != uint8(lit[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
     /// Returns true when <paramref name="rootCap"/> is currently leased to dynamic service <paramref name="slot"/>.
     /// @param slot Active dynamic service slot index.
     /// @param rootCap Root PCIe DeviceCap handle from BasaltBootInfo.
@@ -2460,6 +2480,9 @@ public shared class PackageServiceHost {
         let archSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(baseAddr, archiveBytes, _parsed)
         if archSt != SipServiceProtocol.RpcOk {
             return archSt
+        }
+        if EqualsIdLiteral(_parsed.Id, _parsed.IdLen, "basalt.base-os") {
+            return BpkgProtocol.RpcErrPkgInvalidManifest
         }
 
         if _parsed.Kind == BpkgProtocol.KindBundle {
@@ -2938,7 +2961,7 @@ public shared class PackageServiceHost {
 
         var polls int32 = 0
         while polls < 200 {
-            let _ = DrainDynamicServiceDirectoryEndpoints()
+            let drained = DrainDynamicServiceDirectoryEndpoints()
             SipAbi.MemoryFence()
             if SipAbi.ReadU64(ctrlRingVaddr + 0x00UL) == SipServiceProtocol.SessionRingMagic && SipAbi.ReadU64(
                 ctrlRingVaddr + 0x20UL
@@ -2959,11 +2982,13 @@ public shared class PackageServiceHost {
                 StopDynamicServiceSlot(slot, false)
                 return false
             }
-            var waitIdx uint64 = 0UL
-            let wSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, 50000000UL, out waitIdx)
-            if wSt != 0L && wSt != -9L {
-                StopDynamicServiceSlot(slot, false)
-                return false
+            if !drained {
+                var waitIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, 50000000UL, out waitIdx)
+                if wSt != 0L && wSt != -9L {
+                    StopDynamicServiceSlot(slot, false)
+                    return false
+                }
             }
             polls = polls + 1
         }
@@ -3640,10 +3665,6 @@ public shared class PackageServiceHost {
         _localDevError = 0
     }
 
-    /// Extracts all files from a validated `.bpkg` archive into a single clean `/pkgs/<id>/` folder and ensures `/apps/<id>/{config,data,cache}` exists.
-    /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
-    /// @param parsed Validated manifest metadata.
-    /// @returns True when all files were written to BasaltFS.
     /// Extracts <paramref name="parsed"/> into staging directory `/pkgs/.stage.<id>/`, verifies manifest and signature files, and leaves any active `/pkgs/<id>/` untouched.
     /// @param baseAddr Mapped `.bpkg` archive base address.
     /// @param parsed Validated archive manifest header.

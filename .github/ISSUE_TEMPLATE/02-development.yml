@@ -1,0 +1,55 @@
+name: Build, SDK or test problem
+description: Report a compiler warning, build failure, SDK bug or failing verification check.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/obselate/Basalt/blob/main/SECURITY.md). Keep keys, personal data and raw logs out of issues.
+  - type: input
+    id: revision
+    attributes:
+      label: Basalt version or commit
+      description: For a source build, run `git rev-parse --short HEAD`. Enter unknown if unavailable.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host and toolchain
+      description: Include your host OS, CPU architecture, `dotnet --version` and relevant compiler or emulator versions.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it fail?
+      options:
+        - Restore or compilation
+        - SDK, CLI or sample application
+        - Image creation
+        - Host tests or source checks
+        - QEMU verification
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact commands and any settings you changed.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: What should have happened? What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Paste a short, redacted excerpt around the first error or warning.
+      render: text

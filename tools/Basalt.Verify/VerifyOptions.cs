@@ -16,7 +16,7 @@ namespace Basalt.Verify
         internal const ulong DefaultSoakHostOps = 100000UL;
 
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, desktop-bpkg, boot, arm64-checks, catalog, soak, perf-suite, or all).</param>
+        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, release-iso, soak, perf-suite, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         /// <param name="hasExplicitSeed">True when --seed was explicitly passed on the command line.</param>
         /// <param name="soakRounds">Maximum soak rounds to execute, or 0 for unlimited rounds bounded by <paramref name="soakMinutes"/>.</param>
@@ -27,6 +27,11 @@ namespace Basalt.Verify
         /// <param name="perfSaveBaseline">True to write the captured performance report to docs/perf-baseline.json.</param>
         /// <param name="perfComparePath">Optional path to a prior performance JSON report for delta comparison.</param>
         /// <param name="allowSkipArm64">True to permit skipping live ARM64 checks when QEMU or firmware is absent (disabled by default).</param>
+        /// <param name="releaseDir">Staged release directory path used in `release-iso` mode.</param>
+        /// <param name="releaseVersion">Expected release semver string used in `release-iso` mode.</param>
+        /// <param name="releaseCommit">Expected 12-hex short commit string used in `release-iso` mode.</param>
+        /// <param name="upgradeFromDir">Optional prior release directory path for live upgrade and rollback verification in `release-iso` mode.</param>
+        /// <param name="prevVersion">Optional prior release semver string paired with <paramref name="upgradeFromDir"/>.</param>
         internal VerifyOptions(
             string mode,
             ulong seed,
@@ -38,7 +43,12 @@ namespace Basalt.Verify
             bool soakIncludeArm64 = false,
             bool perfSaveBaseline = false,
             string? perfComparePath = null,
-            bool allowSkipArm64 = false)
+            bool allowSkipArm64 = false,
+            string? releaseDir = null,
+            string? releaseVersion = null,
+            string? releaseCommit = null,
+            string? upgradeFromDir = null,
+            string? prevVersion = null)
         {
             Mode = mode;
             Seed = seed;
@@ -51,6 +61,11 @@ namespace Basalt.Verify
             PerfSaveBaseline = perfSaveBaseline;
             PerfComparePath = perfComparePath;
             AllowSkipArm64 = allowSkipArm64;
+            ReleaseDir = releaseDir;
+            ReleaseVersion = releaseVersion;
+            ReleaseCommit = releaseCommit;
+            UpgradeFromDir = upgradeFromDir;
+            PrevVersion = prevVersion;
         }
 
         /// <summary>Gets the requested canonical verification mode.</summary>
@@ -86,10 +101,25 @@ namespace Basalt.Verify
         /// <summary>Gets a value indicating whether live ARM64 checks may be skipped when QEMU or firmware is unavailable.</summary>
         internal bool AllowSkipArm64 { get; }
 
+        /// <summary>Gets the staged release directory path for `release-iso` verification mode.</summary>
+        internal string? ReleaseDir { get; }
+
+        /// <summary>Gets the expected semantic release version for `release-iso` verification mode.</summary>
+        internal string? ReleaseVersion { get; }
+
+        /// <summary>Gets the expected 12-hex short commit identifier for `release-iso` verification mode.</summary>
+        internal string? ReleaseCommit { get; }
+
+        /// <summary>Gets the optional prior release directory path for live upgrade verification in `release-iso` mode.</summary>
+        internal string? UpgradeFromDir { get; }
+
+        /// <summary>Gets the optional prior release semantic version paired with <see cref="UpgradeFromDir"/>.</summary>
+        internal string? PrevVersion { get; }
+
         /// <summary>Gets the seed formatted as a 16-digit 0x-prefixed uppercase hexadecimal string.</summary>
         internal string SeedHex => $"0x{Seed:X16}";
 
-        /// <summary>Parses verifier command-line arguments into <see cref="VerifyOptions"/>, mapping legacy stage aliases to descriptive check names.</summary>
+        /// <summary>Parses verifier command-line arguments into <see cref="VerifyOptions"/>.</summary>
         /// <param name="args">Raw CLI arguments.</param>
         /// <param name="options">Receives the parsed options on success.</param>
         /// <param name="error">Receives an error diagnostic on failure.</param>
@@ -108,6 +138,11 @@ namespace Basalt.Verify
             bool perfSaveBaseline = false;
             string? perfComparePath = null;
             bool allowSkipArm64 = false;
+            string? releaseDir = null;
+            string? releaseVersion = null;
+            string? releaseCommit = null;
+            string? upgradeFromDir = null;
+            string? prevVersion = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -182,6 +217,26 @@ namespace Basalt.Verify
                 {
                     perfComparePath = args[++i];
                 }
+                else if (args[i] == "--release-dir" && i + 1 < args.Length)
+                {
+                    releaseDir = args[++i];
+                }
+                else if (args[i] == "--version" && i + 1 < args.Length)
+                {
+                    releaseVersion = args[++i];
+                }
+                else if (args[i] == "--commit" && i + 1 < args.Length)
+                {
+                    releaseCommit = args[++i];
+                }
+                else if (args[i] == "--upgrade-from" && i + 1 < args.Length)
+                {
+                    upgradeFromDir = args[++i];
+                }
+                else if (args[i] == "--prev-version" && i + 1 < args.Length)
+                {
+                    prevVersion = args[++i];
+                }
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal))
                 {
                     mode = args[i].ToLowerInvariant();
@@ -201,20 +256,20 @@ namespace Basalt.Verify
 
             string canonical = mode switch
             {
-                "stage1" or "early-boot" => "early-boot",
-                "stage2" or "memory-caps" => "memory-caps",
-                "stage3a" or "smp-preempt" => "smp-preempt",
-                "stage3b" or "ipc-supervisor" => "ipc-supervisor",
-                "stage4" or "pico-isolation" => "pico-isolation",
-                "stage5" or "iommu-dma" => "iommu-dma",
-                "stage6" or "abi-chaos" => "abi-chaos",
+                "early-boot" => "early-boot",
+                "memory-caps" => "memory-caps",
+                "smp-preempt" => "smp-preempt",
+                "ipc-supervisor" => "ipc-supervisor",
+                "pico-isolation" => "pico-isolation",
+                "iommu-dma" => "iommu-dma",
+                "abi-chaos" => "abi-chaos",
                 "quota-fairness" => "quota-fairness",
                 "adversarial-r0" => "adversarial-r0",
                 "full-bcl" => "full-bcl",
-                "desktop-bpkg" => "desktop-bpkg",
                 "boot" => "boot",
                 "arm64-checks" => "arm64-checks",
                 "catalog" => "catalog",
+                "release-iso" => "release-iso",
                 "soak" => "soak",
                 "perf-suite" => "perf-suite",
                 "all" => "all",
@@ -225,6 +280,20 @@ namespace Basalt.Verify
             {
                 options = null;
                 error = $"Unsupported verification mode: {mode}";
+                return false;
+            }
+
+            if (canonical == "release-iso" &&
+                (string.IsNullOrWhiteSpace(releaseDir) || string.IsNullOrWhiteSpace(releaseVersion) || string.IsNullOrWhiteSpace(releaseCommit)))
+            {
+                options = null;
+                error = "release-iso requires --release-dir <dir> --version <ver> --commit <12-hex>";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(upgradeFromDir) != string.IsNullOrWhiteSpace(prevVersion))
+            {
+                options = null;
+                error = "--upgrade-from and --prev-version must be specified together";
                 return false;
             }
 
@@ -239,7 +308,12 @@ namespace Basalt.Verify
                 soakIncludeArm64,
                 perfSaveBaseline,
                 perfComparePath,
-                allowSkipArm64);
+                allowSkipArm64,
+                releaseDir,
+                releaseVersion,
+                releaseCommit,
+                upgradeFromDir,
+                prevVersion);
             error = null;
             return true;
         }

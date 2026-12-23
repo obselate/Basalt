@@ -2,7 +2,7 @@ package Basalt.Sip.KernelChecks
 
 import Basalt.Sip.Common
 
-/// Ring-3 verification suite for SCHED-01 tickless policy, 16-thread AVX2 SMP preemption, and remote-core IPI TLB shootdowns.
+/// Ring-3 verification suite for tickless scheduler policy, 16-thread AVX2 SMP preemption, and remote-core IPI TLB shootdowns.
 public shared class MulticorePreemptionTlbCheck {
     /// Logical telemetry stage identifier emitted by this check suite.
     private const StageName string = "smp_preempt"
@@ -53,7 +53,7 @@ public shared class MulticorePreemptionTlbCheck {
 
     /// Proves 0 idle/sole-thread timer IRQs and exactly 1 one-shot timer IRQ for a timed WaitSetWait deadline.
     /// @param tscHz Calibrated TSC frequency in Hz.
-    /// @returns True when tickless policy counters match SCHED-01 invariants.
+    /// @returns True when tickless policy counters match tickless invariants.
     private func RunTicklessPolicyCheck(tscHz uint64) bool {
         let _ = KernelTelemetryClient.RequestAudit()
         let irqs0 = KernelTelemetryClient.ReadTimerIrqs()
@@ -89,7 +89,6 @@ public shared class MulticorePreemptionTlbCheck {
                 "fail"
             }
         )
-        KernelTelemetryClient.FieldDec("idle_irqs", 0UL)
         KernelTelemetryClient.FieldDec("sole_thread_irqs", soleIrqs)
         KernelTelemetryClient.FieldDec(
             "oneshot_irqs",

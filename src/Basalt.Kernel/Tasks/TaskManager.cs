@@ -178,7 +178,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Maximum number of capability handle slots per task (2^20 = 1,048,576).</summary>
         internal const int MaxHandlesPerTask = CapabilityTableOps.MaxHandlesPerTask;
 
-        /// <summary>Fixed Ring-3 virtual address where raw Stage 2 payload code is mapped RX.</summary>
+        /// <summary>Fixed Ring-3 virtual address where raw user payload code is mapped RX.</summary>
         internal const ulong UserCodeVirtAddr = 0x0000_0080_0000_0000UL;
 
         /// <summary>Fixed Ring-3 virtual address of the sealed capability syscall trampoline page.</summary>

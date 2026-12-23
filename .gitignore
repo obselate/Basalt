@@ -5,4 +5,10 @@ bin/
 obj/
 *.user
 Review/
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/.claude/
+/.gemini/
+/docs/engineering-invariants.md
 /docs/perf-baseline.json

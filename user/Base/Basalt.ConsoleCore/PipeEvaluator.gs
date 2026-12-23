@@ -363,7 +363,7 @@ public shared class PipeEvaluator {
     /// @param rowA First row index.
     /// @param rowB Second row index.
     private func SwapRows(table ConsoleTable, rowA int32, rowB int32) void {
-        let tmp = [32]uint8{}
+        let tmp = [48]uint8{}
         var c int32 = 0
         while c < table.ColCount {
             let idxA = (rowA * ConsoleTable.MaxCols) + c

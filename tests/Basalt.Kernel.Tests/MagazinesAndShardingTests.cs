@@ -10,10 +10,10 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Deterministic and 16-thread stress regressions for Stage A4 per-core zeroed frame magazines, low-memory remote drains, canonical sharded locks, and subtree revoke barriers.</summary>
+    /// <summary>Deterministic and 16-thread stress regressions for per-core zeroed frame magazines, low-memory remote drains, canonical sharded locks, and subtree revoke barriers.</summary>
     internal static unsafe class MagazinesAndShardingTests
     {
-        /// <summary>Runs all Stage A4 magazine and sharded-lock regression suites.</summary>
+        /// <summary>Runs all magazine and sharded-lock regression suites.</summary>
         /// <param name="resetKernelWorld">Callback resetting the host arena, allocator, PML4, and task tables.</param>
         internal static void Run(Action resetKernelWorld)
         {
@@ -30,7 +30,7 @@ namespace Basalt.Kernel.Tests
         {
             if (!cond)
             {
-                throw new InvalidOperationException($"[StageA4] {message}");
+                throw new InvalidOperationException($"[MagazinesAndSharding] {message}");
             }
         }
 

@@ -29,7 +29,7 @@ public shared class NvmeDriverProgram {
     /// Byte size of the NVMe queue and data VMOs (four 4 KB pages each).
     public const BufferVmoBytes uint64 = 16384UL
 
-    /// Byte size of the multi-queue NVMe queue and data VMOs used in Stage 6 Mode 4 (six 4 KB pages each).
+    /// Byte size of the multi-queue NVMe queue and data VMOs used in continuous DMA Mode 4 (six 4 KB pages each).
     public const MultiQueueVmoBytes uint64 = 24576UL
 
     /// Execution mode running Identify, 8-sector Write and Read DMA, and derived-VMO revocation.
@@ -41,7 +41,7 @@ public shared class NvmeDriverProgram {
     /// Execution mode run after supervisor respawn to verify persisted 8-sector readback integrity.
     public const ModeRespawnReadback uint64 = 3UL
 
-    /// Execution mode running continuous 2-queue NVMe DMA until force-killed mid-DMA in Stage 6.
+    /// Execution mode running continuous 2-queue NVMe DMA until force-killed mid-DMA during chaos testing.
     public const ModeContinuousMultiQueueDma uint64 = 4UL
 
     /// Autonomous bootstrap sub-mode running the production multi-client zero-copy block-I/O service.

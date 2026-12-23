@@ -6,7 +6,7 @@ using Basalt.Sdk.Cli;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Phase B host adversarial suite fuzzing RFC 8032 Ed448 torsion/non-canonical encodings, FIPS 204 ML-DSA-87 norm and hint boundaries, Authenticode PE32+ verification, and SDK package manifests.</summary>
+    /// <summary>Host adversarial suite fuzzing RFC 8032 Ed448 torsion/non-canonical encodings, FIPS 204 ML-DSA-87 norm and hint boundaries, Authenticode PE32+ verification, and SDK package manifests.</summary>
     internal static class Ring3SupervisorCryptoAdversarialTests
     {
         /// <summary>Executes all deterministic and seeded Ring-3 cryptographic, Authenticode, and manifest adversarial tests.</summary>
@@ -17,14 +17,14 @@ namespace Basalt.Kernel.Tests
             VerifyMlDsa87BoundaryAndHintRejections(seed);
             VerifyAuthenticodeAdversarialMutations(seed);
             VerifySdkManifestAdversarialCorpus();
-            Console.WriteLine($"[HOST-TEST] Phase B Ring-3 crypto, Authenticode, and manifest adversarial fuzzer ok (seed=0x{seed:X16})");
+            Console.WriteLine($"[HOST-TEST] Ring-3 crypto, Authenticode, and manifest adversarial fuzzer ok (seed=0x{seed:X16})");
         }
 
         /// <summary>Verifies Ed448 rejects all four small-order torsion points, non-canonical coordinates and scalars, and random signature mutations.</summary>
         /// <param name="seed">Deterministic PRNG seed.</param>
         private static void VerifyEd448TorsionAndNonCanonicalRejections(ulong seed)
         {
-            byte[] msg = Encoding.ASCII.GetBytes("basalt-phase-b-adversarial");
+            byte[] msg = Encoding.ASCII.GetBytes("basalt-ring3-crypto-adversarial");
             byte[] zeroS = new byte[57];
 
             byte[] torsionIdentity = new byte[57];
@@ -343,7 +343,7 @@ namespace Basalt.Kernel.Tests
         {
             if (!condition)
             {
-                throw new InvalidOperationException($"[PhaseB-Host] {message}");
+                throw new InvalidOperationException($"[Ring3CryptoAdversarial] {message}");
             }
         }
     }

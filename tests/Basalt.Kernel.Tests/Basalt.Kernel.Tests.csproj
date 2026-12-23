@@ -49,6 +49,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuDomainStore.cs" Link="Kernel\IommuDomainStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa87Signer.cs" Link="Tools\MlDsa87Signer.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ReleaseStamp.cs" Link="Tools\ReleaseStamp.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BootSetManifestBuilder.cs" Link="Tools\BootSetManifestBuilder.cs" />
@@ -63,6 +64,5 @@
   <ItemGroup>
     <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
     <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
-    <ProjectReference Include="..\..\user\Packages\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
   </ItemGroup>
 </Project>

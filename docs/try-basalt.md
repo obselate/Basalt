@@ -6,7 +6,7 @@ Boot the x86_64 Base OS, inspect the running services and shut down. You can run
 
 Install `qemu-system-x86_64` and OVMF on Linux, macOS or Windows. The manual command below uses `/usr/share/edk2/x64/` on Linux. Adjust both paths if your distribution stores OVMF elsewhere.
 
-Run commands from the repository root. If you already have `artifacts/basalt-base-x64.iso` or a downloaded release ISO, [skip to boot](#boot-the-console).
+Run commands from the repository root. If you already have `artifacts/basalt-base-x64.iso` or a downloaded release ISO, [skip to boot](#boot-the-console) and use its path in the commands below.
 
 ## Build the x64 image
 
@@ -23,12 +23,12 @@ This creates `artifacts/basalt-base-x64.iso` using development signing keys. Kee
 
 ### Persistent virtual NVMe disk (recommended)
 
-The launcher scripts enable an IOMMU and attach a blank virtual NVMe disk alongside the ISO. On first boot the console notices the blank drive. Run `install run` to install to NVMe, then `system reboot` to boot from the installed disk automatically.
+The launcher scripts enable an IOMMU and attach a blank virtual NVMe disk alongside the ISO. The console reports the blank disk on first boot. Run `install run` to install to it, then `system halt`. Start the launcher again to boot from the installed disk. A `system reboot` also closes the VM because the launcher uses the QEMU `-no-reboot` option.
 
 Linux and macOS:
 
 ```sh
-bash scripts/run-qemu.sh artifacts/basalt-base-x64.iso
+bash scripts/run-qemu.sh --iso artifacts/basalt-base-x64.iso
 ```
 
 Windows (PowerShell):
@@ -37,7 +37,7 @@ Windows (PowerShell):
 .\scripts\run-qemu.ps1 -Iso artifacts\basalt-base-x64.iso
 ```
 
-VMware users can open [basalt-vmware-x64.vmx](../scripts/basalt-vmware-x64.vmx) and point its CD-ROM drive at the x64 ISO.
+VMware has not been tested. [basalt-vmware-x64.vmx](../scripts/basalt-vmware-x64.vmx) is a starting profile. Create an NVMe virtual disk named `basalt-x64.vmdk` next to it and point the CD-ROM drive at the x64 ISO.
 
 ### Temporary RAM disk only
 
@@ -62,10 +62,17 @@ Wait for `[PASS] BOOT_READY` in the terminal, then enter commands one at a time.
 | `system status` | Version, CPUs, IOMMU state (`disabled` without VT-d) and storage backend |
 | `service list` | `BLK.NVME` and `FS.ROOT` online (`HID.IN` stopped without IOMMU) |
 | `pkg list` | An empty list on a fresh system |
-| `install run` | Installs to a blank NVMe or SATA disk when an IOMMU is active |
+| `install run` | Installs to a blank NVMe disk or free GPT space when an IOMMU is active. Use `install run target:ahci` for a SATA disk |
 | `system halt` | Stops QEMU and returns you to the host shell |
 
 Without an IOMMU, Basalt keeps PCIe drivers disabled and the NVMe service provides a RAM disk. QEMU returns exit code 33 on a normal halt when its debug exit device is attached.
+
+## Disk safety and reinstall behavior
+
+- **Refused disks.** `install run` refuses MBR disks, damaged or unsupported GPT tables, disks with non-zero trailing data past `AlternateLBA`, raw unpartitioned filesystems, and unreadable or non-512-byte disks without writing anything. Use `install inspect` to check layout, size and serial, and pass `install run target:nvme confirm:erase` (or `target:ahci`) only when you want to erase the entire target disk. Blank-disk detection scans the first 1 MB and last 1 MB of a disk, so unpartitioned data stored only in the middle is not detected.
+- **Reinstalling preserves data.** Reinstalling onto an existing Basalt disk keeps the BasaltFS partition and user files intact while updating the EFI boot files.
+- **Shared EFI fallback loader.** If another operating system installed `\EFI\BOOT\BOOTX64.EFI` (or `BOOTAA64.EFI`), the installer saves it as `BOOTX64.OLD` (or `BOOTAA64.OLD`) before installing Basalt. To restore the prior loader, rename the `.OLD` file back to `.EFI` on the EFI System Partition.
+- **Unrecognized BasaltFS partitions.** If a BasaltFS partition is not recognized at boot, `FS.EXE` leaves it untouched, starts in temporary RAM storage and prints a notice on screen and serial. Run `volume format confirm:yes` only if you want to erase that partition and start fresh.
 
 ## If the VM does not start
 

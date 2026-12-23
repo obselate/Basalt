@@ -15,14 +15,8 @@ namespace Basalt.Sip.Common
         /// <summary>8-byte little-endian ASCII image tag for FS.EXE.</summary>
         public const ulong ImageTagFs = 0x0000000000005346UL;
 
-        /// <summary>8-byte little-endian ASCII image tag for SHELL.EXE.</summary>
-        public const ulong ImageTagShell = 0x0000004C4C454853UL;
-
         /// <summary>8-byte little-endian ASCII image tag for CONSOLE.EXE.</summary>
         public const ulong ImageTagConsole = 0x00454C4F534E4F43UL;
-
-        /// <summary>8-byte little-endian ASCII image tag for SYSQUAL.EXE.</summary>
-        public const ulong ImageTagSysQual = 0x004C415551535953UL;
 
         /// <summary>8-byte little-endian ASCII service tag for Supervisor capability directory (SUP.DIR).</summary>
         public const ulong ServiceTagSupDir = 0x005249442E505553UL;
@@ -234,6 +228,30 @@ namespace Basalt.Sip.Common
         /// <summary>Admin provisioning block opcode rescanning the disk GPT to bind a newly created BasaltFS partition extent.</summary>
         public const uint BlkOpRebindBasaltPartition = 14U;
 
+        /// <summary>Admin provisioning block opcode explicitly authorizing whole-disk erase when Arg0 matches EraseDiskConfirmMagic and Arg1 matches total sectors.</summary>
+        public const uint BlkOpAuthorizeErase = 15U;
+
+        /// <summary>Guard magic required in Arg0 of BlkOpAuthorizeErase to unlock partition table writes on non-blank non-GPT disks.</summary>
+        public const ulong EraseDiskConfirmMagic = 0xE2A5E0D15C00B5A1UL;
+
+        /// <summary>Driver layout classification indicating a read failure or unsupported logical sector size.</summary>
+        public const uint DiskLayoutUnreadable = 0U;
+
+        /// <summary>Driver layout classification indicating both the first 1 MB and last 1 MB are entirely zero.</summary>
+        public const uint DiskLayoutBlank = 1U;
+
+        /// <summary>Driver layout classification indicating a valid protective MBR and verified GPT with safe trailing metadata.</summary>
+        public const uint DiskLayoutGpt = 2U;
+
+        /// <summary>Driver layout classification indicating an MBR partition table without a protective 0xEE entry.</summary>
+        public const uint DiskLayoutMbr = 3U;
+
+        /// <summary>Driver layout classification indicating a damaged, unsupported, or unsafe GPT layout.</summary>
+        public const uint DiskLayoutGptBad = 4U;
+
+        /// <summary>Driver layout classification indicating non-zero unpartitioned data or whole-disk filesystem contents.</summary>
+        public const uint DiskLayoutData = 5U;
+
         /// <summary>Controlled fault-injection opcode triggering deterministic driver crash for supervised respawn verification.</summary>
         public const uint BlkOpInjectCrashForTest = 255U;
 
@@ -255,10 +273,7 @@ namespace Basalt.Sip.Common
         /// <summary>Standard 8-byte UEFI GPT header signature ("EFI PART").</summary>
         public const ulong GptHeaderMagic = 0x5452415020494645UL;
 
-        /// <summary>Deterministic QEMU verification NVMe serial prefix ("deadbeef").</summary>
-        public const ulong QemuNvmeSerialMagic = 0x6665656264616564UL;
-
-        /// <summary>BasaltFS committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.</summary>
+        /// <summary>BasaltFS committed superblock magic identifying a dedicated Basalt volume on block 0 or block 1.</summary>
         public const ulong BasaltFsSuperblockMagic = 0xBA5A174653563031UL;
 
         /// <summary>Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MB).</summary>
@@ -266,6 +281,9 @@ namespace Basalt.Sip.Common
 
         /// <summary>Default 8-byte ASCII serial identifier reported when NVME.EXE runs on the RAM-disk fallback ("BRAMDISK").</summary>
         public const ulong RamDiskSerialMagic = 0x4B5349444D415242UL;
+
+        /// <summary>8-byte ASCII serial identifier reported by FS.EXE when an unrecognized physical BasaltFS volume was left untouched and temporary memory storage is active ("HELDDISK").</summary>
+        public const ulong HeldVolumeSerialMagic = 0x4B534944444C4548UL;
 
         /// <summary>BasaltFS opcode querying volume block counts, live inode count, and committed superblock generation.</summary>
         public const uint FsOpStatVolume = 1U;

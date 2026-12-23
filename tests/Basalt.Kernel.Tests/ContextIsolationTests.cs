@@ -10,10 +10,10 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Deterministic host verification covering Stage A1 PCID/ASID tags, KPTI user roots, and Stage A2 bounded direct thread handoff.</summary>
+    /// <summary>Deterministic host verification covering PCID/ASID tags, KPTI user roots, and bounded direct thread handoff.</summary>
     internal static unsafe class ContextIsolationTests
     {
-        /// <summary>Runs all Stage A1 context-tag cache, sleeping-task revoke, KPTI root isolation, and Stage A2 direct handoff tests.</summary>
+        /// <summary>Runs all context-tag cache, sleeping-task revoke, KPTI root isolation, and direct handoff tests.</summary>
         /// <param name="resetKernelWorld">Callback resetting the 128 MB host arena, allocator, PML4, and task tables.</param>
         internal static void Run(Action resetKernelWorld)
         {
@@ -32,7 +32,7 @@ namespace Basalt.Kernel.Tests
         {
             if (!cond)
             {
-                throw new InvalidOperationException($"[StageA1] {message}");
+                throw new InvalidOperationException($"[ContextIsolation] {message}");
             }
         }
 
@@ -191,7 +191,7 @@ namespace Basalt.Kernel.Tests
             Assert(cfg.ForceKpti == 0, "kpti=auto must restore ForceKpti=0");
         }
 
-        /// <summary>Verifies Stage A2 direct handoff 4-hop cap, remaining-deadline enforcement, older-runnable-thread refusal, and sole-waiter Call 5 capture.</summary>
+        /// <summary>Verifies direct handoff 4-hop cap, remaining-deadline enforcement, older-runnable-thread refusal, and sole-waiter Call 5 capture.</summary>
         /// <param name="resetKernelWorld">World reset callback.</param>
         private static void TestDirectHandoffPolicyAndChannelCapture(Action resetKernelWorld)
         {
@@ -274,7 +274,7 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(taskB);
             TaskManager.DestroyHostTask(taskA);
             AuditReport finalAudit = KernelAudit.VerifyAll();
-            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Stage A2 post-test audit must conserve every frame");
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Direct handoff post-test audit must conserve every frame");
         }
 
         /// <summary>Verifies range TLB shootdowns up to 32 pages, no-op reprotect elision, local tag preservation, and >32-page full-flush escalation.</summary>

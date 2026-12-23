@@ -7,8 +7,8 @@ public shared class PicoProcessContainmentCheck {
     /// Logical telemetry stage identifier emitted by this check suite.
     private const StageName string = "pico_isolation"
 
-    /// Expected preferred image base of PICOHOST.EXE.
-    private const ExpectedPicoHostBase uint64 = 0x0000007000000000UL
+    /// Expected preferred image base of PICOTRAP.EXE.
+    private const ExpectedPicoTrapBase uint64 = 0x0000007000000000UL
 
     /// Expected canonical Linux static ELF64 virtual base address.
     private const ExpectedElfBase uint64 = 0x0000000000400000UL
@@ -28,10 +28,10 @@ public shared class PicoProcessContainmentCheck {
     /// Expected second 8-byte digest word written by GUESTPE.EXE.
     private const ExpectedPeDigestHi uint64 = 0x57494E36345F5634UL
 
-    /// Default coordination VMO virtual base mapped into PICOHOST.EXE direct modes 1..3.
+    /// Default coordination VMO virtual base mapped into PICOTRAP.EXE direct modes 1..3.
     private const PicoDefaultCoord uint64 = 0x0000007002000000UL
 
-    /// Virtual address inside PICOHOST.EXE where the raw guest image VMO is mapped read-only.
+    /// Virtual address inside PICOTRAP.EXE where the raw guest image VMO is mapped read-only.
     private const PicoRawGuestBase uint64 = 0x0000007004000000UL
 
     /// Fixed Ring-3 shared buffer base used by ChkPicoAdvCode micro-payloads.
@@ -65,7 +65,7 @@ public shared class PicoProcessContainmentCheck {
         var peImgBytes uint64 = 0UL
         if !ChildPeLauncher.FindBootImage(
             bootInfoVaddr,
-            ChildPeLauncher.ImageTagPicoHost,
+            ChildPeLauncher.ImageTagPicoTrap,
             out picoImgVmo,
             out picoImgBytes
         ) ||
@@ -127,7 +127,7 @@ public shared class PicoProcessContainmentCheck {
             ChildPeLauncher.CleanupTrackedVmos(TrackedVmoBase, tCount)
         }
         let stageLeaked = KernelTelemetryClient.AuditLeakedSince(stageBeforeFree)
-        let stageOk = staged && tBase == ExpectedPicoHostBase && stageLeaked == 0UL
+        let stageOk = staged && tBase == ExpectedPicoTrapBase && stageLeaked == 0UL
         KernelTelemetryClient.BeginEvent(
             StageName,
             "pico_image_stage",
@@ -504,6 +504,7 @@ public shared class PicoProcessContainmentCheck {
         let badRspIretSafe = RunAdvSubCheck(advCode, sharedVmo, faultEp, 0UL, 1UL, false)
         let badRipContained = RunAdvSubCheck(advCode, sharedVmo, faultEp, 0UL, 2UL, true)
         let revokedTfSafe = RunAdvRevokedTrapFrameCheck(advCode, sharedVmo)
+        let rogueUdContained = RunRoguePicoUdFaultCheck(faultEp)
 
         let _ = SipAbi.CapRevoke(faultEp, 0UL)
         let _ = SipAbi.CapRevoke(faultPeer, 0UL)
@@ -522,6 +523,7 @@ public shared class PicoProcessContainmentCheck {
             badRspIretSafe == 1UL &&
             badRipContained == 1UL &&
             revokedTfSafe == 1UL &&
+            rogueUdContained == 1UL &&
             leaked == 0UL
         KernelTelemetryClient.BeginEvent(
             StageName,
@@ -678,6 +680,77 @@ public shared class PicoProcessContainmentCheck {
         }
         let _ = SipAbi.CapRevoke(th, 0UL)
         let _ = SipAbi.CapRevoke(task, 0UL)
+        return passed
+    }
+
+    /// Launches a sacrificial Pico-process executing ud2 and verifies #UD fault delivery with matching launch tag and clean resource teardown.
+    /// @param faultEp Supervisor fault channel endpoint handle.
+    /// @returns 1 when #UD (vector 6) was delivered with the expected tag, or 0 on failure.
+    private func RunRoguePicoUdFaultCheck(faultEp uint64) uint64 {
+        var codeVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out codeVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            codeVmo,
+            WorkerCoordViewBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if codeVmo != 0UL {
+                let _ = SipAbi.CapRevoke(codeVmo, 1UL)
+            }
+            return 0UL
+        }
+        SipAbi.WriteU8(WorkerCoordViewBase + 0UL, 0x0FU)
+        SipAbi.WriteU8(WorkerCoordViewBase + 1UL, 0x0BU)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, WorkerCoordViewBase, 0UL, 4096UL)
+
+        let rogueTag uint64 = 0x42F00001UL
+        var task uint64 = 0UL
+        var th uint64 = 0UL
+        var ign uint64 = 0UL
+        var passed uint64 = 0UL
+        if SipAbi.TaskCreateWithBootstrap(
+            SipAbi.TaskFlagPicoProcess | SipAbi.TaskFlagFaultTag,
+            faultEp,
+            0UL,
+            rogueTag,
+            out task,
+            out ign
+        ) == 0L &&
+            SipAbi.VmoMap(task, codeVmo, ChildCodeBase, 0UL, 4096UL, SipAbi.ProtReadExec, out mapped) == 0L &&
+            SipAbi.ThreadSpawn(task, ChildCodeBase, 0UL, 0UL, out th) == 0L {
+            var fTask uint64 = 0UL
+            var fKind uint64 = 0UL
+            var fRip uint64 = 0UL
+            var fAddr uint64 = 0UL
+            var fTok uint64 = 0UL
+            if ChildPeLauncher.DrainNextFaultRecord(
+                faultEp,
+                FaultRingBase,
+                out fTask,
+                out fKind,
+                out fRip,
+                out fAddr,
+                out fTok
+            ) &&
+                fTask == rogueTag &&
+                fKind == 6UL {
+                passed = 1UL
+            }
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+        }
+        if th != 0UL {
+            let _ = SipAbi.CapRevoke(th, 0UL)
+        }
+        if task != 0UL {
+            let _ = SipAbi.CapRevoke(task, 0UL)
+        }
+        let _ = SipAbi.CapRevoke(codeVmo, 1UL)
         return passed
     }
 }

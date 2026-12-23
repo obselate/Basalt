@@ -29,7 +29,7 @@ public shared class KernelChecksProgram {
     /// Profile identifier running hierarchical subtree resource quota and adversarial cycle-accounted wakeup fairness checks.
     public const ProfileQuotaFairness uint32 = 8U
 
-    /// Profile identifier running Phase A live Ring-0 adversarial trap, exception, SMP race, and direct-handoff isolation checks.
+    /// Profile identifier running live Ring-0 adversarial trap, exception, SMP race, and direct-handoff isolation checks.
     public const ProfileAdversarialR0 uint32 = 9U
 
     /// Profile identifier running the unified Ring-0 and Pico load-tier performance benchmark suite (idle, light, heavy).

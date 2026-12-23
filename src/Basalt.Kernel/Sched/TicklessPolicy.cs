@@ -58,7 +58,7 @@ namespace Basalt.Kernel.Sched
         internal uint BoostedWake;
     }
 
-    /// <summary>Implements dual-target O(1) intrusive per-CPU FIFO runqueues across up to 1,024 CPUs, work stealing, and SCHED-01 tickless deadline math.</summary>
+    /// <summary>Implements dual-target O(1) intrusive per-CPU FIFO runqueues across up to 1,024 CPUs, work stealing, and tickless deadline math.</summary>
     internal static unsafe class TicklessPolicy
     {
         /// <summary>Maximum number of per-CPU runqueues supported.</summary>
@@ -550,7 +550,7 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Computes the next one-shot TSC timer deadline enforcing SCHED-01 tickless disarm when &lt;= 1 thread is runnable.</summary>
+        /// <summary>Computes the next one-shot TSC timer deadline enforcing tickless disarm when &lt;= 1 thread is runnable.</summary>
         /// <param name="totalRunnableOnCore">Total runnable threads on this core (running thread plus queued local contenders).</param>
         /// <param name="nowTsc">Current 64-bit TSC counter reading.</param>
         /// <param name="quantumTscTicks">Contended preemption slice in TSC ticks.</param>

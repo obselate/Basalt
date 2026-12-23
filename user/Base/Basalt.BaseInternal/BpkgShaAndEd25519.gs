@@ -1,6 +1,7 @@
 package Basalt.Sip.Common
 
-/// Pure-G# FIPS 180-4 SHA-256, SHA-512, and RFC 8032 Ed25519 key generation, signing, and strict verification for `.bpkg` bundles.
+/// FIPS 180-4 SHA-256, SHA-512, and RFC 8032 Ed25519 key generation, signing, and strict verification for `.bpkg` bundles.
+/// Ed25519 arithmetic follows TweetNaCl (public domain). See THIRD-PARTY-NOTICES.txt.
 public shared class BpkgShaAndEd25519 {
     /// FIPS 180-4 SHA-256 round constants K[0..63].
     private var _k256[]uint32 = [64]uint32{}

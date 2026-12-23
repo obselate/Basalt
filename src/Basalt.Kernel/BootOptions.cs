@@ -335,16 +335,6 @@ namespace Basalt.Kernel
                     config.Profile = 0u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "sysqual"))
-                {
-                    config.Profile = 10u;
-                    config.HardwareCompat = 0;
-                    if (config.AutoHaltExplicit == 0)
-                    {
-                        config.AutoHalt = 1;
-                    }
-                    return true;
-                }
                 if (EqualsIgnoreCase(val, valLen, "hwcheck") || EqualsIgnoreCase(val, valLen, "hwcompat"))
                 {
                     config.Profile = 11u;

@@ -1,5 +1,7 @@
 package Basalt.Sip.Common
 
+import Basalt.Sdk.Abi
+
 /// Shared `.bpkg` container constants, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) trust anchor, capability flags, and SUP.DIR package RPC opcodes.
 public shared class BpkgProtocol {
     /// Leading 8-byte ASCII magic identifying a Basalt `.bpkg` archive ("BSLTBPKG").
@@ -185,36 +187,6 @@ public shared class BpkgProtocol {
     /// RPC error code indicating one or more required packages listed in `requires[]` are not currently installed.
     public const RpcErrPkgMissingDep int32 = -28
 
-    /// 8-byte little-endian ASCII service tag for the sample packaged key-value service (`SVC.KV`).
-    public const ServiceTagSvcKv uint64 = 0x0000564B2E435653UL
-
-    /// Sample `SVC.KV` RPC opcode returning service version, scoped storage readiness, and write count.
-    public const KvOpQueryInfo uint32 = 1U
-
-    /// Sample `SVC.KV` RPC opcode persisting an 8-byte key and 8-byte value into scoped `/apps/<id>/data/kv.bin`.
-    public const KvOpPutRecord uint32 = 2U
-
-    /// Sample `SVC.KV` RPC opcode reading back the persisted 8-byte key and 8-byte value from scoped `/apps/<id>/data/kv.bin`.
-    public const KvOpGetRecord uint32 = 3U
-
-    /// Sample `SVC.KV` RPC opcode attempting a brokered `NET.IP` connection through Supervisor to test capability enforcement.
-    public const KvOpCheckNetConnect uint32 = 4U
-
-    /// Sample `SVC.KV` RPC opcode triggering a controlled page fault when `arg0 == 0xFA017UL` to verify live respawn from BasaltFS.
-    public const KvOpInjectFault uint32 = 5U
-
-    /// Sample `SVC.KV` RPC opcode verifying read-only `DirOpOpenPkgRoot` access to `assets/kv-asset.txt` and write denial.
-    public const KvOpCheckPkgRootRead uint32 = 6U
-
-    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAcquirePciDevice` capability gating and optional live DeviceCap lease holding.
-    public const KvOpCheckPciLease uint32 = 7U
-
-    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAttachNetLink` capability gating and external L2 Ethernet ring attachment on NET.EXE.
-    public const KvOpCheckNetLinkAttach uint32 = 8U
-
-    /// Controlled guard magic for `KvOpInjectFault`.
-    public const KvFaultGuardMagic uint64 = 0xFA017UL
-
     /// Byte length of an RFC 8032 Ed448 private seed or compressed public key (57 bytes).
     public const Ed448KeyBytes int32 = 57
 
@@ -323,6 +295,6 @@ public shared class BpkgProtocol {
     /// @param serviceTag 8-byte little-endian ASCII service tag.
     /// @returns True when the tag is reserved by the Base OS or official desktop stack.
     public func IsReservedServiceTag(serviceTag uint64) bool -> IsBaseReservedServiceTag(serviceTag) ||
-        serviceTag == VulkanCapsuleProtocol.ServiceTagGpuVk ||
-        serviceTag == VulkanCapsuleProtocol.ServiceTagUiComp
+        serviceTag == ServiceTags.GpuVulkan ||
+        serviceTag == ServiceTags.UiComp
 }

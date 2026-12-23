@@ -8,28 +8,7 @@ public shared class CommandCompleter {
     /// @param outSuffix Destination byte array receiving the inline completion suffix.
     /// @param outCap Capacity of <paramref name="outSuffix"/>.
     /// @returns Byte length written into <paramref name="outSuffix"/>, or 0 when no suggestion matches.
-    public func SuggestSuffix(line[]uint8, len int32, outSuffix[]uint8, outCap int32) int32 -> SuggestSuffixWithMode(
-        line,
-        len,
-        true,
-        outSuffix,
-        outCap
-    )
-
-    /// Computes the remaining ghost-text suffix for the current prompt line, gating `window` completions on live UI.COMP availability.
-    /// @param line Current input ASCII line buffer.
-    /// @param len Current valid byte length of <paramref name="line"/>.
-    /// @param includeWindow True when UI.COMP compositor is connected and `window` commands are active.
-    /// @param outSuffix Destination byte array receiving the inline completion suffix.
-    /// @param outCap Capacity of <paramref name="outSuffix"/>.
-    /// @returns Byte length written into <paramref name="outSuffix"/>, or 0 when no suggestion matches.
-    public func SuggestSuffixWithMode(
-        line[]uint8,
-        len int32,
-        includeWindow bool,
-        outSuffix[]uint8,
-        outCap int32
-    ) int32 {
+    public func SuggestSuffix(line[]uint8, len int32, outSuffix[]uint8, outCap int32) int32 {
         if len <= 0 {
             return 0
         }
@@ -99,7 +78,7 @@ public shared class CommandCompleter {
             return 0
         }
         if tCount == 1 && !endsWithSpace {
-            return MatchPrimaryNoun(line, tOffs[0], tLens[0], includeWindow, outSuffix, outCap)
+            return MatchPrimaryNoun(line, tOffs[0], tLens[0], outSuffix, outCap)
         }
         if (tCount == 1 && endsWithSpace) || (tCount == 2 && !endsWithSpace) {
             let vOff = if tCount == 2 {
@@ -112,7 +91,7 @@ public shared class CommandCompleter {
             } else {
                 0
             }
-            return MatchVerbForNoun(line, tOffs[0], tLens[0], vOff, vLen, includeWindow, outSuffix, outCap)
+            return MatchVerbForNoun(line, tOffs[0], tLens[0], vOff, vLen, outSuffix, outCap)
         }
 
         let curOff = if endsWithSpace {
@@ -128,24 +107,19 @@ public shared class CommandCompleter {
         return MatchOptionForCommand(line, tOffs[0], tLens[0], tOffs[1], tLens[1], curOff, curLen, outSuffix, outCap)
     }
 
-    /// Matches a prefix against the top-level Basalt nouns plus `help` and `clear`, gating `window` on UI.COMP availability.
+    /// Matches a prefix against the top-level Basalt nouns plus `help` and `clear`.
     /// @param buf Source line buffer.
     /// @param off Token starting offset.
     /// @param len Token byte length.
-    /// @param includeWindow True when UI.COMP compositor is online.
     /// @param dst Output suffix buffer.
     /// @param cap Output suffix capacity.
     /// @returns Suffix length written.
-    private func MatchPrimaryNoun(buf[]uint8, off int32, len int32, includeWindow bool, dst[]uint8, cap int32) int32 {
+    private func MatchPrimaryNoun(buf[]uint8, off int32, len int32, dst[]uint8, cap int32) int32 {
         var n = MatchLiteralPrefix("system", buf, off, len, dst, cap)
         if n > 0 {
             return n
         }
         n = MatchLiteralPrefix("service", buf, off, len, dst, cap)
-        if n > 0 {
-            return n
-        }
-        n = MatchLiteralPrefix("task", buf, off, len, dst, cap)
         if n > 0 {
             return n
         }
@@ -160,12 +134,6 @@ public shared class CommandCompleter {
         n = MatchLiteralPrefix("file", buf, off, len, dst, cap)
         if n > 0 {
             return n
-        }
-        if includeWindow {
-            n = MatchLiteralPrefix("window", buf, off, len, dst, cap)
-            if n > 0 {
-                return n
-            }
         }
         n = MatchLiteralPrefix("cap", buf, off, len, dst, cap)
         if n > 0 {
@@ -196,7 +164,6 @@ public shared class CommandCompleter {
     /// @param nLen Noun length.
     /// @param vOff Verb prefix offset.
     /// @param vLen Verb prefix length.
-    /// @param includeWindow True when UI.COMP compositor is online.
     /// @param dst Output suffix buffer.
     /// @param cap Output suffix capacity.
     /// @returns Suffix length written.
@@ -206,7 +173,6 @@ public shared class CommandCompleter {
         nLen int32,
         vOff int32,
         vLen int32,
-        includeWindow bool,
         dst[]uint8,
         cap int32
     ) int32 {
@@ -271,21 +237,6 @@ public shared class CommandCompleter {
                 return n
             }
             return MatchLiteralPrefix("start", buf, vOff, vLen, dst, cap)
-        }
-        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "task") {
-            var n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("run", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("inspect", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            return MatchLiteralPrefix("stop", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "device") {
             let n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
@@ -367,29 +318,6 @@ public shared class CommandCompleter {
                 return n
             }
             n = MatchLiteralPrefix("edit", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            return MatchLiteralPrefix("open", buf, vOff, vLen, dst, cap)
-        }
-        if includeWindow && TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
-            var n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("focus", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("move", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("resize", buf, vOff, vLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("close", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n
             }
@@ -480,7 +408,7 @@ public shared class CommandCompleter {
             return MatchLiteralPrefix("rollback", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "help") {
-            return MatchPrimaryNoun(buf, vOff, vLen, includeWindow, dst, cap)
+            return MatchPrimaryNoun(buf, vOff, vLen, dst, cap)
         }
         return 0
     }
@@ -507,13 +435,6 @@ public shared class CommandCompleter {
         dst[]uint8,
         cap int32
     ) int32 {
-        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "task") && TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "run") {
-            let n = MatchLiteralPrefix("wait:true", buf, pOff, pLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            return MatchLiteralPrefix("/apps/", buf, pOff, pLen, dst, cap)
-        }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "volume") && TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "format") {
             return MatchLiteralPrefix("confirm:yes", buf, pOff, pLen, dst, cap)
         }
@@ -530,29 +451,6 @@ public shared class CommandCompleter {
             }
             if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "copy") || TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "move") {
                 return MatchLiteralPrefix("to:", buf, pOff, pLen, dst, cap)
-            }
-        }
-        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
-            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "move") {
-                let n = MatchLiteralPrefix("x:", buf, pOff, pLen, dst, cap)
-                if n > 0 {
-                    return n
-                }
-                return MatchLiteralPrefix("y:", buf, pOff, pLen, dst, cap)
-            }
-            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "resize") {
-                let n = MatchLiteralPrefix("w:", buf, pOff, pLen, dst, cap)
-                if n > 0 {
-                    return n
-                }
-                return MatchLiteralPrefix("h:", buf, pOff, pLen, dst, cap)
-            }
-            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "open") {
-                let n = MatchLiteralPrefix("console", buf, pOff, pLen, dst, cap)
-                if n > 0 {
-                    return n
-                }
-                return MatchLiteralPrefix("inspector", buf, pOff, pLen, dst, cap)
             }
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "cap") {
@@ -592,6 +490,12 @@ public shared class CommandCompleter {
             }
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "install") {
+            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "run") {
+                let c = MatchLiteralPrefix("confirm:erase", buf, pOff, pLen, dst, cap)
+                if c > 0 {
+                    return c
+                }
+            }
             let n = MatchLiteralPrefix("target:nvme", buf, pOff, pLen, dst, cap)
             if n > 0 {
                 return n
@@ -612,14 +516,6 @@ public shared class CommandCompleter {
                 return n
             }
             n = MatchLiteralPrefix("FS.ROOT", buf, pOff, pLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("GPU.VK", buf, pOff, pLen, dst, cap)
-            if n > 0 {
-                return n
-            }
-            n = MatchLiteralPrefix("UI.COMP", buf, pOff, pLen, dst, cap)
             if n > 0 {
                 return n
             }
@@ -674,90 +570,5 @@ public shared class CommandCompleter {
             i = i + 1
         }
         return outLen
-    }
-
-    /// Runs deterministic self-verification of `<noun> <verb>` parsing, unit suffixes, completion, and 4-verb Table pipe chains.
-    /// @returns True when all grammar, completion, and pipe assertions pass.
-    public func VerifyGrammarAndPipes() bool {
-        let parsed = ParsedCommandLine()
-        let line = [128]uint8{}
-        var lLen int32 = 0
-        TextBuf.AppendLiteral(
-            line,
-            ref lLen,
-            128,
-            "file list /apps | where size > 4kb | sort size order:desc | select name,size | take 2"
-        )
-        if !CommandParser.Parse(line, lLen, parsed) || parsed.StageCount != 5 {
-            return false
-        }
-        if !TextBuf.EqualsIgnoreCase(line, parsed.Stages[0].TokOffs[0], parsed.Stages[0].TokLens[0], "file") ||
-            !TextBuf.EqualsIgnoreCase(line, parsed.Stages[0].TokOffs[1], parsed.Stages[0].TokLens[1], "list") {
-            return false
-        }
-
-        let tbl = ConsoleTable()
-        let scratch = ConsoleTable()
-        tbl.Reset(ConsoleTable.KindTable)
-        let _ = tbl.AddColumn("name", false)
-        let _ = tbl.AddColumn("kind", false)
-        let _ = tbl.AddColumn("size", true)
-
-        let r0 = tbl.AddRow()
-        tbl.SetCellLiteral(r0, 0, "small.txt", 0UL)
-        tbl.SetCellLiteral(r0, 1, "file", 0UL)
-        tbl.SetCellU64(r0, 2, 1024UL)
-
-        let r1 = tbl.AddRow()
-        tbl.SetCellLiteral(r1, 0, "mid.elf", 0UL)
-        tbl.SetCellLiteral(r1, 1, "file", 0UL)
-        tbl.SetCellU64(r1, 2, 8192UL)
-
-        let r2 = tbl.AddRow()
-        tbl.SetCellLiteral(r2, 0, "big.exe", 0UL)
-        tbl.SetCellLiteral(r2, 1, "file", 0UL)
-        tbl.SetCellU64(r2, 2, 65536UL)
-
-        let r3 = tbl.AddRow()
-        tbl.SetCellLiteral(r3, 0, "huge.elf", 0UL)
-        tbl.SetCellLiteral(r3, 1, "file", 0UL)
-        tbl.SetCellU64(r3, 2, 131072UL)
-
-        if !PipeEvaluator.ApplyPipes(line, parsed, tbl, scratch) {
-            return false
-        }
-        if tbl.ColCount != 2 || tbl.RowCount != 2 {
-            return false
-        }
-        if tbl.CellNums[1] != 131072UL || tbl.CellNums[ConsoleTable.MaxCols + 1] != 65536UL {
-            return false
-        }
-
-        let sug = [32]uint8{}
-        lLen = 0
-        TextBuf.AppendLiteral(line, ref lLen, 128, "sys")
-        let sLen = SuggestSuffix(line, lLen, sug, 32)
-        if sLen != 3 || !TextBuf.EqualsIgnoreCase(sug, 0, sLen, "tem") {
-            return false
-        }
-
-        lLen = 0
-        TextBuf.AppendLiteral(line, ref lLen, 128, "volume f")
-        let vLen = SuggestSuffix(line, lLen, sug, 32)
-        if vLen != 5 || !TextBuf.EqualsIgnoreCase(sug, 0, vLen, "ormat") {
-            return false
-        }
-
-        var parsedSz uint64 = 0UL
-        if !TextBuf.TryParseSizeOrU64(line, 0, 0, out parsedSz) {
-            lLen = 0
-            TextBuf.AppendLiteral(line, ref lLen, 128, "64kb")
-            if !TextBuf.TryParseSizeOrU64(line, 0, lLen, out parsedSz) || parsedSz != 65536UL {
-                return false
-            }
-        } else {
-            return false
-        }
-        return true
     }
 }

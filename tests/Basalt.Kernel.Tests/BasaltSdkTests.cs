@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Text;
-using Basalt.Desktop.Sdk;
 using Basalt.ImageBuilder;
 using Basalt.Kernel.Capabilities;
 using Basalt.Sdk;
@@ -25,12 +24,10 @@ namespace Basalt.Kernel.Tests
             VerifyVaAllocator();
             VerifyBlockAndFsDriverHosts();
             VerifyEventPortAndScalingContracts();
-            VerifyDesktopAndGpuWireContracts();
-            VerifyDesktopV1WireContracts();
-            VerifySdk07And08Contracts();
+            VerifyInputAndPackageContracts();
             VerifyAuditRegressionContracts();
             VerifySdkCliScaffoldAndPack();
-            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
+            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk CLR/crypto/clock/driver/cli checks ok");
         }
 
         /// <summary>Verifies every `BasaltStatus` code in `Basalt.Sdk.Abi` matches Ring-0 `KernelStatus` numerically.</summary>
@@ -374,191 +371,6 @@ namespace Basalt.Kernel.Tests
             public int Sync() => SipServiceProtocol.RpcOk;
         }
 
-        /// <summary>Verifies `Basalt.Desktop.Sdk` wire packing, swapchain layout/rights, overflow clamping, and RPC reply decoding for `UI.COMP` and `GPU.VK`.</summary>
-        private static void VerifyDesktopAndGpuWireContracts()
-        {
-            Assert((BasaltDesktopWire.SwapchainGrantRights & CapRights.Grant) == CapRights.Grant, "Swapchain grant rights must include CapRights.Grant for GPU.VK re-grant");
-            Assert((BasaltDesktopWire.SwapchainGrantRights & (CapRights.Read | CapRights.Map | CapRights.Transfer)) == (CapRights.Read | CapRights.Map | CapRights.Transfer), "Swapchain grant rights missing Read/Map/Transfer");
-
-            Assert(BasaltDesktopWire.TryComputeSwapchainLayout(300U, 200U, out uint s1, out ulong b1), "300x200 layout must succeed");
-            Assert(s1 == 1200U && (b1 & 4095UL) == 0UL && b1 == 241664UL, $"300x200 layout mismatch: stride={s1} bytes={b1}");
-
-            Assert(BasaltDesktopWire.TryComputeSwapchainLayout(4096U, 2160U, out uint s4k, out ulong b4k), "4096x2160 4K layout must succeed");
-            Assert(s4k == 16384U && b4k == 35389440UL && (b4k & 4095UL) == 0UL, "4K swapchain layout mismatch");
-
-            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(0U, 100U, out _, out _), "Zero width must fail");
-            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(4097U, 100U, out _, out _), "Over-4K width must fail");
-            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(100U, 2161U, out _, out _), "Over-2160 height must fail");
-
-            Assert(BasaltDesktopWire.TryClampRect(640U, 480U, 10U, 20U, uint.MaxValue, uint.MaxValue, out uint ex, out uint ey), "Large width/height must clamp instead of wrapping");
-            Assert(ex == 640U && ey == 480U, $"Overflow clamp mismatch: ex={ex} ey={ey}");
-            Assert(!BasaltDesktopWire.TryClampRect(640U, 480U, 640U, 0U, 10U, 10U, out _, out _), "Out-of-bounds rect must return false");
-
-            BasaltDesktopWire.PackTitleAscii("BASALT.CONSOLE.123", out ulong t0, out ulong t1);
-            Assert((byte)(t0 & 0xFFUL) == (byte)'B' && (byte)((t0 >> 56) & 0xFFUL) == (byte)'C', "Title chunk 0 mismatch");
-            Assert((byte)(t1 & 0xFFUL) == (byte)'O' && (byte)((t1 >> 56) & 0xFFUL) == (byte)'1', "Title chunk 1 truncation mismatch");
-
-            ulong packed = VulkanCapsuleProtocol.PackU32Pair(123U, 456U);
-            Assert(VulkanCapsuleProtocol.UnpackLowU32(packed) == 123U && VulkanCapsuleProtocol.UnpackHighU32(packed) == 456U, "PackU32Pair round-trip mismatch");
-
-            var statsReply = new RpcReply(0, 3UL, 42UL, 0xCAFEBABE12345678UL, (5UL << 32) | VulkanCapsuleProtocol.GpuBackendVirtioVtd);
-            BasaltDesktopStats stats = BasaltDesktopStats.FromRpcReply(statsReply);
-            Assert(stats.ActiveWindows == 3U && stats.CompositedFrames == 42UL && stats.LastFrameHash == 0xCAFEBABE12345678UL, "DesktopStats primary fields mismatch");
-            Assert(stats.GpuReconnects == 5UL && stats.GpuBackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd, "DesktopStats Res3 unpacking mismatch");
-
-            var geomReply = new RpcReply(0, VulkanCapsuleProtocol.PackU32Pair(2560U, 1440U), 2UL, VulkanCapsuleProtocol.PackU32Pair(512U, 300U), 7UL);
-            BasaltDesktopGeometry geom = BasaltDesktopGeometry.FromRpcReply(geomReply);
-            Assert(geom.Width == 2560U && geom.Height == 1440U && geom.UiScale == 2U && geom.CursorX == 512U && geom.CursorY == 300U && geom.FocusedWindowId == 7U, "DesktopGeometry unpacking mismatch");
-
-            var evReply = new RpcReply(
-                0,
-                VulkanCapsuleProtocol.PackU32Pair(VulkanCapsuleProtocol.CompEventKeyDown, 4U),
-                VulkanCapsuleProtocol.PackU32Pair(65U, InputNetworkProtocol.ModCtrl),
-                VulkanCapsuleProtocol.PackU32Pair(65U, 0U),
-                99999UL);
-            BasaltWindowEvent ev = BasaltWindowEvent.FromRpcReply(evReply);
-            Assert(ev.HasEvent && ev.WindowId == 4U && ev.Kind == VulkanCapsuleProtocol.CompEventKeyDown && ev.KeyCode == 65U && ev.KeyModifiers == InputNetworkProtocol.ModCtrl && ev.UnicodeChar == 65U && ev.TimestampTsc == 99999UL, "WindowEvent unpacking mismatch");
-
-            var virtioReply = new RpcReply(
-                0,
-                (0x1050UL << 16) | 0x1AF4UL,
-                (3UL << 32) | VulkanCapsuleProtocol.GpuBackendVirtioVtd,
-                VulkanCapsuleProtocol.PackU32Pair(1920U, 1080U),
-                (9UL << 32) | 400UL);
-            BasaltGpuDeviceInfo virtioInfo = BasaltGpuDeviceInfo.FromRpcReply(virtioReply);
-            Assert(virtioInfo.VendorId == 0x1AF4 && virtioInfo.DeviceId == 0x1050 && virtioInfo.BackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd && virtioInfo.NegotiatedFeatures == 3U && virtioInfo.DisplayWidth == 1920U && virtioInfo.DisplayHeight == 1080U && virtioInfo.DmaCommandCount == 400UL && virtioInfo.MsixInterruptCount == 9U, "GpuDeviceInfo VirtIO unpacking mismatch");
-
-            var vendorReply = new RpcReply(
-                0,
-                (0x5159UL << 16) | 0x1002UL,
-                VulkanCapsuleProtocol.GpuBackendVendorPcie,
-                VulkanCapsuleProtocol.PackU32Pair(1024U, 768U),
-                0x000000010000002AUL);
-            BasaltGpuDeviceInfo vendorInfo = BasaltGpuDeviceInfo.FromRpcReply(vendorReply);
-            Assert(vendorInfo.VendorId == 0x1002 && vendorInfo.DeviceId == 0x5159 && vendorInfo.BackendKind == VulkanCapsuleProtocol.GpuBackendVendorPcie && vendorInfo.DmaCommandCount == 0x000000010000002AUL && vendorInfo.MsixInterruptCount == 0U, "GpuDeviceInfo VendorPCIe unpacking mismatch");
-
-            VerifyPhase2UiPrimitivesAndCanvas();
-        }
-
-        /// <summary>Verifies Phase 2 GPU/compositor protocol constants and `BasaltDesktopCanvas` SDF rounded-rect, gradient, and AA text rasterization.</summary>
-        private static void VerifyPhase2UiPrimitivesAndCanvas()
-        {
-            Assert(VulkanCapsuleProtocol.VkFormatR8Unorm == 9U, "VkFormatR8Unorm must equal VkFormat R8_UNORM (9)");
-            Assert(VulkanCapsuleProtocol.VkBlendPremultiplied == 2U, "VkBlendPremultiplied constant mismatch");
-            Assert(VulkanCapsuleProtocol.VkCmdSetScissor == 8U && VulkanCapsuleProtocol.VkCmdBlitAlphaMask == 12U, "Phase 2 GPU command opcode range mismatch");
-            Assert(VulkanCapsuleProtocol.CompOpSetWindowTitle == 18U && VulkanCapsuleProtocol.CompOpSetTheme == 19U, "Phase 2 compositor opcode range mismatch");
-            Assert(VulkanCapsuleProtocol.CompThemeSlateDark == 0U && VulkanCapsuleProtocol.CompThemeGraphiteLight == 2U, "Phase 2 theme preset range mismatch");
-
-            const uint bg = 0xFF000000U;
-            const uint fill = 0xFF204080U;
-            const uint border = 0xFFFFFFFFU;
-            var pixels = new uint[32 * 32];
-            for (int i = 0; i < pixels.Length; i++)
-            {
-                pixels[i] = bg;
-            }
-            BasaltDesktopCanvas.FillRoundedRect(pixels, 32U, 32U, 0, 0, 32U, 32U, 8U, 2U, fill, border);
-            Assert(pixels[0] == bg, "Rounded rect outer corner (0,0) must stay untouched background");
-            Assert(pixels[(16 * 32) + 16] == fill, "Rounded rect interior center must equal fill color");
-            Assert(pixels[(16 * 32) + 0] == border, "Rounded rect left border midpoint must equal border color");
-            Assert(pixels[(2 * 32) + 2] != bg && pixels[(2 * 32) + 2] != fill, "Rounded rect corner arc must produce border or AA coverage");
-
-            var grad = new uint[16 * 16];
-            for (int i = 0; i < grad.Length; i++)
-            {
-                grad[i] = bg;
-            }
-            BasaltDesktopCanvas.FillLinearGradientRect(grad, 16U, 16U, 0, 0, 16U, 16U, 0xFF000000U, 0xFFFFFFFFU, horizontal: false);
-            Assert(grad[0] == 0xFF000000U, "Vertical gradient top row must equal start color");
-            Assert(grad[(15 * 16) + 8] == 0xFFFFFFFFU, "Vertical gradient bottom row must equal end color");
-            uint midR = (grad[(8 * 16) + 8] >> 16) & 0xFFU;
-            Assert(midR >= 120U && midR <= 150U, $"Vertical gradient midpoint red out of range: {midR}");
-
-            BasaltDesktopCanvas.FillLinearGradientRect(grad, 16U, 16U, 0, 0, 16U, 16U, 0xFF102030U, 0xFF90A0B0U, horizontal: true);
-            Assert(grad[0] == 0xFF102030U && grad[15] == 0xFF90A0B0U, "Horizontal gradient endpoints mismatch");
-
-            var textBuf = new uint[32 * 24];
-            for (int i = 0; i < textBuf.Length; i++)
-            {
-                textBuf[i] = bg;
-            }
-            BasaltDesktopCanvas.DrawTextAa(textBuf, 32U, 24U, 2, 2, "AX", 0xFFFFFFFFU, scale: 2U);
-            int fullPixels = 0;
-            int aaPixels = 0;
-            for (int i = 0; i < textBuf.Length; i++)
-            {
-                uint r = (textBuf[i] >> 16) & 0xFFU;
-                if (r >= 220U)
-                {
-                    fullPixels++;
-                }
-                else if (r > 20U)
-                {
-                    aaPixels++;
-                }
-            }
-            Assert(fullPixels > 20, $"AA text must emit foreground stroke pixels (got {fullPixels})");
-            Assert(aaPixels > 0, "AA text on diagonal glyphs AX must emit intermediate anti-aliased pixels");
-
-            uint[] byteBufCanvas = new uint[32 * 24];
-            for (int i = 0; i < byteBufCanvas.Length; i++)
-            {
-                byteBufCanvas[i] = bg;
-            }
-            byte[] asciiBytes = [(byte)'A', (byte)'X'];
-            BasaltDesktopCanvas.DrawTextAa(byteBufCanvas, 32U, 24U, 2, 2, asciiBytes, 0, 2, 0xFFFFFFFFU, scale: 2U);
-            for (int i = 0; i < textBuf.Length; i++)
-            {
-                Assert(byteBufCanvas[i] == textBuf[i], $"Byte-slice DrawTextAa pixel {i} mismatch");
-            }
-
-            BasaltDesktopWire.PackTitleAscii("SAMPLE.GUI", out ulong wt0, out ulong wt1);
-            var winInfo = new BasaltWindowInfo(3U, 80U, 90U, 360U, 220U, 10U, 0U, true, wt0, wt1);
-            byte[] decodedTitle = new byte[16];
-            int decodedLen = winInfo.CopyTitleAscii(decodedTitle, 0, 16);
-            Assert(decodedLen == 10 && decodedTitle[0] == (byte)'S' && decodedTitle[9] == (byte)'I', "BasaltWindowInfo.CopyTitleAscii mismatch");
-            Assert(!winInfo.IsChromeless && winInfo.IsFocused && winInfo.WindowId == 3U, "BasaltWindowInfo fields mismatch");
-
-            Assert(RpcReply.Deferred.IsDeferred && !RpcReply.Deferred.IsOk, "RpcReply.Deferred sentinel mismatch");
-            Assert(!new RpcReply(0, 0UL, 0UL, 0UL, 0UL).IsDeferred, "RpcOk reply must not be deferred");
-            Assert(
-                VulkanCapsuleProtocol.VkOpSignalTimeline == 10U &&
-                VulkanCapsuleProtocol.VkOpWaitTimeline == 11U &&
-                VulkanCapsuleProtocol.VkOpImportTimelineSemaphore == 12U,
-                "Phase 4B timeline opcode range mismatch");
-            Assert(
-                VulkanCapsuleProtocol.VkCmdBlitImageScaled == 13U &&
-                VulkanCapsuleProtocol.VkCmdDrawLine == 14U &&
-                VulkanCapsuleProtocol.VkCmdPushScissor == 15U &&
-                VulkanCapsuleProtocol.VkCmdPopScissor == 16U,
-                "Phase 4B GPU command opcode range mismatch");
-            Assert(
-                VulkanCapsuleProtocol.VkFilterNearest == 0U &&
-                VulkanCapsuleProtocol.VkFilterBilinear == 1U,
-                "Phase 4B filter constant mismatch");
-            Assert(
-                VulkanCapsuleProtocol.VkOpQueryDisplayInfo == 13U &&
-                VulkanCapsuleProtocol.VkOpWaitVSync == 14U &&
-                VulkanCapsuleProtocol.CompOpQueryDisplayInfo == 20U,
-                "Phase 4D display/vsync opcode mismatch");
-            var dispReply = new RpcReply(
-                0,
-                VulkanCapsuleProtocol.PackU32Pair(2560U, 1440U),
-                VulkanCapsuleProtocol.PackU32Pair((2U << 16) | 2U, 120000U),
-                42UL,
-                987654UL);
-            BasaltDisplayInfo disp = BasaltDisplayInfo.FromRpcReply(dispReply);
-            Assert(
-                disp.Width == 2560U &&
-                disp.Height == 1440U &&
-                disp.DisplayCount == 2 &&
-                disp.UiScale == 2 &&
-                disp.RefreshMilliHz == 120000U &&
-                disp.VSyncSequence == 42UL &&
-                disp.LastPresentTsc == 987654UL,
-                "BasaltDisplayInfo unpacking mismatch");
-        }
-
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` packing and re-signing.</summary>
         private static void VerifySdkCliScaffoldAndPack()
         {
@@ -633,55 +445,14 @@ namespace Basalt.Kernel.Tests
             }
         }
 
-        /// <summary>Verifies Desktop GUI v1 protocol constants, packed metadata round-trips, and extended 64-byte `BasaltWindowInfo` decoding.</summary>
-        private static void VerifyDesktopV1WireContracts()
+        /// <summary>Verifies HID key/wheel encoding, deferred RPC reply sentinels, package directory opcodes, and UTC bootstrap contracts.</summary>
+        private static void VerifyInputAndPackageContracts()
         {
+            Assert(RpcReply.Deferred.IsDeferred && !RpcReply.Deferred.IsOk, "RpcReply.Deferred sentinel mismatch");
+            Assert(!new RpcReply(0, 0UL, 0UL, 0UL, 0UL).IsDeferred, "RpcOk reply must not be deferred");
             Assert(InputNetworkProtocol.ModSuper == 8U, "ModSuper bit mismatch");
             Assert(InputNetworkProtocol.KeyF1 == 0x10AU && InputNetworkProtocol.KeyF12 == 0x115U, "KeyF1..F12 mismatch");
             Assert(InputNetworkProtocol.KeySuper == 0x116U && InputNetworkProtocol.KeyAlt == 0x117U, "KeySuper/KeyAlt mismatch");
-            Assert(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 == 4U, "ShellOpVerifyDesktopV1 mismatch");
-            Assert(VulkanCapsuleProtocol.CompOpSetWindowState == 21U && VulkanCapsuleProtocol.CompOpSimulateDisplayTopology == 29U, "CompOp v1 range mismatch");
-
-            uint metaFlags = VulkanCapsuleProtocol.WindowMetaFlagAttention |
-                VulkanCapsuleProtocol.WindowMetaFlagAlwaysOnTop |
-                VulkanCapsuleProtocol.WindowMetaFlagMinimized |
-                VulkanCapsuleProtocol.WindowMetaFlagDisplaced;
-            uint packed = VulkanCapsuleProtocol.PackWindowMeta(
-                VulkanCapsuleProtocol.WindowStateSnapTopRight,
-                5U,
-                9U,
-                42U,
-                metaFlags);
-            Assert(VulkanCapsuleProtocol.UnpackWindowState(packed) == VulkanCapsuleProtocol.WindowStateSnapTopRight, "UnpackWindowState mismatch");
-            Assert(VulkanCapsuleProtocol.UnpackWindowWorkspace(packed) == 5U, "UnpackWindowWorkspace mismatch");
-            Assert(VulkanCapsuleProtocol.UnpackWindowPin(packed) == 9U, "UnpackWindowPin mismatch");
-            Assert(VulkanCapsuleProtocol.UnpackWindowParent(packed) == 42U, "UnpackWindowParent mismatch");
-            Assert(VulkanCapsuleProtocol.UnpackWindowMetaFlags(packed) == metaFlags, "UnpackWindowMetaFlags mismatch");
-
-            var info = new BasaltWindowInfo(
-                7U,
-                120U,
-                80U,
-                640U,
-                480U,
-                12U,
-                VulkanCapsuleProtocol.WindowFlagAlwaysOnTop | VulkanCapsuleProtocol.WindowFlagSharedTitleBar,
-                true,
-                0x000000004E49414DUL,
-                0UL,
-                packed,
-                77U,
-                0xCAFEBABEDEADBEEFUL);
-            Assert(info.WindowId == 7U && info.IsFocused, "BasaltWindowInfo identity mismatch");
-            Assert(info.WindowState == VulkanCapsuleProtocol.WindowStateSnapTopRight, "BasaltWindowInfo state mismatch");
-            Assert(info.WorkspaceId == 5U && info.PinNumber == 9U && info.ParentWindowId == 42U, "BasaltWindowInfo workspace/pin/parent mismatch");
-            Assert(info.NeedsAttention && info.IsAlwaysOnTop && info.IsMinimized && info.IsDisplaced, "BasaltWindowInfo meta flags mismatch");
-            Assert(info.MruSeq == 77U && info.AppGroupTag == 0xCAFEBABEDEADBEEFUL, "BasaltWindowInfo mru/group mismatch");
-        }
-
-        /// <summary>Verifies SDK-07 HID release/wheel encoding and SDK-08 capability, directory opcode, and UTC bootstrap contracts.</summary>
-        private static void VerifySdk07And08Contracts()
-        {
             Assert(InputNetworkProtocol.ModRelease == 0x8000U, "ModRelease bit mismatch");
             uint pressedKey = (InputNetworkProtocol.ModSuper << 16) | InputNetworkProtocol.KeySuper;
             uint releasedKey = ((InputNetworkProtocol.ModSuper | InputNetworkProtocol.ModRelease) << 16) | InputNetworkProtocol.KeySuper;
@@ -701,14 +472,6 @@ namespace Basalt.Kernel.Tests
             Assert(SipServiceProtocol.SysCtrlQueryUtcClock == 8UL, "SysCtrlQueryUtcClock mismatch");
             Assert(SipServiceProtocol.RpcErrBusy == -28, "RpcErrBusy mismatch");
             Assert(InputNetworkProtocol.ServiceTagSvcWifi == 0x494649572E435653UL, "ServiceTagSvcWifi mismatch");
-            Assert(VulkanCapsuleProtocol.CompOpSetPointerCapture == 30U && VulkanCapsuleProtocol.CompOpPingClient == 31U && VulkanCapsuleProtocol.CompOpSetBrightness == 32U, "CompOp session/recovery mismatch");
-            Assert(VulkanCapsuleProtocol.CompEventPointerRelative == 15U && VulkanCapsuleProtocol.CompEventCaptureChanged == 16U && VulkanCapsuleProtocol.CompEventPing == 17U, "CompEvent session/recovery mismatch");
-            var relEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventPointerRelative, unchecked((uint)-5), 12U, 1U, 0U, 123UL);
-            Assert(relEv.DeltaX == -5 && relEv.DeltaY == 12, "BasaltWindowEvent DeltaX/DeltaY mismatch");
-            var capEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventCaptureChanged, 1U, 0U, 0U, 0U, 124UL);
-            Assert(capEv.IsCaptured, "BasaltWindowEvent IsCaptured mismatch");
-            var pingEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventPing, 77U, 0U, 0U, 0U, 125UL);
-            Assert(pingEv.PingNonce == 77U, "BasaltWindowEvent PingNonce mismatch");
 
             UtcWallClock.AnchorFromBootstrap(1797860000UL, 1000UL, 2000000000UL, UtcWallClock.SourceUefiRtc);
             Assert(UtcWallClock.IsAnchored() && UtcWallClock.BootUtcSeconds == 1797860000UL && UtcWallClock.SourceFlags == UtcWallClock.SourceUefiRtc, "UtcWallClock.AnchorFromBootstrap mismatch");
@@ -718,8 +481,6 @@ namespace Basalt.Kernel.Tests
         private static void VerifyAuditRegressionContracts()
         {
             Assert(SipServiceProtocol.FsOpAbortWriteStream == 27U, "FsOpAbortWriteStream mismatch");
-            Assert(VulkanCapsuleProtocol.VkOpUnregisterCommandVmo == 15U, "VkOpUnregisterCommandVmo mismatch");
-            Assert(VulkanCapsuleProtocol.AttachFlagServerAlloc == 1U, "AttachFlagServerAlloc mismatch");
             Assert(KindAppStdio.OffBootUtcSec == 0x30UL && KindAppStdio.OffBootUtcTsc == 0x38UL &&
                 KindAppStdio.OffUtcFlags == 0x40UL && KindAppStdio.OffPlatformExt == 0x80UL, "KindAppStdio UTC/PlatformExt offsets mismatch");
 

@@ -4,16 +4,13 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import Basalt.Sip.Shell
 
-/// Ring-3 load-tier performance benchmark measuring real console commands, Supervisor/FS/NVMe/Compositor RPCs, 64 KB VMO streaming, and PicoHost ELF64 execution across idle, light, and heavy contention tiers.
+/// Ring-3 load-tier performance benchmark measuring real console commands, Supervisor/FS/NVMe RPCs, and 64 KB VMO streaming across idle, light, and heavy contention tiers.
 public shared class SystemPerfBenchRunner {
     /// Dedicated deterministic seed selecting the Ring-3 end-to-end performance benchmark mode inside SYSQUAL.EXE.
     public const PerfBenchSeed uint64 = 0x5045524600000001UL
 
     /// Dedicated SYSQUAL completion status sentinel indicating perf_r3 benchmark mode finished cleanly.
     public const PerfCompleteStatus uint64 = 0x50455246UL
-
-    /// Virtual mapping base for the 4 KB UI.COMP benchmark session ring.
-    private const CompRingBase uint64 = 0x0000008024000000UL
 
     /// Virtual mapping base for the 4 KB BLK.NVME benchmark session ring.
     private const NvmeRingBase uint64 = 0x0000008024010000UL
@@ -33,29 +30,14 @@ public shared class SystemPerfBenchRunner {
     /// Virtual mapping base for 64 KB filesystem and NVMe DMA staging VMO.
     private const IoBufBase uint64 = 0x0000008024100000UL
 
-    /// Virtual mapping base for the 40 KB (120x80) compositor benchmark swapchain surface.
-    private const SurfaceBase uint64 = 0x0000008024200000UL
-
-    /// Virtual mapping base for the 4 KB PicoHost control VMO during ELF64 execution timing.
-    private const PicoCtrlBase uint64 = 0x0000008024300000UL
-
-    /// Virtual mapping base for the 4 KB minimal ELF64 payload scratch page.
-    private const PicoElfScratchBase uint64 = 0x0000008024310000UL
-
     /// Number of warmup runs discarded before timed Ring-3 command and RPC samples.
     private const WarmupRuns uint64 = 4UL
 
     /// Number of timed samples collected for fast console commands and service RPCs.
     private const CmdSampleCount uint64 = 24UL
 
-    /// Number of timed samples collected for full PicoHost ELF64 spawn-exec-teardown cycles.
-    private const PicoSampleCount uint64 = 8UL
-
     /// Maximum concurrent background load tasks spawned in heavy load tier.
     private const MaxLoadTasks int32 = 4
-
-    /// Pre-allocated private section VMO scratch array for PicoHost sandbox launches.
-    private var _picoPrivVmos[]uint64 = [16]uint64{}
 
     /// Reusable ASCII line buffer for COM1 @EVENT emission over DirOpConsoleSerialIo.
     private var _lineBuf[]uint8 = [512]uint8{}
@@ -72,10 +54,8 @@ public shared class SystemPerfBenchRunner {
     /// Executes the full Ring-3 load-tier benchmark suite across idle (0), light (1), and heavy (2) load tiers and emits @EVENT stage=perf_r3 telemetry.
     /// @param ctx Active shell IPC context with SUP.DIR and FS.ROOT channels.
     /// @param tscHz Hardware-calibrated TSC frequency in Hz.
-    /// @param picoHostRoVmo Staged read-only PICOHOST.EXE VMO handle, or 0 if unavailable.
-    /// @param picoHostImgBytes Exact byte length of PICOHOST.EXE.
     /// @returns PerfCompleteStatus on pass, or a non-zero 0xDEAD7xxx diagnostic failure code.
-    public func ExecuteAndEmit(ctx ShellContext, tscHz uint64, picoHostRoVmo uint64, picoHostImgBytes uint64) uint64 {
+    public func ExecuteAndEmit(ctx ShellContext, tscHz uint64) uint64 {
         var samplesVmo uint64 = 0UL
         var loadSharedVmo uint64 = 0UL
         var loadCodeVmo uint64 = 0UL
@@ -113,63 +93,23 @@ public shared class SystemPerfBenchRunner {
             return 0xDEAD7301UL
         }
 
-        var compEp uint64 = 0UL
-        var compRingVmo uint64 = 0UL
-        let hasComp = ShellServiceConnector.ConnectService(
-            ctx.DirEp,
-            ctx.DirRingVaddr,
-            VulkanCapsuleProtocol.ServiceTagUiComp,
-            CompRingBase,
-            ctx.AllocReqId(),
-            out compEp,
-            out compRingVmo
-        )
-
         var nvmeEp uint64 = 0UL
         var nvmeRingVmo uint64 = 0UL
         var nvmeBufSlot uint64 = 0UL
         let hasNvme = ConnectAndRegisterNvme(ctx, ioBufVmo, out nvmeEp, out nvmeRingVmo, out nvmeBufSlot)
 
-        let hasPico = picoHostRoVmo != 0UL &&
-            picoHostImgBytes > 0UL &&
-            PicoProcessLauncher.PrepareSharedPicoHostTemplate(picoHostRoVmo, picoHostImgBytes)
-
-        let exec = CommandExecutor(ctx, 0UL, compEp, CompRingBase, tscHz, 0UL, 0UL)
+        let exec = CommandExecutor(ctx, 0UL, tscHz)
         exec.SeedDefaultVolumeIfEmpty()
         let parsed = ParsedCommandLine()
         let cmdTable = ConsoleTable()
-
-        var winId uint32 = 0U
-        var winSurfaceVmo uint64 = 0UL
-        if hasComp {
-            let _ = CreateBenchWindow(ctx, compEp, out winId, out winSurfaceVmo)
-        }
 
         var envLen int32 = 0
         BeginLine(ref envLen, "env", "pass")
         AppendDecField(ref envLen, "tsc_hz", tscHz)
         AppendDecField(
             ref envLen,
-            "has_comp",
-            if hasComp {
-                1UL
-            } else {
-                0UL
-            }
-        )
-        AppendDecField(
-            ref envLen,
             "has_nvme",
             if hasNvme {
-                1UL
-            } else {
-                0UL
-            }
-        )
-        AppendDecField(
-            ref envLen,
-            "has_pico",
-            if hasPico {
                 1UL
             } else {
                 0UL
@@ -205,7 +145,6 @@ public shared class SystemPerfBenchRunner {
                 tier,
                 tscHz
             ) &&
-                BenchCommand(ctx, exec, parsed, cmdTable, "cmd_task_list", "task list", tier, tscHz) &&
                 BenchCommand(ctx, exec, parsed, cmdTable, "cmd_device_list", "device list", tier, tscHz) &&
                 BenchCommand(ctx, exec, parsed, cmdTable, "cmd_volume_list", "volume list", tier, tscHz) &&
                 BenchCommand(ctx, exec, parsed, cmdTable, "cmd_file_list", "file list /system", tier, tscHz) &&
@@ -218,32 +157,15 @@ public shared class SystemPerfBenchRunner {
             if ok && hasNvme {
                 ok = BenchNvmeRead4kRpc(ctx, nvmeEp, nvmeBufSlot, tier, tscHz)
             }
-            if ok && hasComp && winId != 0U {
-                ok = BenchCompositorPresentRpc(ctx, compEp, winId, tier, tscHz)
-            }
-            if ok && hasPico {
-                ok = BenchPicoElfExec(ctx, tscHz, tier)
-            }
 
             StopBackgroundLoadTasks(bgCount)
             tier = tier + 1UL
         }
 
-        if hasComp && winId != 0U {
-            DestroyBenchWindow(ctx, compEp, winId, winSurfaceVmo)
-        }
-        if hasPico {
-            PicoProcessLauncher.ReleaseSharedPicoHostTemplate(picoHostRoVmo, picoHostImgBytes)
-        }
         if hasNvme {
             let _ = SipAbi.CapRevoke(nvmeEp, 0UL)
             let _ = SipAbi.VmoUnmap(0UL, nvmeRingVmo, NvmeRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(nvmeRingVmo, 1UL)
-        }
-        if hasComp {
-            let _ = SipAbi.CapRevoke(compEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, compRingVmo, CompRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(compRingVmo, 1UL)
         }
         SipHeap.Release(cmdTable)
         SipHeap.Release(parsed)
@@ -732,213 +654,6 @@ public shared class SystemPerfBenchRunner {
         return true
     }
 
-    /// Times UI.COMP + GPU.VK damage-tracked compositor window present round-trip latency.
-    /// @param ctx Active shell IPC context.
-    /// @param compEp Connected UI.COMP client endpoint.
-    /// @param winId Active benchmark window identifier.
-    /// @param tier Active load tier (0..2).
-    /// @param tscHz Calibrated TSC frequency in Hz.
-    /// @returns True on success.
-    private func BenchCompositorPresentRpc(
-        ctx ShellContext,
-        compEp uint64,
-        winId uint32,
-        tier uint64,
-        tscHz uint64
-    ) bool {
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        var i uint64 = 0UL
-        while i < (WarmupRuns + CmdSampleCount) {
-            SipAbi.WriteU32(SurfaceBase + ((i & 63UL) * 4UL), 0xFF38BDF8U ^ uint32(i))
-            SipAbi.MemoryFence()
-            let t0 = SipAbi.ReadTsc()
-            let st = SipServiceProtocol.CallSessionBlocking(
-                compEp,
-                CompRingBase,
-                VulkanCapsuleProtocol.CompOpPresentWindow,
-                VulkanCapsuleProtocol.PresentFlagSkipHash,
-                ctx.AllocReqId(),
-                uint64(winId),
-                0UL,
-                (16UL << 32) | 16UL,
-                0UL,
-                0UL,
-                0UL,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            let dt = SipAbi.ReadTsc() - t0
-            if st != SipServiceProtocol.RpcOk {
-                return false
-            }
-            if i >= WarmupRuns {
-                SipAbi.WriteU64(SamplesBase + ((i - WarmupRuns) * 8UL), dt)
-            }
-            i = i + 1UL
-        }
-        EmitLatencyEvent(ctx, "rpc_comp_present", tier, tscHz, CmdSampleCount)
-        return true
-    }
-
-    /// Times end-to-end PICOHOST.EXE launch, minimal ELF64 execution (16 reflected Linux getpid syscalls + exit_group), and sandbox teardown.
-    /// @param ctx Active shell IPC context.
-    /// @param tscHz Calibrated TSC frequency in Hz.
-    /// @param tier Active load tier (0..2).
-    /// @returns True on success.
-    private func BenchPicoElfExec(ctx ShellContext, tscHz uint64, tier uint64) bool {
-        var ctrlVmo uint64 = 0UL
-        var imgVmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out ctrlVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ctrlVmo,
-            PicoCtrlBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.VmoCreate(4096UL, out imgVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            imgVmo,
-            PicoElfScratchBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L {
-            if imgVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, imgVmo, PicoElfScratchBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(imgVmo, 1UL)
-            }
-            if ctrlVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, PicoCtrlBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
-            }
-            return false
-        }
-
-        WriteMinimalLinuxPerfElf64(PicoElfScratchBase)
-        SipAbi.MemoryFence()
-        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
-        var wIdx uint64 = 0UL
-        var ok = true
-        var i uint64 = 0UL
-        while i < (2UL + PicoSampleCount) && ok {
-            var grant uint64 = 0UL
-            if SipAbi.VmoGrant(imgVmo, roGrant, out grant) != 0L {
-                ok = false
-                break
-            }
-            PicoProcessLauncher.InitControlVmo(
-                PicoCtrlBase,
-                PicoLauncherProtocol.GuestKindLinuxElf64,
-                tscHz,
-                4096UL,
-                4U,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL
-            )
-            var t uint64 = 0UL
-            var th uint64 = 0UL
-            var ep uint64 = 0UL
-            var rg uint64 = 0UL
-            let t0 = SipAbi.ReadTsc()
-            let launched = PicoProcessLauncher.LaunchSharedPicoSandbox(
-                ctx,
-                0x73000000UL | (tier << 16) | i,
-                ctrlVmo,
-                grant,
-                _picoPrivVmos,
-                out t,
-                out th,
-                out ep,
-                out rg
-            )
-            if launched {
-                let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
-                SipAbi.MemoryFence()
-            } else {
-                let _ = SipAbi.CapRevoke(grant, 1UL)
-                ok = false
-            }
-            let st = SipAbi.ReadU64(PicoCtrlBase + PicoLauncherProtocol.OffStatus)
-            let ex = SipAbi.ReadU64(PicoCtrlBase + PicoLauncherProtocol.OffGuestExitCode)
-            PicoProcessLauncher.TeardownSandbox(t, th, ep, rg, _picoPrivVmos)
-            let dt = SipAbi.ReadTsc() - t0
-            if !launched || st != 2UL || ex != 0UL {
-                ok = false
-                break
-            }
-            if i >= 2UL {
-                SipAbi.WriteU64(SamplesBase + ((i - 2UL) * 8UL), dt)
-            }
-            i = i + 1UL
-        }
-
-        let _ = SipAbi.VmoUnmap(0UL, imgVmo, PicoElfScratchBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(imgVmo, 1UL)
-        let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, PicoCtrlBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
-        if !ok {
-            return false
-        }
-        EmitLatencyEvent(ctx, "pico_elf_exec", tier, tscHz, PicoSampleCount)
-        return true
-    }
-
-    /// Writes a minimal 4 KB x86_64 ET_EXEC ELF64 binary that performs 16 Linux getpid (39) syscalls and exits cleanly via exit_group (231).
-    /// @param dst Writable 4 KB scratch page base address.
-    private func WriteMinimalLinuxPerfElf64(dst uint64) void {
-        SipAbi.MemZero(dst, 4096UL)
-        SipAbi.WriteU32(dst + 0x00UL, 0x464C457Fu)
-        SipAbi.WriteU8(dst + 0x04UL, 2U)
-        SipAbi.WriteU8(dst + 0x05UL, 1U)
-        SipAbi.WriteU8(dst + 0x06UL, 1U)
-        SipAbi.WriteU16(dst + 0x10UL, 2U)
-        SipAbi.WriteU16(dst + 0x12UL, 62U)
-        SipAbi.WriteU32(dst + 0x14UL, 1U)
-        SipAbi.WriteU64(dst + 0x18UL, 0x0000000000400100UL)
-        SipAbi.WriteU64(dst + 0x20UL, 64UL)
-        SipAbi.WriteU16(dst + 0x34UL, 64U)
-        SipAbi.WriteU16(dst + 0x36UL, 56U)
-        SipAbi.WriteU16(dst + 0x38UL, 1U)
-        SipAbi.WriteU32(dst + 64UL + 0x00UL, 1U)
-        SipAbi.WriteU32(dst + 64UL + 0x04UL, 5U)
-        SipAbi.WriteU64(dst + 64UL + 0x08UL, 0UL)
-        SipAbi.WriteU64(dst + 64UL + 0x10UL, 0x0000000000400000UL)
-        SipAbi.WriteU64(dst + 64UL + 0x18UL, 0x0000000000400000UL)
-        SipAbi.WriteU64(dst + 64UL + 0x20UL, 4096UL)
-        SipAbi.WriteU64(dst + 64UL + 0x28UL, 4096UL)
-        SipAbi.WriteU64(dst + 64UL + 0x30UL, 4096UL)
-
-        let c = dst + 0x100UL
-        SipAbi.WriteU8(c + 0UL, 0xBBU)
-        SipAbi.WriteU32(c + 1UL, 16U)
-        SipAbi.WriteU8(c + 5UL, 0xB8U)
-        SipAbi.WriteU32(c + 6UL, 39U)
-        SipAbi.WriteU8(c + 10UL, 0x0FU)
-        SipAbi.WriteU8(c + 11UL, 0x05U)
-        SipAbi.WriteU8(c + 12UL, 0xFFU)
-        SipAbi.WriteU8(c + 13UL, 0xCBU)
-        SipAbi.WriteU8(c + 14UL, 0x75U)
-        SipAbi.WriteU8(c + 15UL, 0xF5U)
-        SipAbi.WriteU8(c + 16UL, 0x31U)
-        SipAbi.WriteU8(c + 17UL, 0xFFU)
-        SipAbi.WriteU8(c + 18UL, 0xB8U)
-        SipAbi.WriteU32(c + 19UL, 231U)
-        SipAbi.WriteU8(c + 23UL, 0x0FU)
-        SipAbi.WriteU8(c + 24UL, 0x05U)
-    }
-
     /// Creates a 4 KB executable code VMO containing the x86_64 CPU/syscall background contention worker loop.
     /// @param outCodeVmo Receives the executable code VMO handle.
     /// @returns True on success.
@@ -1188,99 +903,6 @@ public shared class SystemPerfBenchRunner {
         }
         outSlot = r0
         return true
-    }
-
-    /// Creates one 120x80 compositor benchmark window backed by a 40 KB swapchain VMO.
-    /// @param ctx Active shell IPC context.
-    /// @param compEp Connected UI.COMP client endpoint.
-    /// @param outWinId Receives the created window identifier.
-    /// @param outSurfVmo Receives the mapped swapchain surface VMO handle.
-    /// @returns True on success.
-    private func CreateBenchWindow(ctx ShellContext, compEp uint64, out outWinId uint32, out outSurfVmo uint64) bool {
-        outWinId = 0U
-        outSurfVmo = 0UL
-        var vmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        var grant uint64 = 0UL
-        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(40960UL, out vmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            vmo,
-            SurfaceBase,
-            0UL,
-            40960UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.VmoGrant(vmo, roGrant, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(compEp, grant) {
-            if vmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, vmo, SurfaceBase, 0UL, 40960UL)
-                let _ = SipAbi.CapRevoke(vmo, 1UL)
-            }
-            return false
-        }
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let st = SipServiceProtocol.CallSessionBlocking(
-            compEp,
-            CompRingBase,
-            VulkanCapsuleProtocol.CompOpCreateWindow,
-            0U,
-            ctx.AllocReqId(),
-            (80UL << 32) | 120UL,
-            (40UL << 32) | 40UL,
-            (40960UL << 32) | 480UL,
-            0UL,
-            0x46524550UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, vmo, SurfaceBase, 0UL, 40960UL)
-            let _ = SipAbi.CapRevoke(vmo, 1UL)
-            return false
-        }
-        outWinId = uint32(r0)
-        outSurfVmo = vmo
-        return true
-    }
-
-    /// Destroys the compositor benchmark window and unmaps its swapchain surface VMO.
-    /// @param ctx Active shell IPC context.
-    /// @param compEp Connected UI.COMP client endpoint.
-    /// @param winId Window identifier to destroy.
-    /// @param surfVmo Swapchain surface VMO handle.
-    private func DestroyBenchWindow(ctx ShellContext, compEp uint64, winId uint32, surfVmo uint64) void {
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let _ = SipServiceProtocol.CallSessionBlocking(
-            compEp,
-            CompRingBase,
-            VulkanCapsuleProtocol.CompOpDestroyWindow,
-            0U,
-            ctx.AllocReqId(),
-            uint64(winId),
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if surfVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, surfVmo, SurfaceBase, 0UL, 40960UL)
-            let _ = SipAbi.CapRevoke(surfVmo, 1UL)
-        }
     }
 
     /// Sorts <paramref name="count"/> cycle samples at SamplesBase and emits an `@EVENT stage=perf_r3` line over COM1.

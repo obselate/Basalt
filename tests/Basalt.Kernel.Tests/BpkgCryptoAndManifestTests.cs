@@ -14,9 +14,8 @@ namespace Basalt.Kernel.Tests
             VerifyEd448Rfc8032KatAndTamperRejections();
             VerifyTier1RootAnchorMatchesRing3Pin();
             VerifySignedBpkgDeterminismAndStructure();
-            VerifySurfaceSamTier1BundleDeterminism();
-            VerifyIwlwifiTier1BundleDeterminism();
-            VerifyDesktopBundleAndSurfacePro9Requires();
+            VerifyOfficialServiceTier1BundleDeterminism();
+            VerifyMultiComponentBundleAndRequiresDeterminism();
             Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-87 + RFC 8032 Ed448 KAT + .bpkg builder) ok");
         }
 
@@ -172,8 +171,8 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt64(a1, 24) == BpkgBundleBuilder.HeaderBytes, "Header dirOff must equal 96");
         }
 
-        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.surface-sam` driver package manifest and hybrid signature record.</summary>
-        private static void VerifySurfaceSamTier1BundleDeterminism()
+        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.official-svc` fixture package manifest and hybrid signature record.</summary>
+        private static void VerifyOfficialServiceTier1BundleDeterminism()
         {
             byte[] x64Stub = new byte[512];
             x64Stub[0] = (byte)'M';
@@ -185,13 +184,15 @@ namespace Basalt.Kernel.Tests
             arm64Stub[1] = (byte)'Z';
             arm64Stub[0x40] = (byte)'P';
             arm64Stub[0x41] = (byte)'E';
+            byte[] asset = Encoding.ASCII.GetBytes("Basalt-KV-Asset-v1\n");
             byte[] man = Encoding.UTF8.GetBytes(
-                "{\"id\":\"basalt.surface-sam\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"entry_arm64\":\"bin/arm64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"]}");
+                "{\"id\":\"basalt.official-svc\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.OFF\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}");
 
             byte[] b1 = BpkgBundleBuilder.BuildSignedBundle(
                 [
-                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64Stub, 1),
-                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("assets/kv-asset.txt", asset, 0),
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Stub, 1),
+                    new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Stub, 1),
                     new BpkgFileEntry("manifest.json", man, 0)
                 ],
                 BpkgBundleBuilder.TierOfficialRelease,
@@ -206,8 +207,9 @@ namespace Basalt.Kernel.Tests
             byte[] b2 = BpkgBundleBuilder.BuildSignedBundle(
                 [
                     new BpkgFileEntry("manifest.json", man, 0),
-                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64Stub, 1),
-                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64Stub, 1)
+                    new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("assets/kv-asset.txt", asset, 0),
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Stub, 1)
                 ],
                 BpkgBundleBuilder.TierOfficialRelease,
                 1800000100UL,
@@ -218,81 +220,9 @@ namespace Basalt.Kernel.Tests
                 BpkgBundleBuilder.Tier1RootMlSeed,
                 string.Empty);
 
-            Assert(b1.AsSpan().SequenceEqual(b2), "basalt.surface-sam Tier-1 .bpkg must be deterministic across entry permutations");
-            Assert(BitConverter.ToUInt64(b1, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.surface-sam missing BSLTBPKG header magic");
-            Assert(BitConverter.ToUInt32(b1, 12) == 4U, "basalt.surface-sam expected 4 archive entries (x64, arm64, manifest, signature.sig)");
-
-            int sigOffset = -1;
-            for (int i = 0; i < 4; i++)
-            {
-                int dirOff = (int)BpkgBundleBuilder.HeaderBytes + (i * 128);
-                ushort flags = BitConverter.ToUInt16(b1, dirOff + 0x32);
-                if ((flags & 2U) != 0U)
-                {
-                    sigOffset = (int)BitConverter.ToUInt64(b1, dirOff);
-                    break;
-                }
-            }
-            Assert(sigOffset > 0 && sigOffset + BpkgBundleBuilder.SignatureFileBytes <= b1.Length, "basalt.surface-sam missing signature.sig payload");
-            Assert(BitConverter.ToUInt64(b1, sigOffset) == BpkgBundleBuilder.SignatureMagic, "basalt.surface-sam signature.sig magic mismatch");
-            Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.surface-sam expected TierOfficialRelease");
-            Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.surface-sam timestamp mismatch");
-            Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.surface-sam Tier-1 delegation expiry mismatch");
-        }
-
-        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.iwlwifi` driver package manifest, TLV asset, and hybrid signature record.</summary>
-        private static void VerifyIwlwifiTier1BundleDeterminism()
-        {
-            byte[] x64Stub = new byte[512];
-            x64Stub[0] = (byte)'M';
-            x64Stub[1] = (byte)'Z';
-            x64Stub[0x40] = (byte)'P';
-            x64Stub[0x41] = (byte)'E';
-            byte[] arm64Stub = new byte[512];
-            arm64Stub[0] = (byte)'M';
-            arm64Stub[1] = (byte)'Z';
-            arm64Stub[0x40] = (byte)'P';
-            arm64Stub[0x41] = (byte)'E';
-            byte[] tlvAsset = BpkgBundleBuilder.BuildIwlwifiManifestTlv();
-            byte[] man = Encoding.UTF8.GetBytes(
-                "{\"id\":\"basalt.iwlwifi\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.WIFI\",\"auto_start\":true,\"entry_x64\":\"bin/x64/IWLWIFI.EXE\",\"entry_arm64\":\"bin/arm64/IWLWIFI.EXE\",\"capabilities\":[\"pci.network\",\"storage.app\"]}");
-
-            byte[] b1 = BpkgBundleBuilder.BuildSignedBundle(
-                [
-                    new BpkgFileEntry("assets/fw-manifest.tlv", tlvAsset, 0),
-                    new BpkgFileEntry("bin/x64/IWLWIFI.EXE", x64Stub, 1),
-                    new BpkgFileEntry("bin/arm64/IWLWIFI.EXE", arm64Stub, 1),
-                    new BpkgFileEntry("manifest.json", man, 0)
-                ],
-                BpkgBundleBuilder.TierOfficialRelease,
-                1800000100UL,
-                1900000000UL,
-                BpkgBundleBuilder.Tier1RelEdSeed,
-                BpkgBundleBuilder.Tier1RelMlSeed,
-                BpkgBundleBuilder.Tier1RootEdSeed,
-                BpkgBundleBuilder.Tier1RootMlSeed,
-                string.Empty);
-
-            byte[] b2 = BpkgBundleBuilder.BuildSignedBundle(
-                [
-                    new BpkgFileEntry("manifest.json", man, 0),
-                    new BpkgFileEntry("bin/arm64/IWLWIFI.EXE", arm64Stub, 1),
-                    new BpkgFileEntry("assets/fw-manifest.tlv", tlvAsset, 0),
-                    new BpkgFileEntry("bin/x64/IWLWIFI.EXE", x64Stub, 1)
-                ],
-                BpkgBundleBuilder.TierOfficialRelease,
-                1800000100UL,
-                1900000000UL,
-                BpkgBundleBuilder.Tier1RelEdSeed,
-                BpkgBundleBuilder.Tier1RelMlSeed,
-                BpkgBundleBuilder.Tier1RootEdSeed,
-                BpkgBundleBuilder.Tier1RootMlSeed,
-                string.Empty);
-
-            Assert(b1.AsSpan().SequenceEqual(b2), "basalt.iwlwifi Tier-1 .bpkg must be deterministic across entry permutations");
-            Assert(BitConverter.ToUInt64(b1, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.iwlwifi missing BSLTBPKG header magic");
-            Assert(BitConverter.ToUInt32(b1, 12) == 5U, "basalt.iwlwifi expected 5 archive entries (tlv, x64, arm64, manifest, signature.sig)");
-            Assert(tlvAsset.Length == 100 && BitConverter.ToUInt32(tlvAsset, 4) == 0x0A4C5749U, "basalt.iwlwifi TLV manifest header invalid");
+            Assert(b1.AsSpan().SequenceEqual(b2), "basalt.official-svc Tier-1 .bpkg must be deterministic across entry permutations");
+            Assert(BitConverter.ToUInt64(b1, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.official-svc missing BSLTBPKG header magic");
+            Assert(BitConverter.ToUInt32(b1, 12) == 5U, "basalt.official-svc expected 5 archive entries (asset, x64, arm64, manifest, signature.sig)");
 
             int sigOffset = -1;
             for (int i = 0; i < 5; i++)
@@ -305,15 +235,15 @@ namespace Basalt.Kernel.Tests
                     break;
                 }
             }
-            Assert(sigOffset > 0 && sigOffset + BpkgBundleBuilder.SignatureFileBytes <= b1.Length, "basalt.iwlwifi missing signature.sig payload");
-            Assert(BitConverter.ToUInt64(b1, sigOffset) == BpkgBundleBuilder.SignatureMagic, "basalt.iwlwifi signature.sig magic mismatch");
-            Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.iwlwifi expected TierOfficialRelease");
-            Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.iwlwifi timestamp mismatch");
-            Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.iwlwifi Tier-1 delegation expiry mismatch");
+            Assert(sigOffset > 0 && sigOffset + BpkgBundleBuilder.SignatureFileBytes <= b1.Length, "basalt.official-svc missing signature.sig payload");
+            Assert(BitConverter.ToUInt64(b1, sigOffset) == BpkgBundleBuilder.SignatureMagic, "basalt.official-svc signature.sig magic mismatch");
+            Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.official-svc expected TierOfficialRelease");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.official-svc timestamp mismatch");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.official-svc Tier-1 delegation expiry mismatch");
         }
 
-        /// <summary>Verifies deterministic Tier-1 signing for multi-component `basalt.desktop` bundles and `basalt.surface-pro9` declaring `requires`.</summary>
-        private static void VerifyDesktopBundleAndSurfacePro9Requires()
+        /// <summary>Verifies deterministic signing for multi-component `acme.bundle` and dependent `acme.dep` declaring `requires`.</summary>
+        private static void VerifyMultiComponentBundleAndRequiresDeterminism()
         {
             byte[] stubExe = new byte[512];
             stubExe[0] = (byte)'M';
@@ -321,65 +251,60 @@ namespace Basalt.Kernel.Tests
             stubExe[0x40] = (byte)'P';
             stubExe[0x41] = (byte)'E';
 
-            byte[] desktopMan = Encoding.UTF8.GetBytes(
-                "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
+            byte[] bundleMan = Encoding.UTF8.GetBytes(
+                "{\"id\":\"acme.bundle\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
                 "\"components\":[" +
-                "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
-                "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
-                "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                "{\"kind\":\"service\",\"service_tag\":\"SVC.B1\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}," +
+                "{\"kind\":\"service\",\"service_tag\":\"SVC.B2\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"pci.display\",\"sys.shell\"]}" +
                 "]}");
 
             byte[] d1 = BpkgBundleBuilder.BuildSignedBundle(
                 [
-                    new BpkgFileEntry("bin/x64/GPUDRV.EXE", stubExe, 1),
-                    new BpkgFileEntry("bin/x64/COMP.EXE", stubExe, 1),
-                    new BpkgFileEntry("bin/x64/SHELL.EXE", stubExe, 1),
-                    new BpkgFileEntry("manifest.json", desktopMan, 0)
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", stubExe, 1),
+                    new BpkgFileEntry("manifest.json", bundleMan, 0)
                 ],
-                BpkgBundleBuilder.TierOfficialRelease,
-                1800000100UL,
-                1900000000UL,
-                BpkgBundleBuilder.Tier1RelEdSeed,
-                BpkgBundleBuilder.Tier1RelMlSeed,
-                BpkgBundleBuilder.Tier1RootEdSeed,
-                BpkgBundleBuilder.Tier1RootMlSeed,
+                BpkgBundleBuilder.TierPublisher,
+                1800000106UL,
+                0UL,
+                BpkgBundleBuilder.AcmeKeyAEdSeed,
+                BpkgBundleBuilder.AcmeKeyAMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
                 string.Empty);
 
             byte[] d2 = BpkgBundleBuilder.BuildSignedBundle(
                 [
-                    new BpkgFileEntry("manifest.json", desktopMan, 0),
-                    new BpkgFileEntry("bin/x64/SHELL.EXE", stubExe, 1),
-                    new BpkgFileEntry("bin/x64/COMP.EXE", stubExe, 1),
-                    new BpkgFileEntry("bin/x64/GPUDRV.EXE", stubExe, 1)
+                    new BpkgFileEntry("manifest.json", bundleMan, 0),
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", stubExe, 1)
                 ],
-                BpkgBundleBuilder.TierOfficialRelease,
-                1800000100UL,
-                1900000000UL,
-                BpkgBundleBuilder.Tier1RelEdSeed,
-                BpkgBundleBuilder.Tier1RelMlSeed,
-                BpkgBundleBuilder.Tier1RootEdSeed,
-                BpkgBundleBuilder.Tier1RootMlSeed,
+                BpkgBundleBuilder.TierPublisher,
+                1800000106UL,
+                0UL,
+                BpkgBundleBuilder.AcmeKeyAEdSeed,
+                BpkgBundleBuilder.AcmeKeyAMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
                 string.Empty);
 
-            Assert(d1.AsSpan().SequenceEqual(d2), "basalt.desktop multi-component bundle must be deterministic");
-            Assert(BitConverter.ToUInt32(d1, 12) == 5U, "basalt.desktop expected 5 entries (3 binaries + manifest + signature)");
+            Assert(d1.AsSpan().SequenceEqual(d2), "acme.bundle multi-component bundle must be deterministic");
+            Assert(BitConverter.ToUInt32(d1, 12) == 3U, "acme.bundle expected 3 entries (binary + manifest + signature)");
 
-            byte[] sp9Man = Encoding.UTF8.GetBytes(
-                "{\"id\":\"basalt.surface-pro9\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"],\"requires\":[\"basalt.iwlwifi\"]}");
-            byte[] sp9 = BpkgBundleBuilder.BuildSignedBundle(
+            byte[] depMan = Encoding.UTF8.GetBytes(
+                "{\"id\":\"acme.dep\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.DEP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"],\"requires\":[\"acme.bundle\"]}");
+            byte[] dep = BpkgBundleBuilder.BuildSignedBundle(
                 [
-                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", stubExe, 1),
-                    new BpkgFileEntry("manifest.json", sp9Man, 0)
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", stubExe, 1),
+                    new BpkgFileEntry("manifest.json", depMan, 0)
                 ],
-                BpkgBundleBuilder.TierOfficialRelease,
-                1800000100UL,
-                1900000000UL,
-                BpkgBundleBuilder.Tier1RelEdSeed,
-                BpkgBundleBuilder.Tier1RelMlSeed,
-                BpkgBundleBuilder.Tier1RootEdSeed,
-                BpkgBundleBuilder.Tier1RootMlSeed,
+                BpkgBundleBuilder.TierPublisher,
+                1800000107UL,
+                0UL,
+                BpkgBundleBuilder.AcmeKeyAEdSeed,
+                BpkgBundleBuilder.AcmeKeyAMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
                 string.Empty);
-            Assert(BitConverter.ToUInt64(sp9, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.surface-pro9 archive magic mismatch");
+            Assert(BitConverter.ToUInt64(dep, 0) == BpkgBundleBuilder.ArchiveMagic, "acme.dep archive magic mismatch");
         }
 
         /// <summary>Asserts <paramref name="condition"/> and throws on failure.</summary>

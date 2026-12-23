@@ -552,7 +552,7 @@ public shared class PkgCommandHandler {
             if exec.ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out fLen, out lOff, out lLen) &&
                 ino != 0U &&
                 k == 2U {
-                if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out bpkgVmo, out bpkgBytes) || bpkgVmo == 0UL {
+                if !FsRootClient.FsReadRoVmo(exec.Ctx, ino, out bpkgVmo, out bpkgBytes) || bpkgVmo == 0UL {
                     result.SetError("Failed to open package archive VMO from FS.ROOT")
                     return
                 }
@@ -718,9 +718,7 @@ public shared class PkgCommandHandler {
         }
         var roVmo uint64 = 0UL
         var bLen uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out bLen) ||
-            roVmo == 0UL ||
-            bLen > MaxHttpsBpkgBytes {
+        if !FsRootClient.FsReadRoVmo(exec.Ctx, ino, out roVmo, out bLen) || roVmo == 0UL || bLen > MaxHttpsBpkgBytes {
             if roVmo != 0UL {
                 let _ = SipAbi.CapRevoke(roVmo, 1UL)
             }
@@ -817,7 +815,7 @@ public shared class PkgCommandHandler {
         }
         var exeVmo uint64 = 0UL
         var exeBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, exeIno, out exeVmo, out exeBytes) || exeVmo == 0UL {
+        if !FsRootClient.FsReadRoVmo(exec.Ctx, exeIno, out exeVmo, out exeBytes) || exeVmo == 0UL {
             result.SetError("Failed to open source executable VMO")
             return
         }
@@ -1235,7 +1233,7 @@ public shared class PkgCommandHandler {
         }
         var roVmo uint64 = 0UL
         var fBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
+        if !FsRootClient.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
             if roVmo != 0UL {
                 let _ = SipAbi.CapRevoke(roVmo, 1UL)
             }
@@ -1437,9 +1435,7 @@ public shared class PkgCommandHandler {
             var roVmo uint64 = 0UL
             var fBytes uint64 = 0UL
             var valid = false
-            if PicoProcessLauncher.FsReadRoVmo(exec.Ctx, txIno, out roVmo, out fBytes) &&
-                roVmo != 0UL &&
-                fBytes == 32UL {
+            if FsRootClient.FsReadRoVmo(exec.Ctx, txIno, out roVmo, out fBytes) && roVmo != 0UL && fBytes == 32UL {
                 var mapped uint64 = 0UL
                 if SipAbi.VmoMap(0UL, roVmo, PkgScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
                     let txBytes = [24]uint8{}
@@ -1720,9 +1716,7 @@ public shared class PkgCommandHandler {
             b > 65536UL {
             return false
         }
-        return PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out outVmo, out outBytes) &&
-            outVmo != 0UL &&
-            outBytes > 0UL
+        return FsRootClient.FsReadRoVmo(exec.Ctx, ino, out outVmo, out outBytes) && outVmo != 0UL && outBytes > 0UL
     }
 
     /// Splits a tab-separated catalog TSV line into up to 6 field offset/length pairs.
@@ -2145,9 +2139,7 @@ public shared class PkgCommandHandler {
         }
         var roVmo uint64 = 0UL
         var fileBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fileBytes) ||
-            roVmo == 0UL ||
-            fileBytes == 0UL {
+        if !FsRootClient.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fileBytes) || roVmo == 0UL || fileBytes == 0UL {
             if roVmo != 0UL {
                 let _ = SipAbi.CapRevoke(roVmo, 1UL)
             }

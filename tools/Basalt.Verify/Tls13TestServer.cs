@@ -41,11 +41,23 @@ namespace Basalt.Verify
         /// <summary>Trusted Ed25519 Root CA 32-byte private seed derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
         private static readonly byte[] TrustedRootSeed = SHA512.HashData(Encoding.ASCII.GetBytes("Basalt-Root-CA-Ed25519-v1"))[..32];
 
-        /// <summary>Trusted Ed25519 Root CA 32-byte public key matching InputNetworkProtocol.DefaultRootCaPub0..3.</summary>
+        /// <summary>Trusted Ed25519 Root CA 32-byte public key matching the verification runner test root constants.</summary>
         internal static readonly byte[] TrustedRootPub = Ed25519PublicFromSeed(TrustedRootSeed);
 
         /// <summary>Self-signed DER X.509v3 Root CA certificate for <see cref="TrustedRootSeed"/> used strictly by test harnesses.</summary>
         internal static readonly byte[] TrustedRootCertDer = BuildX509Ed25519RootCaCert(TrustedRootSeed, TrustedRootPub, "Basalt Root CA");
+
+        /// <summary>Optional path override served for `/v1/ota-x64.bpkg` during live release upgrade checks.</summary>
+        internal static string? OtaX64OverridePath { get; set; }
+
+        /// <summary>Optional path override served for `/v1/ota-arm64.bpkg` during live release upgrade checks.</summary>
+        internal static string? OtaArm64OverridePath { get; set; }
+
+        /// <summary>Optional path override served for `/v1/ota-old-x64.bpkg` during live release downgrade checks.</summary>
+        internal static string? OtaOldX64OverridePath { get; set; }
+
+        /// <summary>Optional path override served for `/v1/ota-old-arm64.bpkg` during live release downgrade checks.</summary>
+        internal static string? OtaOldArm64OverridePath { get; set; }
 
         /// <summary>Rogue untrusted Ed25519 CA 32-byte seed for port 8443 rejection verification.</summary>
         private static readonly byte[] RogueRootSeed = SHA512.HashData(Encoding.ASCII.GetBytes("Basalt-Rogue-CA-Ed25519-v1"))[..32];
@@ -498,16 +510,29 @@ namespace Basalt.Verify
                 }
             }
             else if (reqPath == "/v1/catalog.bpkg" || reqPath == "/v1/catalog-rollback.bpkg" ||
-                reqPath == "/v1/ota-x64.bpkg" || reqPath == "/v1/ota-arm64.bpkg" || reqPath == "/v1/ota-tampered.bpkg")
+                reqPath == "/v1/ota-x64.bpkg" || reqPath == "/v1/ota-arm64.bpkg" || reqPath == "/v1/ota-tampered.bpkg" ||
+                reqPath == "/v1/ota-old-x64.bpkg" || reqPath == "/v1/ota-old-arm64.bpkg")
             {
                 string leafName = reqPath switch
                 {
                     "/v1/catalog.bpkg" => "catalog.bpkg",
                     "/v1/catalog-rollback.bpkg" => "catalog-rollback.bpkg",
                     "/v1/ota-arm64.bpkg" => "basalt-base-ota-arm64.bpkg",
+                    "/v1/ota-old-x64.bpkg" => "basalt-base-ota-old-x64.bpkg",
+                    "/v1/ota-old-arm64.bpkg" => "basalt-base-ota-old-arm64.bpkg",
                     _ => "basalt-base-ota-x64.bpkg"
                 };
-                string bundlePath = Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "pkgs", "bundles", leafName);
+                string? overridePath = reqPath switch
+                {
+                    "/v1/ota-x64.bpkg" => OtaX64OverridePath,
+                    "/v1/ota-arm64.bpkg" => OtaArm64OverridePath,
+                    "/v1/ota-old-x64.bpkg" => OtaOldX64OverridePath,
+                    "/v1/ota-old-arm64.bpkg" => OtaOldArm64OverridePath,
+                    _ => null
+                };
+                string bundlePath = !string.IsNullOrEmpty(overridePath)
+                    ? overridePath
+                    : Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "pkgs", "bundles", leafName);
                 if (File.Exists(bundlePath))
                 {
                     byte[] body = File.ReadAllBytes(bundlePath);

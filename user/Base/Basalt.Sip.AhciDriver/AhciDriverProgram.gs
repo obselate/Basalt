@@ -498,9 +498,26 @@ public shared class AhciDriverProgram {
                 return SipServiceProtocol.RpcErrDenied
             }
             outR0 = totalSectors
-            outR1 = 512UL | (uint64(provGuard.ForeignCount) << 32)
+            outR1 = 512UL |
+            (uint64(provGuard.ForeignCount & 0xFFFF) << 32) |
+            (uint64(provGuard.LayoutState & 0xFFU) << 48)
             outR2 = visibleBlocks
             outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpAuthorizeErase {
+            if !isAdmin ||
+                readOnlyCompat ||
+                visibleBlocks > 0UL ||
+                provGuard.LayoutState == SipServiceProtocol.DiskLayoutUnreadable {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if arg0 != SipServiceProtocol.EraseDiskConfirmMagic || arg1 != totalSectors {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            provGuard.AuthorizeErase()
+            outR0 = 1UL
             return SipServiceProtocol.RpcOk
         }
 
@@ -518,7 +535,6 @@ public shared class AhciDriverProgram {
                 hbaIrq,
                 tscHz,
                 totalSectors,
-                serialWord,
                 provGuard,
                 out newBase,
                 out newVis,

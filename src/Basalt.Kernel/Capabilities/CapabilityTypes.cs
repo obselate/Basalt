@@ -218,7 +218,7 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Suspends the task and preserves its trap frame for inspection on fault.</summary>
         FreezeOnFault = 1 << 0,
 
-        /// <summary>Marks the task as a Ring-3 Pico-process container for Stage 4 compatibility workloads.</summary>
+        /// <summary>Marks the task as a Ring-3 Pico-process container for foreign-ABI compatibility workloads.</summary>
         PicoProcess = 1 << 1,
 
         /// <summary>Atomically moves the Arg2 channel endpoint into slot 0 of the new child task and returns the child handle in R8.</summary>

@@ -43,23 +43,26 @@ namespace Basalt.Verify
             VerifyOneReleaseMediaPair(
                 Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso"),
                 Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img"),
+                Path.Combine(repoRoot, "artifacts", "pkgs", "bundles", "basalt-base-ota-x64.bpkg"),
                 isArm64: false);
             VerifyOneReleaseMediaPair(
                 Path.Combine(repoRoot, "artifacts", "basalt-arm64-base.iso"),
                 Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img"),
+                Path.Combine(repoRoot, "artifacts", "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"),
                 isArm64: true);
         }
 
-        /// <summary>Validates one architecture's shippable ISO9660 image and FAT32 ESP contents and logs candidate SHA-256 digests.</summary>
+        /// <summary>Validates one architecture's shippable ISO9660 image, embedded FAT32 ESP inventory, PE32+ machine headers, OTA bundle existence, and logs candidate SHA-256 digests.</summary>
         /// <param name="isoPath">Path to the generated Base OS ISO image.</param>
         /// <param name="espPath">Path to the generated Base OS FAT32 ESP image.</param>
+        /// <param name="otaBpkgPath">Path to the generated Tier-1 Base OS OTA `.bpkg` bundle.</param>
         /// <param name="isArm64">True for ARM64 (`BOOTAA64.EFI`), false for x64 (`BOOTX64.EFI`).</param>
-        private static void VerifyOneReleaseMediaPair(string isoPath, string espPath, bool isArm64)
+        private static void VerifyOneReleaseMediaPair(string isoPath, string espPath, string otaBpkgPath, bool isArm64)
         {
             string arch = isArm64 ? "arm64" : "x64";
-            if (!File.Exists(isoPath) || !File.Exists(espPath))
+            if (!File.Exists(isoPath) || !File.Exists(espPath) || !File.Exists(otaBpkgPath))
             {
-                throw new InvalidOperationException($"Missing shippable {arch} release media: iso={File.Exists(isoPath)} esp={File.Exists(espPath)}");
+                throw new InvalidOperationException($"Missing shippable {arch} release media: iso={File.Exists(isoPath)} esp={File.Exists(espPath)} ota={File.Exists(otaBpkgPath)}");
             }
             using (var isoFs = new FileStream(isoPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
@@ -81,14 +84,23 @@ namespace Basalt.Verify
                 }
             }
 
-            string cfgVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(espPath, 2048UL, "EFI/BASALT/BOOT.CFG");
-            if (string.IsNullOrEmpty(cfgVer))
+            DualBootInstallerDiskHelper.VerifyBaseEspInventoryAndMachines(espPath, 2048UL, isArm64, $"{arch}-esp");
+            if (!DualBootInstallerDiskHelper.TryFindEspStartLba(isoPath, out ulong isoEspLba))
             {
-                throw new InvalidOperationException($"Shippable {arch} ESP BOOT.CFG missing signed version metadata");
+                throw new InvalidOperationException($"Shippable {arch} hybrid ISO missing GPT EFI System Partition");
+            }
+            DualBootInstallerDiskHelper.VerifyBaseEspInventoryAndMachines(isoPath, isoEspLba, isArm64, $"{arch}-iso");
+
+            string cfgVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(espPath, 2048UL, "EFI/BASALT/BOOT.CFG");
+            string isoVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(isoPath, isoEspLba, "EFI/BASALT/BOOT.CFG");
+            if (string.IsNullOrEmpty(cfgVer) || !string.Equals(cfgVer, isoVer, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Shippable {arch} BOOT.CFG version missing or mismatched (esp='{cfgVer}', iso='{isoVer}')");
             }
             string isoSha = ProcessRunner.ComputeSha256(isoPath);
             string espSha = ProcessRunner.ComputeSha256(espPath);
-            Console.WriteLine($"[VERIFY] Release media {arch} ok (version={cfgVer}, iso_sha256={isoSha}, esp_sha256={espSha})");
+            string otaSha = ProcessRunner.ComputeSha256(otaBpkgPath);
+            Console.WriteLine($"[VERIFY] Release media {arch} ok (version={cfgVer}, iso_sha256={isoSha}, esp_sha256={espSha}, ota_sha256={otaSha})");
         }
 
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
@@ -112,80 +124,38 @@ namespace Basalt.Verify
             string hash1 = ProcessRunner.ComputeSha256(bootEfi);
             string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
             string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
-            string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
+            string picoTrapExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOTRAP.EXE");
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string ahciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "AHCI.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
             string consoleExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CONSOLE.EXE");
-            string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
             string sysQualExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SYSQUAL.EXE");
-            string gpuDrvExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GPUDRV.EXE");
-            string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string abiClientCur = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.current.EXE");
-            string diagnosticsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "DIAG.EXE");
             string kernChkExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "KERNCHK.EXE");
             string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string kvStoreX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE");
-            string surfSamX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "SURFSAM.EXE");
-            string iwlwifiX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "IWLWIFI.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
-            string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
-            string appPeBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPPE.EXE");
-            string appRustBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPRUST.ELF");
-            string appCElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCELF.ELF");
-            string appCWinBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCWIN.EXE");
-            string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
-            string qoiconvBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "QOICONV.ELF");
-            string brotliBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "BROTLI.ELF");
-            string ldBasaltBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LDBASALT.SO");
-            string libCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LIBCPP.SO");
-            string appCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCPP.ELF");
-            string mathCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "MATHCP.DLL");
-            string engineCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ENGINECP.DLL");
-            string addonCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ADDONCP.DLL");
-            string appDx12Bin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPDX12.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
-            string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
+            string picoTrapHash1 = ProcessRunner.ComputeSha256(picoTrapExe);
             string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
             string ahciHash1 = ProcessRunner.ComputeSha256(ahciExe);
             string fsHash1 = ProcessRunner.ComputeSha256(fsExe);
             string consoleHash1 = ProcessRunner.ComputeSha256(consoleExe);
-            string shellHash1 = ProcessRunner.ComputeSha256(shellExe);
             string sysQualHash1 = ProcessRunner.ComputeSha256(sysQualExe);
-            string gpuHash1 = ProcessRunner.ComputeSha256(gpuDrvExe);
-            string compHash1 = ProcessRunner.ComputeSha256(compExe);
             string fuzzHash1 = ProcessRunner.ComputeSha256(abiFuzzExe);
             string chaosHash1 = ProcessRunner.ComputeSha256(chaosExe);
             string abiClientHash1 = ProcessRunner.ComputeSha256(abiClientCur);
-            string diagHash1 = ProcessRunner.ComputeSha256(diagnosticsExe);
             string kernChkHash1 = ProcessRunner.ComputeSha256(kernChkExe);
             string xhciHash1 = ProcessRunner.ComputeSha256(xhciExe);
             string netHash1 = ProcessRunner.ComputeSha256(netExe);
             string kvX64Hash1 = ProcessRunner.ComputeSha256(kvStoreX64Exe);
-            string surfSamX64Hash1 = ProcessRunner.ComputeSha256(surfSamX64Exe);
-            string iwlwifiX64Hash1 = ProcessRunner.ComputeSha256(iwlwifiX64Exe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
-            string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
-            string appPeHash1 = ProcessRunner.ComputeSha256(appPeBin);
-            string appRustHash1 = ProcessRunner.ComputeSha256(appRustBin);
-            string appCElfHash1 = ProcessRunner.ComputeSha256(appCElfBin);
-            string appCWinHash1 = ProcessRunner.ComputeSha256(appCWinBin);
-            string sceneDllHash1 = ProcessRunner.ComputeSha256(sceneDllBin);
-            string qoiconvHash1 = ProcessRunner.ComputeSha256(qoiconvBin);
-            string brotliHash1 = ProcessRunner.ComputeSha256(brotliBin);
-            string ldBasaltHash1 = ProcessRunner.ComputeSha256(ldBasaltBin);
-            string libCppHash1 = ProcessRunner.ComputeSha256(libCppBin);
-            string appCppHash1 = ProcessRunner.ComputeSha256(appCppBin);
-            string mathCpHash1 = ProcessRunner.ComputeSha256(mathCpBin);
-            string engineCpHash1 = ProcessRunner.ComputeSha256(engineCpBin);
-            string addonCpHash1 = ProcessRunner.ComputeSha256(addonCpBin);
-            string appDx12Hash1 = ProcessRunner.ComputeSha256(appDx12Bin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -195,80 +165,38 @@ namespace Basalt.Verify
             string hash2 = ProcessRunner.ComputeSha256(reproEfi);
             string supRepro = Path.Combine(repoRoot, "artifacts", "obj", "SUPERVISOR.repro.EXE");
             string benchRepro = Path.Combine(repoRoot, "artifacts", "obj", "RINGBENCH.repro.EXE");
-            string picoRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOHOST.repro.EXE");
+            string picoTrapRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOTRAP.repro.EXE");
             string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
             string ahciRepro = Path.Combine(repoRoot, "artifacts", "obj", "AHCI.repro.EXE");
             string fsRepro = Path.Combine(repoRoot, "artifacts", "obj", "FS.repro.EXE");
             string consoleRepro = Path.Combine(repoRoot, "artifacts", "obj", "CONSOLE.repro.EXE");
-            string shellRepro = Path.Combine(repoRoot, "artifacts", "obj", "SHELL.repro.EXE");
             string sysQualRepro = Path.Combine(repoRoot, "artifacts", "obj", "SYSQUAL.repro.EXE");
-            string gpuRepro = Path.Combine(repoRoot, "artifacts", "obj", "GPUDRV.repro.EXE");
-            string compRepro = Path.Combine(repoRoot, "artifacts", "obj", "COMP.repro.EXE");
             string fuzzRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABIFUZZ.repro.EXE");
             string chaosRepro = Path.Combine(repoRoot, "artifacts", "obj", "CHAOS.repro.EXE");
             string abiClientRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.repro.EXE");
-            string diagRepro = Path.Combine(repoRoot, "artifacts", "obj", "DIAG.repro.EXE");
             string kernChkRepro = Path.Combine(repoRoot, "artifacts", "obj", "KERNCHK.repro.EXE");
             string xhciRepro = Path.Combine(repoRoot, "artifacts", "obj", "XHCI.repro.EXE");
             string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
             string kvX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "KVSTORE.repro.EXE");
-            string surfSamX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "SURFSAM.repro.EXE");
-            string iwlwifiX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "IWLWIFI.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
-            string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
-            string appPeRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPPE.repro.EXE");
-            string appRustRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPRUST.repro.ELF");
-            string appCElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCELF.repro.ELF");
-            string appCWinRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCWIN.repro.EXE");
-            string sceneDllRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "SCENEDLL.DLL");
-            string qoiconvRepro = Path.Combine(repoRoot, "artifacts", "obj", "QOICONV.repro.ELF");
-            string brotliRepro = Path.Combine(repoRoot, "artifacts", "obj", "BROTLI.repro.ELF");
-            string ldBasaltRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "LDBASALT.SO");
-            string libCppRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "LIBCPP.SO");
-            string appCppRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCPP.repro.ELF");
-            string mathCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "MATHCP.DLL");
-            string engineCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "ENGINECP.DLL");
-            string addonCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "ADDONCP.DLL");
-            string appDx12Repro = Path.Combine(repoRoot, "artifacts", "obj", "APPDX12.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
-            string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
+            string picoTrapHash2 = ProcessRunner.ComputeSha256(picoTrapRepro);
             string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
             string ahciHash2 = ProcessRunner.ComputeSha256(ahciRepro);
             string fsHash2 = ProcessRunner.ComputeSha256(fsRepro);
             string consoleHash2 = ProcessRunner.ComputeSha256(consoleRepro);
-            string shellHash2 = ProcessRunner.ComputeSha256(shellRepro);
             string sysQualHash2 = ProcessRunner.ComputeSha256(sysQualRepro);
-            string gpuHash2 = ProcessRunner.ComputeSha256(gpuRepro);
-            string compHash2 = ProcessRunner.ComputeSha256(compRepro);
             string fuzzHash2 = ProcessRunner.ComputeSha256(fuzzRepro);
             string chaosHash2 = ProcessRunner.ComputeSha256(chaosRepro);
             string abiClientHash2 = ProcessRunner.ComputeSha256(abiClientRepro);
-            string diagHash2 = ProcessRunner.ComputeSha256(diagRepro);
             string kernChkHash2 = ProcessRunner.ComputeSha256(kernChkRepro);
             string xhciHash2 = ProcessRunner.ComputeSha256(xhciRepro);
             string netHash2 = ProcessRunner.ComputeSha256(netRepro);
             string kvX64Hash2 = ProcessRunner.ComputeSha256(kvX64Repro);
-            string surfSamX64Hash2 = ProcessRunner.ComputeSha256(surfSamX64Repro);
-            string iwlwifiX64Hash2 = ProcessRunner.ComputeSha256(iwlwifiX64Repro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
-            string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
-            string appPeHash2 = ProcessRunner.ComputeSha256(appPeRepro);
-            string appRustHash2 = ProcessRunner.ComputeSha256(appRustRepro);
-            string appCElfHash2 = ProcessRunner.ComputeSha256(appCElfRepro);
-            string appCWinHash2 = ProcessRunner.ComputeSha256(appCWinRepro);
-            string sceneDllHash2 = ProcessRunner.ComputeSha256(sceneDllRepro);
-            string qoiconvHash2 = ProcessRunner.ComputeSha256(qoiconvRepro);
-            string brotliHash2 = ProcessRunner.ComputeSha256(brotliRepro);
-            string ldBasaltHash2 = ProcessRunner.ComputeSha256(ldBasaltRepro);
-            string libCppHash2 = ProcessRunner.ComputeSha256(libCppRepro);
-            string appCppHash2 = ProcessRunner.ComputeSha256(appCppRepro);
-            string mathCpHash2 = ProcessRunner.ComputeSha256(mathCpRepro);
-            string engineCpHash2 = ProcessRunner.ComputeSha256(engineCpRepro);
-            string addonCpHash2 = ProcessRunner.ComputeSha256(addonCpRepro);
-            string appDx12Hash2 = ProcessRunner.ComputeSha256(appDx12Repro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -282,9 +210,9 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro RINGBENCH.EXE mismatch: {benchHash1} != {benchHash2}");
             }
-            if (!string.Equals(picoHash1, picoHash2, StringComparison.Ordinal))
+            if (!string.Equals(picoTrapHash1, picoTrapHash2, StringComparison.Ordinal))
             {
-                throw new InvalidOperationException($"Reproducible /Brepro PICOHOST.EXE mismatch: {picoHash1} != {picoHash2}");
+                throw new InvalidOperationException($"Reproducible /Brepro PICOTRAP.EXE mismatch: {picoTrapHash1} != {picoTrapHash2}");
             }
             if (!string.Equals(nvmeHash1, nvmeHash2, StringComparison.Ordinal))
             {
@@ -298,18 +226,6 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro FS.EXE mismatch: {fsHash1} != {fsHash2}");
             }
-            if (!string.Equals(shellHash1, shellHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro SHELL.EXE mismatch: {shellHash1} != {shellHash2}");
-            }
-            if (!string.Equals(gpuHash1, gpuHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro GPUDRV.EXE mismatch: {gpuHash1} != {gpuHash2}");
-            }
-            if (!string.Equals(compHash1, compHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro COMP.EXE mismatch: {compHash1} != {compHash2}");
-            }
             if (!string.Equals(fuzzHash1, fuzzHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ABIFUZZ.EXE mismatch: {fuzzHash1} != {fuzzHash2}");
@@ -321,10 +237,6 @@ namespace Basalt.Verify
             if (!string.Equals(abiClientHash1, abiClientHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ABICLIENT.EXE mismatch: {abiClientHash1} != {abiClientHash2}");
-            }
-            if (!string.Equals(diagHash1, diagHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro DIAG.EXE mismatch: {diagHash1} != {diagHash2}");
             }
             if (!string.Equals(kernChkHash1, kernChkHash2, StringComparison.Ordinal))
             {
@@ -342,14 +254,6 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro x64 KVSTORE.EXE mismatch: {kvX64Hash1} != {kvX64Hash2}");
             }
-            if (!string.Equals(surfSamX64Hash1, surfSamX64Hash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro x64 SURFSAM.EXE mismatch: {surfSamX64Hash1} != {surfSamX64Hash2}");
-            }
-            if (!string.Equals(iwlwifiX64Hash1, iwlwifiX64Hash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro x64 IWLWIFI.EXE mismatch: {iwlwifiX64Hash1} != {iwlwifiX64Hash2}");
-            }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible GUESTELF.ELF mismatch: {elfHash1} != {elfHash2}");
@@ -357,66 +261,6 @@ namespace Basalt.Verify
             if (!string.Equals(peHash1, peHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
-            }
-            if (!string.Equals(appElfHash1, appElfHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible APPELF.ELF mismatch: {appElfHash1} != {appElfHash2}");
-            }
-            if (!string.Equals(appPeHash1, appPeHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro APPPE.EXE mismatch: {appPeHash1} != {appPeHash2}");
-            }
-            if (!string.Equals(appRustHash1, appRustHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible APPRUST.ELF mismatch: {appRustHash1} != {appRustHash2}");
-            }
-            if (!string.Equals(appCElfHash1, appCElfHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible APPCELF.ELF mismatch: {appCElfHash1} != {appCElfHash2}");
-            }
-            if (!string.Equals(appCWinHash1, appCWinHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro APPCWIN.EXE mismatch: {appCWinHash1} != {appCWinHash2}");
-            }
-            if (!string.Equals(sceneDllHash1, sceneDllHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro SCENEDLL.DLL mismatch: {sceneDllHash1} != {sceneDllHash2}");
-            }
-            if (!string.Equals(qoiconvHash1, qoiconvHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible QOICONV.ELF mismatch: {qoiconvHash1} != {qoiconvHash2}");
-            }
-            if (!string.Equals(brotliHash1, brotliHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible BROTLI.ELF mismatch: {brotliHash1} != {brotliHash2}");
-            }
-            if (!string.Equals(ldBasaltHash1, ldBasaltHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible LDBASALT.SO mismatch: {ldBasaltHash1} != {ldBasaltHash2}");
-            }
-            if (!string.Equals(libCppHash1, libCppHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible LIBCPP.SO mismatch: {libCppHash1} != {libCppHash2}");
-            }
-            if (!string.Equals(appCppHash1, appCppHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible APPCPP.ELF mismatch: {appCppHash1} != {appCppHash2}");
-            }
-            if (!string.Equals(mathCpHash1, mathCpHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro MATHCP.DLL mismatch: {mathCpHash1} != {mathCpHash2}");
-            }
-            if (!string.Equals(engineCpHash1, engineCpHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro ENGINECP.DLL mismatch: {engineCpHash1} != {engineCpHash2}");
-            }
-            if (!string.Equals(addonCpHash1, addonCpHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro ADDONCP.DLL mismatch: {addonCpHash1} != {addonCpHash2}");
-            }
-            if (!string.Equals(appDx12Hash1, appDx12Hash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro APPDX12.EXE mismatch: {appDx12Hash1} != {appDx12Hash2}");
             }
             if (!string.Equals(consoleHash1, consoleHash2, StringComparison.Ordinal))
             {
@@ -449,8 +293,6 @@ namespace Basalt.Verify
             }
 
             string arm64KvHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"));
-            string arm64SurfSamHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"));
-            string arm64IwlwifiHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"));
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
                 "--no-incremental",
@@ -459,19 +301,9 @@ namespace Basalt.Verify
 
             string arm64BootHash2 = ProcessRunner.ComputeSha256(arm64ReproEfi);
             string arm64KvHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE"));
-            string arm64SurfSamHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "SURFSAM.repro.EXE"));
-            string arm64IwlwifiHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "IWLWIFI.repro.EXE"));
             if (!string.Equals(arm64KvHash1, arm64KvHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ARM64 KVSTORE.EXE mismatch: {arm64KvHash1} != {arm64KvHash2}");
-            }
-            if (!string.Equals(arm64SurfSamHash1, arm64SurfSamHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro ARM64 SURFSAM.EXE mismatch: {arm64SurfSamHash1} != {arm64SurfSamHash2}");
-            }
-            if (!string.Equals(arm64IwlwifiHash1, arm64IwlwifiHash2, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"Reproducible /Brepro ARM64 IWLWIFI.EXE mismatch: {arm64IwlwifiHash1} != {arm64IwlwifiHash2}");
             }
             if (!string.Equals(arm64BootHash1, arm64BootHash2, StringComparison.Ordinal))
             {
@@ -492,7 +324,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("ARM64 Shippable Base OS BOOTAA64.EFI does not match deterministic verification kernel digest");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (x64={hash1.Substring(0, 12)} arm64={arm64BootHash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} ahci={ahciHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (x64={hash1.Substring(0, 12)} arm64={arm64BootHash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} picotrap={picoTrapHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} ahci={ahciHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
             return hash1;
         }
 
@@ -660,7 +492,7 @@ namespace Basalt.Verify
                 int regNum = int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
                 if (kind == 'y' || kind == 'z' || regNum > 5)
                 {
-                    throw new InvalidOperationException($"[SCHED-03] Forbidden Ring-0 vector register %{kind}mm{regNum} emitted in Basalt.Kernel.obj");
+                    throw new InvalidOperationException($"Forbidden Ring-0 vector register %{kind}mm{regNum} emitted in Basalt.Kernel.obj");
                 }
                 xmm0To5Count++;
             }
@@ -702,7 +534,7 @@ namespace Basalt.Verify
             }
             if (fastRoot == null)
             {
-                throw new InvalidOperationException("[SCHED-03] Missing BasaltSyscallFastDispatch symbol in Basalt.Kernel.obj");
+                throw new InvalidOperationException("Missing BasaltSyscallFastDispatch symbol in Basalt.Kernel.obj");
             }
 
             var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -724,7 +556,7 @@ namespace Basalt.Verify
                     Match vm = VectorRegRx.Match(l);
                     if (vm.Success)
                     {
-                        throw new InvalidOperationException($"[SCHED-03] Forbidden vector register {vm.Value} emitted in fast-path symbol {sym} reachable from BasaltSyscallFastDispatch");
+                        throw new InvalidOperationException($"Forbidden vector register {vm.Value} emitted in fast-path symbol {sym} reachable from BasaltSyscallFastDispatch");
                     }
                     Match rm = CoffRelocTargetRx.Match(l);
                     if (rm.Success)
@@ -804,7 +636,7 @@ namespace Basalt.Verify
             }
             if (fastRoot == null)
             {
-                throw new InvalidOperationException("[SCHED-03] Missing BasaltSyscallFastDispatch symbol in ARM64 Basalt.Kernel.obj");
+                throw new InvalidOperationException("Missing BasaltSyscallFastDispatch symbol in ARM64 Basalt.Kernel.obj");
             }
 
             var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -830,7 +662,7 @@ namespace Basalt.Verify
                         Match vm = Arm64VectorRegRx.Match(insnPart);
                         if (vm.Success)
                         {
-                            throw new InvalidOperationException($"[SCHED-03] Forbidden ARM64 FP/SIMD operand '{vm.Value.Trim()}' emitted in fast-path symbol {sym}: {l.Trim()}");
+                            throw new InvalidOperationException($"Forbidden ARM64 FP/SIMD operand '{vm.Value.Trim()}' emitted in fast-path symbol {sym}: {l.Trim()}");
                         }
                     }
                     Match rm = Arm64RelocTargetRx.Match(l);

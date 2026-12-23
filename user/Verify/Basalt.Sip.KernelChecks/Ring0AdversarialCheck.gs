@@ -35,7 +35,7 @@ public shared class Ring0AdversarialCheck {
     /// Worker role constant for the WaitSetWait WaitAny/WaitAll reader thread.
     private const WorkerWaitReader uint64 = 4UL
 
-    /// Executes all live Phase A Ring-0 adversarial attack suites with deterministic seed and zero-leak KernelAudit checks.
+    /// Executes all live Ring-0 adversarial attack suites with deterministic seed and zero-leak KernelAudit checks.
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
     /// @param seed Deterministic 64-bit run seed.
     /// @returns True when every Ring-0 attack was safely contained with zero leaks and zero violations.

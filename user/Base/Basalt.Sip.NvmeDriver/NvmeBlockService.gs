@@ -283,6 +283,10 @@ public shared class NvmeBlockService {
         }
         nextCid = nextCid + 1U
         let nsBlocks = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 0x00UL)
+        let flbas = uint64(SipAbi.ReadU8(NvmeDriverProgram.DataVaddr + 26UL) & 0x0FU)
+        let lbaf = SipAbi.ReadU32(NvmeDriverProgram.DataVaddr + 128UL + (flbas * 4UL))
+        let lbads = (lbaf >> 16) & 0xFFU
+        let sectorSizeOk = lbads == 9U
 
         let ioCqCdw11 = if sharedIrq {
             0x00000003U
@@ -369,12 +373,12 @@ public shared class NvmeBlockService {
         var partitionBaseLba uint64 = 0UL
         var visibleBlocks uint64 = nsBlocks
         let provGuard = DiskProvisionGuard()
+        provGuard.SectorSizeOk = sectorSizeOk
         let inspectedSafe = InspectNamespaceWriteSafety(
             barVirt,
             dstrdBytes,
             ioIrq,
             nsBlocks,
-            serialWord,
             provGuard,
             ref nextCid,
             ref ioSqTail,
@@ -894,9 +898,26 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrDenied
             }
             outR0 = nsBlocks
-            outR1 = 512UL | (uint64(provGuard.ForeignCount) << 32)
+            outR1 = 512UL |
+            (uint64(provGuard.ForeignCount & 0xFFFF) << 32) |
+            (uint64(provGuard.LayoutState & 0xFFU) << 48)
             outR2 = visibleBlocks
             outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpAuthorizeErase {
+            if !isAdmin ||
+                readOnlyCompat ||
+                visibleBlocks > 0UL ||
+                provGuard.LayoutState == SipServiceProtocol.DiskLayoutUnreadable {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if arg0 != SipServiceProtocol.EraseDiskConfirmMagic || arg1 != nsBlocks {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            provGuard.AuthorizeErase()
+            outR0 = 1UL
             return SipServiceProtocol.RpcOk
         }
 
@@ -911,7 +932,6 @@ public shared class NvmeBlockService {
                 dstrdBytes,
                 ioIrq,
                 nsBlocks,
-                serialWord,
                 provGuard,
                 ref nextCid,
                 ref ioSqTail,
@@ -1337,7 +1357,6 @@ public shared class NvmeBlockService {
     /// @param dstrdBytes NVMe doorbell stride in bytes.
     /// @param ioIrq Bound I/O interrupt event handle.
     /// @param nsBlocks Total 512-byte sectors reported by Namespace 1.
-    /// @param serialWord First 8 bytes of the NVMe controller serial number.
     /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param nextCid Running NVMe command identifier.
     /// @param ioSqTail Running I/O SQ1 tail index.
@@ -1352,7 +1371,6 @@ public shared class NvmeBlockService {
         dstrdBytes uint64,
         ioIrq uint64,
         nsBlocks uint64,
-        serialWord uint64,
         provGuard DiskProvisionGuard,
         ref nextCid uint32,
         ref ioSqTail uint32,
@@ -1364,12 +1382,22 @@ public shared class NvmeBlockService {
     ) bool {
         provGuard.BeginScan()
         outBaseLba = 0UL
-        outVisibleBlocks = nsBlocks
-        if serialWord == SipServiceProtocol.QemuNvmeSerialMagic {
-            provGuard.LockForeignIntervals()
-            return true
-        }
-        if nsBlocks < 64UL {
+        outVisibleBlocks = 0UL
+        if !provGuard.SectorSizeOk || nsBlocks < 68UL {
+            let _ = provGuard.ClassifyLayout(
+                provGuard.SectorSizeOk,
+                false,
+                nsBlocks,
+                false,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
             provGuard.LockForeignIntervals()
             return false
         }
@@ -1385,20 +1413,70 @@ public shared class NvmeBlockService {
             ref ioPhase,
             ref ioIrqs
         ) {
+            let _ = provGuard.ClassifyLayout(
+                true,
+                false,
+                nsBlocks,
+                false,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
             provGuard.LockForeignIntervals()
             return false
         }
         if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            let _ = provGuard.ClassifyLayout(
+                true,
+                true,
+                nsBlocks,
+                true,
+                false,
+                false,
+                false,
+                false,
+                0UL,
+                false,
+                false,
+                false
+            )
+            outBaseLba = 0UL
+            outVisibleBlocks = nsBlocks
             provGuard.LockForeignIntervals()
             return true
         }
 
-        let isGpt = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 512UL) == SipServiceProtocol.GptHeaderMagic
-        let partEntryLba = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 512UL + 72UL)
-        let numPartEntries = uint64(SipAbi.ReadU32(NvmeDriverProgram.DataVaddr + 512UL + 80UL))
-        let partEntrySize = uint64(SipAbi.ReadU32(NvmeDriverProgram.DataVaddr + 512UL + 84UL))
+        var block0NonZero uint64 = 0UL
+        var zOff uint64 = 0UL
+        while zOff < 4096UL {
+            block0NonZero = block0NonZero | SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + zOff)
+            zOff = zOff + 8UL
+        }
 
-        if ReadInspect8Sectors(
+        var hasMbrSig = false
+        var hasEe = false
+        provGuard.InspectMbr(NvmeDriverProgram.DataVaddr, out hasMbrSig, out hasEe)
+        let hasPrimaryGptSig = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 512UL) == SipServiceProtocol.GptHeaderMagic
+        var altLba uint64 = 0UL
+        var firstUsable uint64 = 0UL
+        var lastUsable uint64 = 0UL
+        var expectedEntCrc uint32 = 0U
+        let primaryHdrOk = provGuard.VerifyPrimaryGptHeader(
+            NvmeDriverProgram.DataVaddr + 512UL,
+            nsBlocks,
+            out altLba,
+            out firstUsable,
+            out lastUsable,
+            out expectedEntCrc
+        )
+
+        if block0NonZero == 0UL &&
+            ReadInspect8Sectors(
             barVirt,
             dstrdBytes,
             ioIrq,
@@ -1410,53 +1488,161 @@ public shared class NvmeBlockService {
             ref ioIrqs
         ) {
             if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+                let _ = provGuard.ClassifyLayout(
+                    true,
+                    true,
+                    nsBlocks,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0UL,
+                    false,
+                    false,
+                    false
+                )
+                outBaseLba = 0UL
+                outVisibleBlocks = nsBlocks
                 provGuard.LockForeignIntervals()
                 return true
             }
         }
 
-        if !isGpt || partEntryLba < 2UL || partEntrySize != 128UL || numPartEntries == 0UL || numPartEntries > 128UL {
-            provGuard.LockForeignIntervals()
-            return false
+        var readOk = true
+        var primaryGptValid = false
+        var trailing33Zero = false
+        if primaryHdrOk {
+            var entCrc = provGuard.Crc32Init()
+            var entriesInRange = true
+            var chunk uint64 = 0UL
+            while chunk < 4UL {
+                let curLba = 2UL + (chunk * 8UL)
+                if !ReadInspect8Sectors(
+                    barVirt,
+                    dstrdBytes,
+                    ioIrq,
+                    curLba,
+                    ref nextCid,
+                    ref ioSqTail,
+                    ref ioCqHead,
+                    ref ioPhase,
+                    ref ioIrqs
+                ) {
+                    readOk = false
+                    break
+                }
+                entCrc = provGuard.Crc32Update(entCrc, NvmeDriverProgram.DataVaddr, 4096UL)
+                var slot uint64 = 0UL
+                while slot < 32UL {
+                    let ent = NvmeDriverProgram.DataVaddr + (slot * 128UL)
+                    let typeLow = SipAbi.ReadU64(ent + 0UL)
+                    let typeHigh = SipAbi.ReadU64(ent + 8UL)
+                    let firstLba = SipAbi.ReadU64(ent + 32UL)
+                    let lastLba = SipAbi.ReadU64(ent + 40UL)
+                    if typeLow != 0UL || typeHigh != 0UL {
+                        if firstLba < firstUsable || lastLba < firstLba || lastLba > lastUsable {
+                            entriesInRange = false
+                        }
+                    }
+                    provGuard.RecordPartitionEntry(typeLow, typeHigh, firstLba, lastLba, nsBlocks)
+                    slot = slot + 1UL
+                }
+                chunk = chunk + 1UL
+            }
+            if readOk && entriesInRange && provGuard.Crc32Finish(entCrc) == expectedEntCrc {
+                primaryGptValid = true
+                if altLba != (nsBlocks - 1UL) {
+                    trailing33Zero = CheckRangeAllZeroNvme(
+                        barVirt,
+                        dstrdBytes,
+                        ioIrq,
+                        nsBlocks - 33UL,
+                        33UL,
+                        ref nextCid,
+                        ref ioSqTail,
+                        ref ioCqHead,
+                        ref ioPhase,
+                        ref ioIrqs,
+                        out readOk
+                    )
+                }
+            }
         }
 
-        var checked uint64 = 0UL
-        var chunk uint64 = 0UL
-        while checked < numPartEntries {
-            let curLba = partEntryLba + (chunk * 8UL)
-            if curLba + 8UL > nsBlocks {
-                break
-            }
+        var hasBackupGptSig = false
+        var headAndTailZero = false
+        if readOk && !hasMbrSig && !hasEe && !hasPrimaryGptSig {
             if !ReadInspect8Sectors(
                 barVirt,
                 dstrdBytes,
                 ioIrq,
-                curLba,
+                nsBlocks - 8UL,
                 ref nextCid,
                 ref ioSqTail,
                 ref ioCqHead,
                 ref ioPhase,
                 ref ioIrqs
             ) {
-                provGuard.LockForeignIntervals()
-                return false
+                readOk = false
+            } else {
+                hasBackupGptSig = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + (7UL * 512UL)) ==
+                SipServiceProtocol.GptHeaderMagic
+                if !hasBackupGptSig && block0NonZero == 0UL {
+                    let scanSec = if nsBlocks < 2048UL {
+                        nsBlocks
+                    } else {
+                        2048UL
+                    }
+                    let headZero = CheckRangeAllZeroNvme(
+                        barVirt,
+                        dstrdBytes,
+                        ioIrq,
+                        8UL,
+                        scanSec - 8UL,
+                        ref nextCid,
+                        ref ioSqTail,
+                        ref ioCqHead,
+                        ref ioPhase,
+                        ref ioIrqs,
+                        out readOk
+                    )
+                    if readOk && headZero {
+                        headAndTailZero = CheckRangeAllZeroNvme(
+                            barVirt,
+                            dstrdBytes,
+                            ioIrq,
+                            nsBlocks - scanSec,
+                            scanSec,
+                            ref nextCid,
+                            ref ioSqTail,
+                            ref ioCqHead,
+                            ref ioPhase,
+                            ref ioIrqs,
+                            out readOk
+                        )
+                    }
+                }
             }
-            var slot uint64 = 0UL
-            while slot < 32UL && checked < numPartEntries {
-                let ent = NvmeDriverProgram.DataVaddr + (slot * 128UL)
-                let typeLow = SipAbi.ReadU64(ent + 0UL)
-                let typeHigh = SipAbi.ReadU64(ent + 8UL)
-                let firstLba = SipAbi.ReadU64(ent + 32UL)
-                let lastLba = SipAbi.ReadU64(ent + 40UL)
-                provGuard.RecordPartitionEntry(typeLow, typeHigh, firstLba, lastLba, nsBlocks)
-                slot = slot + 1UL
-                checked = checked + 1UL
-            }
-            chunk = chunk + 1UL
         }
 
+        let state = provGuard.ClassifyLayout(
+            true,
+            readOk,
+            nsBlocks,
+            false,
+            hasMbrSig,
+            hasEe,
+            hasPrimaryGptSig,
+            primaryGptValid,
+            altLba,
+            trailing33Zero,
+            hasBackupGptSig,
+            headAndTailZero
+        )
         provGuard.LockForeignIntervals()
-        if provGuard.BasaltFirst >= 34UL &&
+        if state == SipServiceProtocol.DiskLayoutGpt &&
+            provGuard.BasaltFirst >= 34UL &&
             provGuard.BasaltLast >= provGuard.BasaltFirst &&
             provGuard.BasaltLast < nsBlocks &&
             (provGuard.BasaltLast - provGuard.BasaltFirst + 1UL) >= 32768UL {
@@ -1467,6 +1653,78 @@ public shared class NvmeBlockService {
         outBaseLba = 0UL
         outVisibleBlocks = 0UL
         return false
+    }
+
+    /// Scans <paramref name="sectorCount"/> 512-byte sectors starting at <paramref name="startLba"/> read-only and returns true only if every byte is zero.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param ioIrq Bound I/O interrupt event handle.
+    /// @param startLba Starting physical 512-byte LBA.
+    /// @param sectorCount Number of 512-byte sectors to check.
+    /// @param nextCid Running NVMe command identifier.
+    /// @param ioSqTail Running I/O SQ1 tail index.
+    /// @param ioCqHead Running I/O CQ1 head index.
+    /// @param ioPhase Expected I/O CQ1 phase bit.
+    /// @param ioIrqs Cumulative I/O interrupt count.
+    /// @param outReadOk Receives false if any read failed.
+    /// @returns True when all reads succeeded and every byte in the range was zero.
+    private func CheckRangeAllZeroNvme(
+        barVirt uint64,
+        dstrdBytes uint64,
+        ioIrq uint64,
+        startLba uint64,
+        sectorCount uint64,
+        ref nextCid uint32,
+        ref ioSqTail uint32,
+        ref ioCqHead uint32,
+        ref ioPhase uint32,
+        ref ioIrqs uint64,
+        out outReadOk bool
+    ) bool {
+        outReadOk = true
+        var rem = sectorCount
+        var curLba = startLba
+        while rem > 0UL {
+            let chunk = if rem >= 8UL {
+                8UL
+            } else {
+                rem
+            }
+            let readBase = if chunk == 8UL {
+                curLba
+            } else {
+                curLba + chunk - 8UL
+            }
+            let byteSkip = if chunk == 8UL {
+                0UL
+            } else {
+                (8UL - chunk) * 512UL
+            }
+            if !ReadInspect8Sectors(
+                barVirt,
+                dstrdBytes,
+                ioIrq,
+                readBase,
+                ref nextCid,
+                ref ioSqTail,
+                ref ioCqHead,
+                ref ioPhase,
+                ref ioIrqs
+            ) {
+                outReadOk = false
+                return false
+            }
+            var off = byteSkip
+            while off < 4096UL {
+                if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + off) != 0UL {
+                    return false
+                }
+                off = off + 8UL
+            }
+            curLba = curLba + chunk
+            rem = rem - chunk
+        }
+        return true
     }
 
     /// Reads 8 contiguous 512-byte sectors into DataVaddr strictly read-only during namespace safety inspection.
@@ -1930,7 +2188,8 @@ public shared class NvmeBlockService {
             opCode == SipServiceProtocol.BlkOpReadDiskRaw ||
             opCode == SipServiceProtocol.BlkOpWriteDiskProvision ||
             opCode == SipServiceProtocol.BlkOpFlushDiskRaw ||
-            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition ||
+            opCode == SipServiceProtocol.BlkOpAuthorizeErase {
             return SipServiceProtocol.RpcErrDenied
         }
 

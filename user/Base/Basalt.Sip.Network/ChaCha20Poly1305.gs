@@ -2,7 +2,8 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Pure-G# RFC 8439 ChaCha20-Poly1305 AEAD implementation using constant-time 26-bit radix Poly1305 arithmetic.
+/// RFC 8439 ChaCha20-Poly1305 AEAD implementation using constant-time 26-bit radix Poly1305 arithmetic.
+/// Poly1305 follows poly1305-donna (public domain). See THIRD-PARTY-NOTICES.txt.
 public shared class ChaCha20Poly1305 {
     /// Reusable 16-word ChaCha20 working state.
     private var _state[]uint32 = [16]uint32{}

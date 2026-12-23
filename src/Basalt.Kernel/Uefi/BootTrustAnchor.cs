@@ -3,6 +3,9 @@ namespace Basalt.Kernel.Uefi
     /// <summary>Provides the pinned 256-byte big-endian RSA-2048 DB modulus used for pre-execution boot-set authentication.</summary>
     internal static unsafe class BootTrustAnchor
     {
+        /// <summary>Indicates whether unsigned verification boot sets are forbidden even when UEFI Secure Boot is disabled (false in development builds, true in release builds).</summary>
+        internal const bool RequireStrictBootSetAuth = false;
+
         /// <summary>Populates the pinned 256-byte big-endian RSA-2048 modulus matching `PeAuthenticodeVerifier.gs`.</summary>
         /// <param name="dst">Destination 256-byte buffer.</param>
         internal static void PopulateDbModulusBytes(byte* dst)

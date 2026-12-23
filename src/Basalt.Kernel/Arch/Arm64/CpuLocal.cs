@@ -49,7 +49,7 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x40)]
         internal ulong ActiveCr3;
 
-        /// <summary>Bitmask of lock ranks currently held on this processor for SMP-03 order enforcement.</summary>
+        /// <summary>Bitmask of lock ranks currently held on this processor for lock-rank order enforcement.</summary>
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
 

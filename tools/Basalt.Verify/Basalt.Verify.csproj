@@ -10,4 +10,7 @@
     <Deterministic>true</Deterministic>
     <Optimize>true</Optimize>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Basalt.ImageBuilder\ReleaseStamp.cs" Link="ImageBuilder\ReleaseStamp.cs" />
+  </ItemGroup>
 </Project>

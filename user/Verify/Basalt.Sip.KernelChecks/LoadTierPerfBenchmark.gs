@@ -25,11 +25,8 @@ public shared class LoadTierPerfBenchmark {
     /// Prewarmed virtual base address for PicoHost Mode 3 bounce coordination view.
     private const PicoCoordViewBase uint64 = 0x0000008007120000UL
 
-    /// Default coordination VMO virtual address inside PICOHOST.EXE direct Mode 3.
+    /// Default coordination VMO virtual address inside PICOTRAP.EXE direct Mode 3.
     private const PicoDefaultCoord uint64 = 0x0000007002000000UL
-
-    /// Packed 8-byte ASCII image tag for PICOHOST.EXE.
-    private const ImageTagPicoHost uint64 = 0x54534F484F434950UL
 
     /// Number of warmup iterations discarded before timed fast-path samples.
     private const WarmupCount uint64 = 32UL
@@ -67,10 +64,14 @@ public shared class LoadTierPerfBenchmark {
         var picoImgBytes uint64 = 0UL
         let hasPico = !isArm64 && ChildPeLauncher.FindBootImage(
             bootInfoVaddr,
-            ImageTagPicoHost,
+            ChildPeLauncher.ImageTagPicoTrap,
             out picoImgVmo,
             out picoImgBytes
         )
+        if !isArm64 && !hasPico {
+            KernelTelemetryClient.FailAndHalt(StageName, "setup", 0xDEAD7003UL)
+            return false
+        }
 
         var sharedVmo uint64 = 0UL
         var samplesVmo uint64 = 0UL

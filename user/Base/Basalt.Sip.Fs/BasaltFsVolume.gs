@@ -57,7 +57,28 @@ public class BasaltFsVolume {
     private var _ramVmo uint64
 
     /// Byte length of <see cref="_ramVmo"/> when non-zero (4 KB-aligned).
-    private let _ramBytes uint64
+    private var _ramBytes uint64
+
+    /// True when an unrecognized physical BasaltFS volume was left untouched and temporary RAM storage is active.
+    private var _heldUnrecognizedDisk bool
+
+    /// Physical block service tag remembered while <see cref="_heldUnrecognizedDisk"/> is active.
+    private var _heldBackendTag uint64
+
+    /// Mount format policy never formatting an unrecognized volume.
+    private const FormatModeNever uint32 = 0U
+
+    /// Mount format policy formatting only when both superblock blocks (0 and 1) are entirely zero.
+    private const FormatModeOnlyIfBlank uint32 = 1U
+
+    /// Mount format policy always formatting after explicit caller confirmation.
+    private const FormatModeAlways uint32 = 2U
+
+    /// Primary temporary RAM volume size used when a physical BasaltFS partition is unrecognized (16 MB).
+    private const HeldRamPrimaryBytes uint64 = 16777216UL
+
+    /// Fallback temporary RAM volume size if task quota rejects 16 MB (4 MB).
+    private const HeldRamFallbackBytes uint64 = 4194304UL
 
     /// True when this mounted volume enforces strict read-only access.
     private let _readOnly bool
@@ -152,6 +173,8 @@ public class BasaltFsVolume {
         _ramMapBase = 0x0000008008000000UL
         _ramVmo = 0UL
         _ramBytes = 0UL
+        _heldUnrecognizedDisk = false
+        _heldBackendTag = 0UL
         _readOnly = false
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
@@ -205,6 +228,8 @@ public class BasaltFsVolume {
         _ramMapBase = 0x0000008008000000UL + slotOff
         _ramVmo = ramVmo
         _ramBytes = ramBytes
+        _heldUnrecognizedDisk = false
+        _heldBackendTag = 0UL
         _readOnly = readOnly
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
@@ -233,12 +258,40 @@ public class BasaltFsVolume {
         _cacheFifoNext = 0
     }
 
-    /// Allocates internal VMOs, connects to the authorized block driver, and mounts or auto-formats BasaltFS.
-    /// @returns True when the volume is mounted and ready for filesystem operations.
-    public func InitializeAndMount() bool -> InitializeSecondaryMount(true)
+    /// Allocates internal VMOs, connects to the authorized block driver, and mounts BasaltFS, auto-formatting only if blocks 0 and 1 are entirely zero or falling back to temporary RAM storage without modifying an unrecognized physical partition.
+    /// @returns True when either the physical volume or temporary storage fallback is mounted and ready.
+    public func InitializeAndMount() bool {
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(DmaStagingBytes, out _dmaVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _dmaVmo,
+            DmaStagingBase,
+            0UL,
+            DmaStagingBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            return false
+        }
+        if SipAbi.VmoCreate(4096UL, out _pathScratchVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _pathScratchVmo,
+            PathScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            return false
+        }
+        if !ConnectBlockService() {
+            return false
+        }
+        return MountOrFormatInternal(FormatModeOnlyIfBlank, true)
+    }
 
-    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS with optional initial format.
-    /// @param allowFormat True to format a clean BasaltFS volume when neither superblock is valid and the mount is writable.
+    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS with optional explicit initial format.
+    /// @param allowFormat True when the caller supplied FormatConfirmMagic to authorize formatting an unformatted writable secondary mount.
     /// @returns True when the volume is mounted and ready for filesystem operations.
     public func InitializeSecondaryMount(allowFormat bool) bool {
         var mapped uint64 = 0UL
@@ -267,7 +320,12 @@ public class BasaltFsVolume {
         if !ConnectBlockService() {
             return false
         }
-        return MountOrFormatInternal(allowFormat && !_readOnly)
+        let mode = if allowFormat && !_readOnly {
+            FormatModeAlways
+        } else {
+            FormatModeNever
+        }
+        return MountOrFormatInternal(mode, false)
     }
 
     /// Returns true when this volume was mounted read-only.
@@ -347,7 +405,7 @@ public class BasaltFsVolume {
         _streams.ClearAll()
         _metaCache.Reset()
         _alloc.ClearDeferred()
-        if !MountOrFormatInternal(false) {
+        if !MountOrFormatInternal(FormatModeNever, false) {
             return SipServiceProtocol.RpcErrIo
         }
         return SipServiceProtocol.RpcOk
@@ -389,13 +447,21 @@ public class BasaltFsVolume {
         out outUsedBlocks uint64,
         out outSerial uint64
     ) void {
-        outBackendTag = _backendServiceTag
+        outBackendTag = if _heldUnrecognizedDisk {
+            _heldBackendTag
+        } else {
+            _backendServiceTag
+        }
         outTotalBlocks = _alloc.TotalBlocks4K
         outUsedBlocks = _alloc.AllocatedBlocks4K
-        outSerial = _backendSerial
+        outSerial = if _heldUnrecognizedDisk {
+            SipServiceProtocol.HeldVolumeSerialMagic
+        } else {
+            _backendSerial
+        }
     }
 
-    /// Formats a clean BasaltFS volume with the 5 protected root directories after verifying confirmation magic.
+    /// Formats a clean BasaltFS volume with the 5 protected root directories after verifying confirmation magic, reconnecting a held unrecognized physical disk when active.
     /// @param confirmMagic Must equal SipServiceProtocol.FormatConfirmMagic.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func FormatVolume(confirmMagic uint64) int32 {
@@ -406,6 +472,19 @@ public class BasaltFsVolume {
         _streams.ClearAll()
         _metaCache.Reset()
         _alloc.ClearDeferred()
+        if _heldUnrecognizedDisk {
+            if _ramVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes)
+                let _ = SipAbi.CapRevoke(_ramVmo, 1UL)
+                _ramVmo = 0UL
+                _ramBytes = 0UL
+            }
+            _heldUnrecognizedDisk = false
+            _backendServiceTag = _heldBackendTag
+            if !ConnectBlockService() {
+                return SipServiceProtocol.RpcErrIo
+            }
+        }
         if !FormatFreshVolume() {
             return SipServiceProtocol.RpcErrIo
         }
@@ -2026,11 +2105,15 @@ public class BasaltFsVolume {
         SipHeap.Release(_cacheHash)
     }
 
-    /// Reads Superblocks A and B, mounts the highest valid BasaltFS generation, or formats a fresh volume if <paramref name="allowFormat"/> is true.
-    /// @param allowFormat True to format a clean BasaltFS volume when neither superblock is valid.
+    /// Reads Superblocks A and B, mounts the highest valid BasaltFS generation, formats only according to <paramref name="formatMode"/>, or enters temporary RAM storage without writing to an unrecognized physical disk.
+    /// @param formatMode FormatModeNever, FormatModeOnlyIfBlank, or FormatModeAlways.
+    /// @param allowHeldFallback True on the root boot mount to fall back to private temporary RAM storage when a physical partition is unrecognized or unreadable.
     /// @returns True when the volume is mounted cleanly.
-    private func MountOrFormatInternal(allowFormat bool) bool {
+    private func MountOrFormatInternal(formatMode uint32, allowHeldFallback bool) bool {
         if !ReadBlocks4K(0UL, 0UL, 2U) {
+            if allowHeldFallback && _ramVmo == 0UL && !_readOnly {
+                return EnterHeldTemporaryStorageMode()
+            }
             return false
         }
         let validA = IsValidSuperblock(DmaStagingBase + 0x0000UL)
@@ -2065,9 +2148,50 @@ public class BasaltFsVolume {
             _inodes.MountExisting(inodeRoot, nextIno, liveInodes)
             return true
         }
-        if !allowFormat {
+        if formatMode == FormatModeNever {
             return false
         }
+        if formatMode == FormatModeOnlyIfBlank {
+            var anyNonZero uint64 = 0UL
+            var off uint64 = 0UL
+            while off < 8192UL {
+                anyNonZero = anyNonZero | SipAbi.ReadU64(DmaStagingBase + off)
+                off = off + 8UL
+            }
+            if anyNonZero != 0UL {
+                if allowHeldFallback && _ramVmo == 0UL && !_readOnly {
+                    return EnterHeldTemporaryStorageMode()
+                }
+                return false
+            }
+        }
+        return FormatFreshVolume()
+    }
+
+    /// Disconnects an unrecognized physical disk without writing to it, allocates a private temporary RAM VMO, and formats temporary storage so the console boots safely.
+    /// @returns True when temporary memory storage was initialized and formatted cleanly.
+    private func EnterHeldTemporaryStorageMode() bool {
+        DisconnectBlockSession()
+        _heldUnrecognizedDisk = true
+        _heldBackendTag = _backendServiceTag
+        _backendSerial = SipServiceProtocol.HeldVolumeSerialMagic
+
+        var allocBytes = HeldRamPrimaryBytes
+        var ramVmo uint64 = 0UL
+        if SipAbi.VmoCreate(allocBytes, out ramVmo) != 0L {
+            allocBytes = HeldRamFallbackBytes
+            if SipAbi.VmoCreate(allocBytes, out ramVmo) != 0L {
+                return false
+            }
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, ramVmo, _ramMapBase, 0UL, allocBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(ramVmo, 1UL)
+            return false
+        }
+        _ramVmo = ramVmo
+        _ramBytes = allocBytes
+        _backendBlocks4K = allocBytes >> 12
         return FormatFreshVolume()
     }
 

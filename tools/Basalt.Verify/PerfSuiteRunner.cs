@@ -84,9 +84,9 @@ namespace Basalt.Verify
                 bootEfi,
                 expectedSha256,
                 "perf-r3",
-                $"root=SUPERVISOR profile=sysqual seed={PerfR3SeedHex}",
+                $"root=SUPERVISOR profile=default auto_halt=0 seed={PerfR3SeedHex}",
                 attachStorage: true,
-                allowExit67: true,
+                allowExit67: false,
                 timeoutMs: 120000);
             List<TelemetryEvent> r3Events = TelemetryParser.Parse(r3Serial);
             TelemetryParser.RequirePass(r3Events, "perf_r3", "complete");
@@ -186,7 +186,7 @@ namespace Basalt.Verify
                 attachNvme: attachStorage,
                 enableVtd: attachStorage,
                 timeoutMs: timeoutMs,
-                attachVirtioGpu: attachStorage,
+                attachVirtioGpu: false,
                 attachIoPeripherals: attachStorage,
                 enableAmdVi: false,
                 allowExit67: allowExit67);

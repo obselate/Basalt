@@ -3,7 +3,7 @@ package Basalt.Sip.ChaosInspector
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Ring-3 G# Stage 6 chaos killer and FreezeOnFault inspector SIP verifying mid-DMA force-kills and frozen register snapshots.
+/// Ring-3 G# chaos killer and FreezeOnFault inspector SIP verifying mid-DMA force-kills and frozen register snapshots.
 public shared class ChaosInspectorProgram {
     /// Default Ring-3 virtual base address of the coordination VMO.
     public const CoordBase uint64 = 0x0000008001800000UL

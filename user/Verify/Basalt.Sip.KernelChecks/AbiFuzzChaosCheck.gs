@@ -76,7 +76,7 @@ public shared class AbiFuzzChaosCheck {
         ) ||
             !ChildPeLauncher.FindBootImage(
             bootInfoVaddr,
-            ChildPeLauncher.ImageTagPicoHost,
+            ChildPeLauncher.ImageTagPicoTrap,
             out picoImgVmo,
             out picoImgBytes
         ) ||

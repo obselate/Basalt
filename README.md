@@ -19,7 +19,7 @@
 Basalt boots through UEFI to a text console. The kernel is written in C# and the seven system services in [G#](https://github.com/davidobando/gsharp). Both compile to native code with .NET 11 NativeAOT.
 
 > [!WARNING]
-> **Pre-release.** The default images use development keys. Run them in a disposable VM with no physical disks or production networks attached. Leave your firmware keys unchanged.
+> **Pre-release.** Run Basalt in a disposable VM with no physical disks or production networks attached. Release downloads are signed with release keys. Images you build from source use development keys that anyone can derive from the code. Leave your firmware keys unchanged.
 
 ## Development status
 
@@ -28,8 +28,8 @@ Basalt boots through UEFI to a text console. The kernel is written in C# and the
 | Boot and console | **QEMU** boots x86_64 and ARM64 to a shell with file, service and package commands. | More firmware and hardware testing |
 | Storage and devices | **QEMU** tests cover NVMe, SATA, USB input, wired networking and installation on a virtual disk. | Device coverage on physical machines |
 | Other platforms | **Limited testing** confirmed VirtualBox UEFI boot and a boot on one Intel Surface Pro 9. | VirtualBox device checks, VMware runs and physical AMD and ARM64 testing |
-| Updates | **Local server** tests cover A/B OS upgrades, power-loss recovery and automatic rollback on both architectures. | Public package and update servers and production certificates |
-| Signing | **Implemented** with external keys. Release builds reject development keys. | Production key provisioning |
+| Updates | **Local server** tests cover A/B OS upgrades and automatic rollback of an unconfirmed update on both architectures. On x86_64 they also recover from a damaged update and a half-finished switch, simulated by editing the disk image. | Public package and update servers, production certificates and tests that cut power during an update |
+| Signing | **Implemented** with external keys. Release downloads are signed with release keys, and release builds reject development keys. | Offline key backup and key rotation |
 
 See the [v1.0 roadmap](docs/roadmap.md) for the remaining release work.
 
@@ -41,4 +41,4 @@ See the [v1.0 roadmap](docs/roadmap.md) for the remaining release work.
 
 ## Building and testing
 
-The [build and test guide](docs/verification.md) covers the [Base OS inventory](docs/base-os-catalog.json), 25 host test suites, documentation checks across 39 assemblies and live QEMU tests on both architectures.
+The [build and test guide](docs/verification.md) covers the [Base OS inventory](docs/base-os-catalog.json), 25 host test suites, documentation checks across 28 assemblies and live QEMU tests on both architectures.

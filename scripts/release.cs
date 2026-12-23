@@ -126,6 +126,17 @@ static partial class ReleaseScript
         string outRoot = RequireOutsideRepo(opts.OutDir, "--out-dir", repoRoot);
         EnsureCleanWorktree(repoRoot, opts.AllowDirty);
 
+        string changelogPath = Path.Combine(repoRoot, "docs", "releases", $"v{version}.md");
+        if (!File.Exists(changelogPath))
+        {
+            throw new InvalidOperationException($"Missing required release changelog file: {changelogPath}");
+        }
+        string changelogBody = File.ReadAllText(changelogPath).Trim();
+        if (changelogBody.Length == 0)
+        {
+            throw new InvalidOperationException($"Release changelog file is empty: {changelogPath}");
+        }
+
         if (!opts.SkipVerify)
         {
             RunChecked("bash", ["scripts/verify.sh"], repoRoot);
@@ -206,14 +217,40 @@ static partial class ReleaseScript
             }
             assets.Add("ANCHORS.txt");
 
+            if (!string.IsNullOrWhiteSpace(opts.ExpectedAnchors) && !opts.AllowAnchorChange)
+            {
+                string expectedPath = Path.GetFullPath(opts.ExpectedAnchors);
+                if (!File.Exists(expectedPath))
+                {
+                    throw new InvalidOperationException($"Expected anchors file does not exist: {expectedPath}");
+                }
+                string expectedText = File.ReadAllText(expectedPath).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                string actualText = File.ReadAllText(anchorsDst).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                if (!string.Equals(expectedText, actualText, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"ANCHORS.txt differs from {expectedPath}. Pass --allow-anchor-change only when rotating keys on purpose.");
+                }
+            }
+
+            CopyAsset(Path.Combine(repoRoot, "LICENSE"), releaseDir, "LICENSE", assets);
+            CopyAsset(Path.Combine(repoRoot, "THIRD-PARTY-NOTICES.txt"), releaseDir, "THIRD-PARTY-NOTICES.txt", assets);
+
             string notesPath = Path.Combine(releaseDir, "RELEASE-NOTES.md");
-            WriteReleaseNotes(notesPath, version, commitSha, arch, assets);
+            WriteReleaseNotes(notesPath, version, commitSha, arch, assets, changelogBody);
             assets.Add("RELEASE-NOTES.md");
 
             AssertNoPrivateFiles(releaseDir);
 
             string sumsPath = Path.Combine(releaseDir, "SHA256SUMS");
             WriteSha256Sums(releaseDir, sumsPath);
+
+            if (!opts.SkipVerify && arch == "all")
+            {
+                RunChecked(
+                    "bash",
+                    ["scripts/verify.sh", "release-iso", "--release-dir", releaseDir, "--version", version, "--commit", shortCommit],
+                    repoRoot);
+            }
 
             Console.WriteLine($"[RELEASE] Staged Basalt v{version} in {releaseDir}");
             Console.WriteLine($"[RELEASE] Checksums written to {sumsPath}");
@@ -232,7 +269,6 @@ static partial class ReleaseScript
     {
         string version = NormalizeVersion(opts.Version);
         string tag = $"v{version}";
-        string remote = string.IsNullOrWhiteSpace(opts.Remote) ? "origin" : opts.Remote;
         EnsureCleanWorktree(repoRoot, opts.AllowDirty);
 
         string existing = CaptureGitOutput(repoRoot, ["tag", "--list", tag]);
@@ -247,6 +283,7 @@ static partial class ReleaseScript
 
         if (opts.Push)
         {
+            string remote = RequireOption(opts.Remote, "--remote");
             RunChecked("git", ["remote", "get-url", remote], repoRoot);
             RunChecked("git", ["push", remote, $"refs/tags/{tag}"], repoRoot);
             Console.WriteLine($"[TAG] Pushed {tag} to {remote}");
@@ -289,7 +326,7 @@ static partial class ReleaseScript
 
         List<string> ghArgs = ["release", "create", tag];
         ghArgs.AddRange(assetPaths);
-        ghArgs.AddRange(["--title", $"Basalt {tag}", "--notes-file", notesPath]);
+        ghArgs.AddRange(["--verify-tag", "--title", $"Basalt {tag}", "--notes-file", notesPath]);
 
         if (!string.IsNullOrWhiteSpace(opts.Repo))
         {
@@ -396,7 +433,7 @@ static partial class ReleaseScript
         File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
     }
 
-    private static void WriteReleaseNotes(string notesPath, string version, string commitSha, string arch, List<string> assets)
+    private static void WriteReleaseNotes(string notesPath, string version, string commitSha, string arch, List<string> assets, string changelogBody)
     {
         string tag = $"v{version}";
         string isoX64 = $"basalt-v{version}-x64.iso";
@@ -406,6 +443,8 @@ static partial class ReleaseScript
         sb.Append($"# Basalt {tag}\n\n");
         sb.Append($"- Commit: `{commitSha}`\n");
         sb.Append($"- Architectures: `{arch}`\n\n");
+        sb.Append("## What Changed\n\n");
+        sb.Append(changelogBody).Append("\n\n");
         sb.Append("## Assets\n\n");
         foreach (string asset in assets.OrderBy(a => a, StringComparer.Ordinal))
         {
@@ -413,8 +452,11 @@ static partial class ReleaseScript
         }
         sb.Append("- `SHA256SUMS`\n\n");
         sb.Append("## Quick Start\n\n");
-        sb.Append($"Download `{isoX64}` (or `{isoArm64}` for ARM64).\n\n");
-        sb.Append("- **QEMU (x86_64)**: Boot directly with UEFI OVMF, Intel VT-d, xHCI, and e1000e:\n");
+        sb.Append("Basalt is a pre-release. Run it in a disposable VM with no physical disks attached.\n\n");
+        sb.Append($"Download `{isoX64}` (or `{isoArm64}` for ARM64) and check it against `SHA256SUMS`.\n\n");
+        sb.Append($"- **QEMU with a virtual disk.** Download [run-qemu.sh](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.sh) or [run-qemu.ps1](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.ps1) and run `bash run-qemu.sh --iso {isoX64} --disk basalt-x64-disk.qcow2` (or `.\\run-qemu.ps1 -Iso {isoX64} -Disk basalt-x64-disk.qcow2` on Windows). Run `install run`, then `system halt`. Start the script again to boot from the installed disk.\n");
+        sb.Append($"- **ARM64.** Add `--arch arm64` and use `{isoArm64}`.\n");
+        sb.Append("- **QEMU without a disk.** This session has no disk. Nothing you write survives a restart:\n");
         sb.Append("  ```bash\n");
         sb.Append("  qemu-system-x86_64 -machine q35,kernel-irqchip=split -cpu max -smp 4 -m 1G \\\n");
         sb.Append("    -device intel-iommu,intremap=on,caching-mode=on,eim=on \\\n");
@@ -422,11 +464,10 @@ static partial class ReleaseScript
         sb.Append($"    -cdrom {isoX64} -device qemu-xhci,id=xhci,msix=on \\\n");
         sb.Append("    -device usb-kbd,bus=xhci.0 -netdev user,id=n0 -device e1000e,netdev=n0\n");
         sb.Append("  ```\n");
-        sb.Append($"  On Linux with KVM, add `-accel kvm -cpu host,+x2apic,+tsc-deadline`. Optional helper scripts: [run-qemu.sh](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.sh) and [run-qemu.ps1](https://github.com/obselate/Basalt/raw/{tag}/scripts/run-qemu.ps1).\n");
-        sb.Append($"- **VMware**: Create an `Other 64-bit` UEFI VM with VT-d enabled (`vvtd.enable = \"TRUE\"`), NVMe, USB xHCI, e1000e, and attach `{isoX64}` (or use [basalt-vmware-x64.vmx](https://github.com/obselate/Basalt/raw/{tag}/scripts/basalt-vmware-x64.vmx)).\n");
-        sb.Append($"- **VirtualBox**: Create a 64-bit VM with EFI enabled, USB 3.0 (xHCI), and attach `{isoX64}`.\n");
-        sb.Append($"- **Bare metal (USB)**: Write `{isoX64}` raw to a USB drive (`dd` or Rufus in DD mode) and UEFI-boot with VT-d or AMD-Vi enabled.\n");
-        sb.Append($"- **Optional Secure Boot**: Enroll the public files in `{secBootZip}`.\n");
+        sb.Append("  On Linux with KVM, add `-accel kvm -cpu host,+x2apic,+tsc-deadline`.\n");
+        sb.Append($"- **VirtualBox.** Create a 64-bit VM with EFI enabled and attach `{isoX64}`. Basalt runs from a RAM disk because the tested setup has no virtual IOMMU.\n");
+        sb.Append($"- **VMware.** Not tested yet. Use [basalt-vmware-x64.vmx](https://github.com/obselate/Basalt/raw/{tag}/scripts/basalt-vmware-x64.vmx) as a starting profile, create an NVMe virtual disk named `basalt-x64.vmdk` next to it, and point the CD-ROM drive at `{isoX64}`.\n");
+        sb.Append($"- **Secure Boot (optional).** Enroll the files in `{secBootZip}` only in VM firmware. Enrolling them on a physical machine can replace its Secure Boot keys.\n");
         File.WriteAllText(notesPath, sb.ToString(), new UTF8Encoding(false));
     }
 
@@ -435,7 +476,9 @@ static partial class ReleaseScript
         List<string> files = Directory
             .EnumerateFiles(releaseDir, "*", SearchOption.TopDirectoryOnly)
             .Select(Path.GetFileName)
-            .Where(name => name != null && !string.Equals(name, "SHA256SUMS", StringComparison.Ordinal))
+            .Where(name => name != null &&
+                !string.Equals(name, "SHA256SUMS", StringComparison.Ordinal) &&
+                !string.Equals(name, "RELEASE-NOTES.md", StringComparison.Ordinal))
             .Select(name => name!)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToList();
@@ -744,10 +787,10 @@ static partial class ReleaseScript
             Commands:
               keygen    --keys-dir <dir>
               unsigned  --version <ver> --anchors-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--allow-dirty]
-              build     --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--skip-verify] [--allow-dirty]
+              build     --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--skip-verify] [--allow-dirty]
               tag       --version <ver> [--remote <name>] [--sign] [--push] [--allow-dirty]
               publish   --version <ver> --release-dir <dir> [--repo <owner/repo>] [--prerelease] [--draft]
-              all       --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--skip-verify] [--allow-dirty] [--remote <name>] [--sign] [--push] [--publish] [--repo <owner/repo>] [--prerelease] [--draft]
+              all       --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--skip-verify] [--allow-dirty] [--remote <name>] [--sign] [--push] [--publish] [--repo <owner/repo>] [--prerelease] [--draft]
             """);
     }
 
@@ -756,6 +799,7 @@ static partial class ReleaseScript
         string? version = null;
         string? keysDir = null;
         string? anchorsDir = null;
+        string? expectedAnchors = null;
         string? outDir = null;
         string? releaseDir = null;
         string? arch = null;
@@ -763,6 +807,7 @@ static partial class ReleaseScript
         string? repo = null;
         bool skipVerify = false;
         bool allowDirty = false;
+        bool allowAnchorChange = false;
         bool sign = false;
         bool push = false;
         bool publish = false;
@@ -782,6 +827,9 @@ static partial class ReleaseScript
                     break;
                 case "--anchors-dir" when i + 1 < args.Length:
                     anchorsDir = args[++i];
+                    break;
+                case "--expected-anchors" when i + 1 < args.Length:
+                    expectedAnchors = args[++i];
                     break;
                 case "--out-dir" when i + 1 < args.Length:
                     outDir = args[++i];
@@ -803,6 +851,9 @@ static partial class ReleaseScript
                     break;
                 case "--allow-dirty":
                     allowDirty = true;
+                    break;
+                case "--allow-anchor-change":
+                    allowAnchorChange = true;
                     break;
                 case "--sign":
                     sign = true;
@@ -830,6 +881,7 @@ static partial class ReleaseScript
             version,
             keysDir,
             anchorsDir,
+            expectedAnchors,
             outDir,
             releaseDir,
             arch,
@@ -837,6 +889,7 @@ static partial class ReleaseScript
             repo,
             skipVerify,
             allowDirty,
+            allowAnchorChange,
             sign,
             push,
             publish,
@@ -853,6 +906,7 @@ static partial class ReleaseScript
         string? Version,
         string? KeysDir,
         string? AnchorsDir,
+        string? ExpectedAnchors,
         string? OutDir,
         string? ReleaseDir,
         string? Arch,
@@ -860,6 +914,7 @@ static partial class ReleaseScript
         string? Repo,
         bool SkipVerify,
         bool AllowDirty,
+        bool AllowAnchorChange,
         bool Sign,
         bool Push,
         bool Publish,

@@ -8,7 +8,7 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Io
 {
-    /// <summary>Implements dual-target IOMMU device registry, capability leases, Calls 12..13 DMA and BAR mapping, and HW-01 synchronous teardown.</summary>
+    /// <summary>Implements dual-target IOMMU device registry, capability leases, Calls 12..13 DMA and BAR mapping, and synchronous DMA teardown.</summary>
     internal static unsafe partial class IommuDomainStore
     {
         /// <summary>Dynamic boot-proportional capacity of PCIe endpoint devices tracked in kernel storage.</summary>
@@ -1818,7 +1818,7 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict HW-01 teardown ordering.</summary>
+        /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict synchronous teardown ordering.</summary>
         /// <param name="owner">Active operational owner task control block, if still live.</param>
         /// <param name="dev">Target device descriptor.</param>
         /// <param name="quarantine">True to retain quarantine flag instead of clearing lease ownership.</param>

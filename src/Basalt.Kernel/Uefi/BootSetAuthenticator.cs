@@ -116,6 +116,50 @@ namespace Basalt.Kernel.Uefi
                    nameTag == TagXhci;
         }
 
+        /// <summary>Finds the unique `# sig_rsa2048=` line and verifies it is the final line of `BOOT.CFG` with at most one optional CR/LF terminator and no trailing bytes.</summary>
+        /// <param name="bootCfgPtr">Pointer to ASCII `BOOT.CFG` bytes.</param>
+        /// <param name="bootCfgLen">Exact byte length of `BOOT.CFG`.</param>
+        /// <param name="signedLen">Receives the signed prefix length immediately preceding `# sig_rsa2048=`.</param>
+        /// <returns>True when a single final signature line is found with no trailing bytes.</returns>
+        internal static bool TryGetSignedLength(byte* bootCfgPtr, int bootCfgLen, out int signedLen)
+        {
+            signedLen = 0;
+            if (bootCfgPtr == null || bootCfgLen <= 0)
+            {
+                return false;
+            }
+            int pos = 0;
+            while (pos < bootCfgLen)
+            {
+                int lineStart = pos;
+                while (pos < bootCfgLen && bootCfgPtr[pos] != (byte)'\n')
+                {
+                    pos++;
+                }
+                int rawLineEnd = pos;
+                bool hasLf = pos < bootCfgLen;
+                if (hasLf)
+                {
+                    pos++;
+                }
+                int lineLen = rawLineEnd - lineStart;
+                if (hasLf && lineLen > 0 && bootCfgPtr[lineStart + lineLen - 1] == (byte)'\r')
+                {
+                    lineLen--;
+                }
+                if (StartsWithAscii(bootCfgPtr + lineStart, lineLen, "# sig_rsa2048="))
+                {
+                    if (pos != bootCfgLen || lineStart <= 0)
+                    {
+                        return false;
+                    }
+                    signedLen = lineStart;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Validates a signed Base OS `BOOT.CFG`, boot policy, LoadOptions restriction, kernel binary, and exact seven Base SIPs.</summary>
         /// <param name="bootCfgPtr">Pointer to the slot's ASCII `BOOT.CFG` buffer.</param>
         /// <param name="bootCfgLen">Exact byte length of `BOOT.CFG`.</param>
@@ -150,6 +194,10 @@ namespace Basalt.Kernel.Uefi
             {
                 return BootSetAuthResult.LoadOptionsViolation;
             }
+            if (!TryGetSignedLength(bootCfgPtr, bootCfgLen, out int expectedSignedLen))
+            {
+                return BootSetAuthResult.InvalidManifest;
+            }
 
             bool sawMarker = false;
             bool sawArch = false;
@@ -175,12 +223,13 @@ namespace Basalt.Kernel.Uefi
                     pos++;
                 }
                 int rawLineEnd = pos;
-                if (pos < bootCfgLen)
+                bool hasLf = pos < bootCfgLen;
+                if (hasLf)
                 {
                     pos++;
                 }
                 int lineLen = rawLineEnd - lineStart;
-                if (lineLen > 0 && bootCfgPtr[lineStart + lineLen - 1] == (byte)'\r')
+                if (hasLf && lineLen > 0 && bootCfgPtr[lineStart + lineLen - 1] == (byte)'\r')
                 {
                     lineLen--;
                 }
@@ -188,10 +237,18 @@ namespace Basalt.Kernel.Uefi
 
                 if (EqualsAscii(line, lineLen, "# BASALT-BOOTSET-V1"))
                 {
+                    if (sawMarker)
+                    {
+                        return BootSetAuthResult.InvalidManifest;
+                    }
                     sawMarker = true;
                 }
                 else if (StartsWithAscii(line, lineLen, "# arch="))
                 {
+                    if (sawArch)
+                    {
+                        return BootSetAuthResult.InvalidManifest;
+                    }
                     byte* val = line + 7;
                     int valLen = lineLen - 7;
                     if (EqualsAscii(val, valLen, "x64"))
@@ -210,6 +267,10 @@ namespace Basalt.Kernel.Uefi
                 }
                 else if (StartsWithAscii(line, lineLen, "# version="))
                 {
+                    if (sawVersion)
+                    {
+                        return BootSetAuthResult.InvalidManifest;
+                    }
                     int valLen = lineLen - 10;
                     if (!IsValidVersion(line + 10, valLen))
                     {
@@ -219,6 +280,10 @@ namespace Basalt.Kernel.Uefi
                 }
                 else if (StartsWithAscii(line, lineLen, "# policy="))
                 {
+                    if (sawPolicy)
+                    {
+                        return BootSetAuthResult.InvalidManifest;
+                    }
                     byte* val = line + 9;
                     int valLen = lineLen - 9;
                     if (EqualsAscii(val, valLen, "base-default"))
@@ -237,7 +302,7 @@ namespace Basalt.Kernel.Uefi
                 }
                 else if (StartsWithAscii(line, lineLen, "# kernel_sha256="))
                 {
-                    if (!TryParseHexBytes(line + 16, lineLen - 16, kernelExpectedHash, 32))
+                    if (sawKernelHash || !TryParseHexBytes(line + 16, lineLen - 16, kernelExpectedHash, 32))
                     {
                         return BootSetAuthResult.InvalidManifest;
                     }
@@ -246,7 +311,9 @@ namespace Basalt.Kernel.Uefi
                 else if (StartsWithAscii(line, lineLen, "# sip."))
                 {
                     int sipSlot = MatchSipManifestLine(line, lineLen, out int valOffset);
-                    if (sipSlot < 0 || !TryParseHexBytes(line + valOffset, lineLen - valOffset, sipExpectedHashes + (sipSlot * 32), 32))
+                    if (sipSlot < 0 ||
+                        (sipSeenMask & (1u << sipSlot)) != 0u ||
+                        !TryParseHexBytes(line + valOffset, lineLen - valOffset, sipExpectedHashes + (sipSlot * 32), 32))
                     {
                         return BootSetAuthResult.InvalidManifest;
                     }
@@ -254,12 +321,16 @@ namespace Basalt.Kernel.Uefi
                 }
                 else if (StartsWithAscii(line, lineLen, "# sig_rsa2048="))
                 {
-                    if (sawSig || !TryParseHexBytes(line + 14, lineLen - 14, sigBytes, 256))
+                    if (sawSig ||
+                        lineStart != expectedSignedLen ||
+                        pos != bootCfgLen ||
+                        !TryParseHexBytes(line + 14, lineLen - 14, sigBytes, 256))
                     {
                         return BootSetAuthResult.InvalidManifest;
                     }
                     sigPrefixLen = lineStart;
                     sawSig = true;
+                    break;
                 }
             }
 
@@ -286,7 +357,7 @@ namespace Basalt.Kernel.Uefi
             {
                 return BootSetAuthResult.PolicyViolation;
             }
-            if (policyMode == 2u && (parsedCfg.HardwareCompat == 0 || (parsedCfg.AutoHalt != 0 && parsedCfg.AutoHalt != 1)))
+            if (policyMode == 2u && (parsedCfg.HardwareCompat == 0 || parsedCfg.Profile != 11u || (parsedCfg.AutoHalt != 0 && parsedCfg.AutoHalt != 1)))
             {
                 return BootSetAuthResult.PolicyViolation;
             }

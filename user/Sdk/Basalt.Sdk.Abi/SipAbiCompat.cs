@@ -84,7 +84,7 @@ namespace Basalt.Sip.Common
         /// <summary>TaskFlags bit suspending a task on fault for inspection.</summary>
         public const ulong TaskFlagFreezeOnFault = (ulong)TaskFlags.FreezeOnFault;
 
-        /// <summary>TaskFlags bit creating a Stage 4 Pico-process container.</summary>
+        /// <summary>TaskFlags bit creating a Pico-process container.</summary>
         public const ulong TaskFlagPicoProcess = (ulong)TaskFlags.PicoProcess;
 
         /// <summary>TaskFlags bit atomically moving a bootstrap channel endpoint into slot 0 of the new child task.</summary>

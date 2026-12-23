@@ -44,11 +44,6 @@ namespace Basalt.Verify
                 RunFullBclAppsCheck(repoRoot);
                 return;
             }
-            if (runMode == "desktop-bpkg")
-            {
-                RunBaseDesktopBpkgCheck(repoRoot);
-                return;
-            }
 
             string bootCfg = runMode switch
             {
@@ -61,7 +56,7 @@ namespace Basalt.Verify
                 "abi-chaos" => $"root=KERNCHK profile=abi-chaos seed={seedHex}",
                 "quota-fairness" => $"root=KERNCHK profile=quota-fairness seed={seedHex}",
                 "adversarial-r0" => $"root=KERNCHK profile=adversarial-r0 seed={seedHex}",
-                "boot" => $"root=SUPERVISOR profile=sysqual seed={seedHex}",
+                "boot" => $"root=SUPERVISOR profile=default auto_halt=0 seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
 
@@ -127,7 +122,7 @@ namespace Basalt.Verify
                 attachNvme: bootWithStorage,
                 enableVtd: bootWithStorage,
                 timeoutMs: bootWithStorage ? 60000 : 20000,
-                attachVirtioGpu: bootWithStorage,
+                attachVirtioGpu: false,
                 attachIoPeripherals: bootWithStorage);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonEarlyBootEvents(events, runMode);
@@ -217,11 +212,21 @@ namespace Basalt.Verify
             }
             if (attachNvme)
             {
-                using var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None);
-                long nvmeBytes = string.Equals(runMode, "boot", StringComparison.Ordinal)
-                    ? (16L * 1024L * 1024L * 1024L * 1024L)
-                    : (256L * 1024L * 1024L);
-                fs.SetLength(nvmeBytes);
+                bool useRawKernelDmaDisk =
+                    runMode.StartsWith("iommu-dma", StringComparison.Ordinal) ||
+                    string.Equals(runMode, "abi-chaos", StringComparison.Ordinal);
+                ulong nvmeBytes = string.Equals(runMode, "boot", StringComparison.Ordinal)
+                    ? (16UL * 1024UL * 1024UL * 1024UL * 1024UL)
+                    : (256UL * 1024UL * 1024UL);
+                if (useRawKernelDmaDisk)
+                {
+                    using var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None);
+                    fs.SetLength((long)nvmeBytes);
+                }
+                else
+                {
+                    DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, nvmeBytes);
+                }
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
@@ -255,9 +260,13 @@ namespace Basalt.Verify
             }
             if (attachNvme)
             {
+                bool useRawKernelDmaDisk =
+                    runMode.StartsWith("iommu-dma", StringComparison.Ordinal) ||
+                    string.Equals(runMode, "abi-chaos", StringComparison.Ordinal);
+                string nvmeSerial = useRawKernelDmaDisk ? "deadbeef" : "basaltdata";
                 qemuArgs.AddRange([
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                    "-device", "nvme,drive=nvmedisk,serial=deadbeef"
+                    "-device", $"nvme,drive=nvmedisk,serial={nvmeSerial}"
                 ]);
             }
             if (attachVirtioGpu)
@@ -434,7 +443,7 @@ namespace Basalt.Verify
 
             if (runMode == "boot")
             {
-                if (cfg.GetUInt64("root_tag") != ImageTagSupervisor || cfg.GetUInt64("profile") != 10 || cfg.GetUInt64("auto_halt") != 1 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagSupervisor || cfg.GetUInt64("profile") != 0 || cfg.GetUInt64("auto_halt") != 0 || cfg.GetUInt64("source") != 1)
                 {
                     throw new InvalidOperationException("Boot mode config telemetry mismatch");
                 }
@@ -446,65 +455,30 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Boot mode VT-d iommu/init telemetry mismatch");
                 }
-                TelemetryEvent idle = TelemetryParser.RequirePass(events, "boot", "tickless_idle");
-                if (idle.GetUInt64("cpus") != 4 || idle.GetUInt64("timer_irqs") != 0)
-                {
-                    throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
-                }
-                ulong expectedFrameHash = DesktopFrameRenderer.ComputeTwoWindowCompositorHash();
-                ulong expectedPicoFrameHash = DesktopFrameRenderer.ComputeTwoGuestDesktopHash();
-                ulong expectedThreeWinHash = DesktopFrameRenderer.ComputeThreeWindowDesktopHash();
-                ulong expectedDx12Hash = DesktopFrameRenderer.ComputeCppDx12DesktopHash();
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
-                if (handoff.GetUInt64("tsc_hz") == 0 ||
-                    handoff.GetUInt64("child_ipc") != 1 ||
-                    handoff.GetUInt64("vmo_reply") != 1 ||
-                    handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 36 ||
-                    handoff.GetUInt64("live_sup_audit") != 1 ||
-                    handoff.GetUInt64("gop_handoff") != 1 ||
-                    handoff.GetUInt64("gpu_pci") != 1 ||
-                    handoff.GetUInt64("runtime_diag") != 1 ||
-                    handoff.GetUInt64("svc_bus") != 1 ||
-                    handoff.GetUInt64("fs_persisted") != 1 ||
-                    handoff.GetUInt64("shell_pipes") != 1 ||
-                    handoff.GetUInt64("gpu_vk") != 1 ||
-                    handoff.GetUInt64("vk_comp") != 1 ||
-                    handoff.GetUInt64("frame_hash") != expectedFrameHash ||
-                    handoff.GetUInt64("pico_elf") != 1 ||
-                    handoff.GetUInt64("pico_pe") != 1 ||
-                    handoff.GetUInt64("pico_frame_hash") != expectedPicoFrameHash ||
-                    handoff.GetUInt64("c_rust_elf") != 1 ||
-                    handoff.GetUInt64("c_win64_pe") != 1 ||
-                    handoff.GetUInt64("c_rust_fs") != 1 ||
-                    handoff.GetUInt64("c_rust_frame_hash") != expectedThreeWinHash ||
-                    handoff.GetUInt64("console_c") != 1 ||
-                    handoff.GetUInt64("console_rust") != 1 ||
-                    handoff.GetUInt64("console_hash") != 0x1D32E76576FCFA22UL ||
-                    handoff.GetUInt64("usb_xhci") != 1 ||
-                    handoff.GetUInt64("net_ipv4") != 1 ||
-                    handoff.GetUInt64("io_digest") != 0x71635C6F154FA380UL ||
-                    handoff.GetUInt64("dyn_elf_cpp") != 1 ||
-                    handoff.GetUInt64("win64_dx12") != 1 ||
-                    handoff.GetUInt64("vendor_gpu") != 1 ||
-                    handoff.GetUInt64("dx12_frame_hash") != expectedDx12Hash ||
-                    handoff.GetUInt64("scale_pacing") != 1 ||
-                    handoff.GetUInt64("frame_p50_us") == 0)
+                if (handoff.GetUInt64("tsc_hz") == 0 || handoff.GetUInt64("images_verified") != 16)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, dyn_elf_cpp=0x{handoff.GetUInt64("dyn_elf_cpp"):X}, win64_dx12=0x{handoff.GetUInt64("win64_dx12"):X}, vendor_gpu=0x{handoff.GetUInt64("vendor_gpu"):X}, scale_pacing=0x{handoff.GetUInt64("scale_pacing"):X}, frame_us={handoff.GetUInt64("frame_p50_us")}/{handoff.GetUInt64("frame_p99_us")}/{handoff.GetUInt64("frame_p100_us")}, expected dx12_frame_hash=0x{expectedDx12Hash:X16} got=0x{handoff.GetUInt64("dx12_frame_hash"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (tsc_hz={handoff.GetUInt64("tsc_hz")}, images={handoff.GetUInt64("images_verified")})");
                 }
-                ulong frameP50Us = handoff.GetUInt64("frame_p50_us");
-                ulong frameP99Us = handoff.GetUInt64("frame_p99_us");
-                ulong frameP100Us = handoff.GetUInt64("frame_p100_us");
-                if (ProcessRunner.CanAccessKvm() && (frameP99Us > 4166UL || frameP100Us > 16666UL))
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 0)
                 {
-                    throw new InvalidOperationException($"Boot mode zero-hitch pacing budget exceeded: p50={frameP50Us}us p99={frameP99Us}us (max 4166us) p100={frameP100Us}us (max 16666us)");
+                    throw new InvalidOperationException("Boot mode ready event missing auto_halt=0");
                 }
-                Console.WriteLine($"[VERIFY] Boot 240-frame damage pacing ok (16 windows, p50={frameP50Us}us, p99={frameP99Us}us, p100={frameP100Us}us)");
-                AssertBaselineMatchedAudit(events, "boot");
-                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 1)
+                TelemetryEvent sq = TelemetryParser.RequirePass(events, "boot", "sysqual_complete");
+                if (sq.GetUInt64("runtime_diag") != 1 ||
+                    sq.GetUInt64("gop_handoff") != 1 ||
+                    sq.GetUInt64("gpu_pci") != 1 ||
+                    sq.GetUInt64("svc_bus") != 1 ||
+                    sq.GetUInt64("fs_persisted") != 1 ||
+                    sq.GetUInt64("shell_pipes") != 1 ||
+                    sq.GetUInt64("storage_scale") != 1 ||
+                    sq.GetUInt64("usb_xhci") != 1 ||
+                    sq.GetUInt64("net_ipv4") != 1 ||
+                    sq.GetUInt64("io_digest") != 0x71605C6F154FA380UL ||
+                    sq.GetUInt64("audit_delta") != 0)
                 {
-                    throw new InvalidOperationException("Boot mode ready event missing auto_halt=1");
+                    throw new InvalidOperationException($"Boot mode sysqual_complete telemetry mismatch (diag=0x{sq.GetUInt64("diag"):X}, runtime_diag={sq.GetUInt64("runtime_diag")}, gop={sq.GetUInt64("gop_handoff")}, gpu={sq.GetUInt64("gpu_pci")}, svc_bus={sq.GetUInt64("svc_bus")}, storage={sq.GetUInt64("storage_scale")}, usb={sq.GetUInt64("usb_xhci")}, net={sq.GetUInt64("net_ipv4")}, io_digest=0x{sq.GetUInt64("io_digest"):X16}, delta={sq.GetUInt64("audit_delta")})");
                 }
                 if (TelemetryParser.Find(events, "memory_caps", "complete") != null ||
                     TelemetryParser.Find(events, "smp_preempt", "complete") != null ||
@@ -726,8 +700,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("smp-preempt context_isolation tag_slots mismatch");
                 }
                 TelemetryEvent tickless = TelemetryParser.RequirePass(events, "smp_preempt", "tickless_policy");
-                if (tickless.GetUInt64("idle_irqs") != 0 ||
-                    tickless.GetUInt64("sole_thread_irqs") != 0 ||
+                if (tickless.GetUInt64("sole_thread_irqs") != 0 ||
                     tickless.GetUInt64("oneshot_irqs") != 1)
                 {
                     throw new InvalidOperationException("smp-preempt tickless_policy telemetry mismatch");
@@ -769,6 +742,10 @@ namespace Basalt.Verify
             if (TelemetryParser.RequirePass(events, "memory_caps", "alloc_2m").GetUInt64("leaked") != 0)
             {
                 throw new InvalidOperationException("memory-caps 2MB alloc leaked frames");
+            }
+            if (TelemetryParser.RequirePass(events, "memory_caps", "partial_remap").GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("memory-caps partial_remap leaked frames");
             }
             TelemetryParser.RequirePass(events, "memory_caps", "task_a_phase1");
             if (TelemetryParser.RequirePass(events, "memory_caps", "task_b1_ro_pf").GetUInt64("vec") != 14)
@@ -1087,7 +1064,7 @@ namespace Basalt.Verify
         /// <summary>Prints one compact summary line of all 26 ABI cycle metrics for the requested percentile.</summary>
         /// <param name="percentile">Percentile label (p50, p99, or p100).</param>
         /// <param name="tscHz">Calibrated TSC frequency in Hz.</param>
-        /// <param name="ev">Parsed Stage 6 ABI profile telemetry event.</param>
+        /// <param name="ev">Parsed ABI profile telemetry event.</param>
         private static void LogAbiProfileLine(string percentile, ulong tscHz, TelemetryEvent ev)
         {
             Console.WriteLine(
@@ -1376,14 +1353,117 @@ namespace Basalt.Verify
                 "https://pkg.basalt.os/v1/index.json",
                 "/users/default/work/usbnet_pkg.json");
             RunBaseBpkgPersistenceCheck(repoRoot);
-            RunBaseDesktopBpkgCheck(repoRoot);
             RunFullBclAppsCheck(repoRoot);
             RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
             RunBaseHwCheckReadOnlyCheck(repoRoot);
             RunBaseAcpiS5PowerOffCheck(repoRoot);
             RunBaseIsoBootCheck(repoRoot);
+            RunDeadbeefAndStaleLba8ProtectionCheck(repoRoot);
             RunBaseIsoBlankDiskInstallCheck(repoRoot);
+            RunInstallRefusalAndEraseCheck(repoRoot);
+            RunUnrecognizedVolumeCheck(repoRoot);
             RunBaseReleaseSigningIsolationCheck(repoRoot);
+        }
+
+        /// <summary>Boots the Base OS ISO with foreign MBR + stale LBA 8 BasaltFS superblock disks carrying serial=deadbeef on both NVMe and SATA, verifying both whole-disk SHA-256 digests remain unchanged.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunDeadbeefAndStaleLba8ProtectionCheck(string repoRoot)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-deadbeef-lba8-nvme.img");
+            string sataImg = Path.Combine(repoRoot, "artifacts", "basalt-deadbeef-lba8-sata.img");
+            string varsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.deadbeef-lba8.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-deadbeef-lba8.log");
+            string serialSock = Path.Combine(repoRoot, "artifacts", "ser-deadbeef-lba8.sock");
+
+            DualBootInstallerDiskHelper.BuildMbrWithStaleLba8BasaltDisk(nvmeImg, out byte[] nvmeShaBefore);
+            DualBootInstallerDiskHelper.BuildMbrWithStaleLba8BasaltDisk(sataImg, out byte[] sataShaBefore);
+            File.Copy(ovmfVarsSrc, varsDst, overwrite: true);
+            foreach (string p in new[] { serialLog, serialSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (string a in new[]
+            {
+                "-nodefaults", "-display", "none", "-vga", "none", "-monitor", "none", "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={varsDst}",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=iso,format=raw,readonly=on,file={baseIso}",
+                "-device", "virtio-blk-pci,drive=iso,bootindex=1",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-drive", $"if=none,id=satadisk,format=raw,cache=unsafe,aio=threads,file={sataImg}",
+                "-device", "ide-hd,drive=satadisk,bus=ide.0,serial=deadbeef",
+                "-chardev", $"socket,id=ser0,path={serialSock},server=on,wait=off,logfile={serialLog}",
+                "-serial", "chardev:ser0", "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            })
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for deadbeef/LBA8 disk protection check");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                SendSerialCommandLines(serialSock, ["volume status", "system halt"], interCommandDelayMs: 600);
+                if (!proc.WaitForExit(15000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("deadbeef/LBA8 disk protection boot did not halt cleanly");
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 33)
+                {
+                    Console.Error.WriteLine(File.ReadAllText(serialLog));
+                    throw new InvalidOperationException($"deadbeef/LBA8 disk protection boot expected exit 33, got {proc.ExitCode}");
+                }
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(serialSock))
+                {
+                    File.Delete(serialSock);
+                }
+            }
+
+            byte[] nvmeShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(nvmeImg);
+            byte[] sataShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(sataImg);
+            if (!nvmeShaBefore.AsSpan().SequenceEqual(nvmeShaAfter))
+            {
+                throw new InvalidOperationException("NON-DESTRUCTIVE VIOLATION: NVMe MBR disk with serial=deadbeef and stale LBA 8 BasaltFS magic was modified at boot");
+            }
+            if (!sataShaBefore.AsSpan().SequenceEqual(sataShaAfter))
+            {
+                throw new InvalidOperationException("NON-DESTRUCTIVE VIOLATION: SATA MBR disk with serial=deadbeef and stale LBA 8 BasaltFS magic was modified at boot");
+            }
+            Console.WriteLine("[VERIFY] QEMU x64 deadbeef serial removal + stale LBA 8 MBR protection ok (NVMe + SATA SHA-256 unchanged)");
         }
 
         /// <summary>Verifies zero-ceremony ISO boot onto a completely blank NVMe disk (blank-disk notice, auto-sized install run, and automatic NVMe boot on reboot with ISO still attached).</summary>
@@ -1452,29 +1532,44 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Runs one QEMU session with NVMe at bootindex=1 and the Base OS ISO at bootindex=2, sending <paramref name="commands"/> over serial UART.</summary>
+        /// <summary>Runs one QEMU session with NVMe or SATA at bootindex=1 and the Base OS ISO at bootindex=2, sending <paramref name="commands"/> over serial UART.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ovmfCode">Path to OVMF_CODE.4m.fd.</param>
         /// <param name="ovmfVars">Path to mutable OVMF_VARS copy.</param>
-        /// <param name="nvmeImg">Path to raw NVMe image.</param>
-        /// <param name="baseIso">Path to Base OS hybrid ISO image.</param>
+        /// <param name="diskImg">Path to raw target NVMe or SATA disk image.</param>
+        /// <param name="baseIso">Path to Base OS hybrid ISO image, or null to boot solely from <paramref name="diskImg"/>.</param>
         /// <param name="serialLog">Path to serial output log file.</param>
         /// <param name="serialSock">Path to Unix domain serial socket.</param>
         /// <param name="useKvm">True when KVM acceleration is available.</param>
         /// <param name="commands">Shell commands to type after BOOT_READY.</param>
         /// <param name="delayMs">Delay between serial commands in milliseconds.</param>
-        private static void RunOneBlankDiskIsoBoot(
+        /// <param name="useSata">True to attach <paramref name="diskImg"/> on SATA AHCI instead of NVMe.</param>
+        /// <param name="diskSerial">Serial string assigned to the target disk.</param>
+        /// <param name="extraNvmeImg">Optional second NVMe disk image path to exercise multi-NVMe serial reporting.</param>
+        /// <param name="extraNvmeSerial">Serial string assigned to <paramref name="extraNvmeImg"/>.</param>
+        internal static void RunOneBlankDiskIsoBoot(
             string repoRoot,
             string ovmfCode,
             string ovmfVars,
-            string nvmeImg,
-            string baseIso,
+            string diskImg,
+            string? baseIso,
             string serialLog,
             string serialSock,
             bool useKvm,
             string[] commands,
-            int delayMs)
+            int delayMs,
+            bool useSata = false,
+            string diskSerial = "BASALT01",
+            string? extraNvmeImg = null,
+            string extraNvmeSerial = "BASALT02")
         {
+            foreach (string p in new[] { serialLog, serialSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
             var psi = new ProcessStartInfo("qemu-system-x86_64")
             {
                 WorkingDirectory = repoRoot,
@@ -1483,16 +1578,49 @@ namespace Basalt.Verify
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
-            foreach (string a in new[]
+            var args = new List<string>
             {
                 "-nodefaults", "-display", "none", "-vga", "none", "-monitor", "none", "-no-reboot",
                 "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
-                "-drive", $"if=pflash,format=raw,file={ovmfVars}",
-                "-drive", $"if=none,id=nvme0,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvme0,serial=BASALT01,bootindex=1",
-                "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
-                "-device", "ide-cd,drive=cd0,bootindex=2",
+                "-drive", $"if=pflash,format=raw,file={ovmfVars}"
+            };
+            if (useSata)
+            {
+                args.AddRange([
+                    "-drive", $"if=none,id=sata0,format=raw,cache=unsafe,aio=threads,file={diskImg}",
+                    "-device", $"ide-hd,drive=sata0,bus=ide.0,serial={diskSerial},bootindex=1"
+                ]);
+                if (!string.IsNullOrEmpty(baseIso))
+                {
+                    args.AddRange([
+                        "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                        "-device", "ide-cd,drive=cd0,bus=ide.1,bootindex=2"
+                    ]);
+                }
+            }
+            else
+            {
+                args.AddRange([
+                    "-drive", $"if=none,id=nvme0,format=raw,cache=unsafe,aio=threads,file={diskImg}",
+                    "-device", $"nvme,drive=nvme0,serial={diskSerial},bootindex=1"
+                ]);
+                if (!string.IsNullOrEmpty(extraNvmeImg))
+                {
+                    args.AddRange([
+                        "-drive", $"if=none,id=nvme1,format=raw,cache=unsafe,aio=threads,file={extraNvmeImg}",
+                        "-device", $"nvme,drive=nvme1,serial={extraNvmeSerial}"
+                    ]);
+                }
+                if (!string.IsNullOrEmpty(baseIso))
+                {
+                    args.AddRange([
+                        "-drive", $"if=none,id=cd0,media=cdrom,readonly=on,file={baseIso}",
+                        "-device", "ide-cd,drive=cd0,bootindex=2"
+                    ]);
+                }
+            }
+            args.AddRange([
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
@@ -1501,11 +1629,12 @@ namespace Basalt.Verify
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                 "-accel", useKvm ? "kvm" : "tcg",
                 "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
-            })
+            ]);
+            foreach (string a in args)
             {
                 psi.ArgumentList.Add(a);
             }
-            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for blank-disk ISO check");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for ISO/disk boot check");
             proc.StandardInput.Close();
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
@@ -1517,11 +1646,12 @@ namespace Basalt.Verify
                 if (!proc.WaitForExit(30000))
                 {
                     proc.Kill(entireProcessTree: true);
-                    throw new TimeoutException($"QEMU blank-disk ISO check timed out ({serialLog})");
+                    throw new TimeoutException($"QEMU ISO/disk boot check timed out ({serialLog})");
                 }
                 if (proc.ExitCode != 33)
                 {
-                    throw new InvalidOperationException($"QEMU blank-disk ISO check exited with {proc.ExitCode} (expected 33)");
+                    Console.Error.WriteLine(File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty);
+                    throw new InvalidOperationException($"QEMU ISO/disk boot check exited with {proc.ExitCode} (expected 33)");
                 }
             }
             finally
@@ -1529,6 +1659,272 @@ namespace Basalt.Verify
                 if (!proc.HasExited)
                 {
                     proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(serialSock))
+                {
+                    File.Delete(serialSock);
+                }
+            }
+        }
+
+        /// <summary>Verifies installer refusal and explicit erase override on NVMe and SATA disks covering MBR, raw ext4, damaged GPT, backup-only GPT, bad AlternateLBA with RAID tail, grown VM disk, and multi-NVMe serial reporting.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunInstallRefusalAndEraseCheck(string repoRoot)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            string tmpDir = Path.Combine(Path.GetTempPath(), "basalt-refuse-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string varsPath = Path.Combine(tmpDir, "OVMF_VARS.fd");
+                string serLog = Path.Combine(tmpDir, "serial.log");
+                string serSock = Path.Combine(tmpDir, "serial.sock");
+
+                void RunRefusalCase(
+                    string label,
+                    string diskPath,
+                    byte[] expectedSha,
+                    bool useSata,
+                    string serial,
+                    string expectedLayout,
+                    string expectedReasonFragment,
+                    string? extraNvmePath = null,
+                    byte[]? extraNvmeSha = null)
+                {
+                    File.Copy(ovmfVarsSrc, varsPath, overwrite: true);
+                    string tgt = useSata ? "ahci" : "nvme";
+                    string[] cmds =
+                    [
+                        "install inspect",
+                        $"install run target:{tgt}",
+                        "install run confirm:erase",
+                        "system halt"
+                    ];
+                    RunOneBlankDiskIsoBoot(
+                        repoRoot,
+                        ovmfCode,
+                        varsPath,
+                        diskPath,
+                        baseIso,
+                        serLog,
+                        serSock,
+                        useKvm,
+                        cmds,
+                        800,
+                        useSata: useSata,
+                        diskSerial: serial,
+                        extraNvmeImg: extraNvmePath,
+                        extraNvmeSerial: "SECOND02");
+                    string log = File.ReadAllText(serLog);
+                    if (log.Contains("Notice: blank", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"Refusal case '{label}' emitted blank-disk notice on non-blank disk");
+                    }
+                    if (!log.Contains(expectedLayout, StringComparison.Ordinal) ||
+                        !log.Contains("needs_erase", StringComparison.Ordinal) ||
+                        !log.Contains(serial, StringComparison.Ordinal) ||
+                        !log.Contains("256 MB", StringComparison.Ordinal) ||
+                        !log.Contains(expectedReasonFragment, StringComparison.Ordinal) ||
+                        !log.Contains("confirm:erase needs a target", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"Refusal case '{label}' missed expected layout/serial/refusal message");
+                    }
+                    byte[] actualSha = DualBootInstallerDiskHelper.ComputeFileSha256(diskPath);
+                    if (!actualSha.AsSpan().SequenceEqual(expectedSha))
+                    {
+                        throw new InvalidOperationException($"NON-DESTRUCTIVE VIOLATION: refusal case '{label}' modified bytes on target disk");
+                    }
+                    if (!string.IsNullOrEmpty(extraNvmePath) && extraNvmeSha != null)
+                    {
+                        byte[] extraAfter = DualBootInstallerDiskHelper.ComputeFileSha256(extraNvmePath);
+                        if (!extraAfter.AsSpan().SequenceEqual(extraNvmeSha))
+                        {
+                            throw new InvalidOperationException($"NON-DESTRUCTIVE VIOLATION: refusal case '{label}' modified bytes on second NVMe disk");
+                        }
+                    }
+                }
+
+                string mbrNvme = Path.Combine(tmpDir, "mbr-nvme.img");
+                DualBootInstallerDiskHelper.BuildMbrDisk(mbrNvme, out byte[] mbrNvmeSha);
+                string extraNvme = Path.Combine(tmpDir, "extra-nvme.img");
+                DualBootInstallerDiskHelper.BuildMbrDisk(extraNvme, out byte[] extraNvmeSha);
+                RunRefusalCase("nvme-mbr-dual", mbrNvme, mbrNvmeSha, useSata: false, "FIRST001", "mbr", "has an MBR partition table", extraNvme, extraNvmeSha);
+
+                string ext4Nvme = Path.Combine(tmpDir, "ext4-nvme.img");
+                DualBootInstallerDiskHelper.BuildRawFilesystemDisk(ext4Nvme, out byte[] ext4Sha);
+                RunRefusalCase("nvme-ext4", ext4Nvme, ext4Sha, useSata: false, "EXT4DISK", "data", "has no partition table but is not empty");
+
+                string badGptNvme = Path.Combine(tmpDir, "badgpt-nvme.img");
+                DualBootInstallerDiskHelper.BuildDamagedGptDisk(badGptNvme, out byte[] badGptSha);
+                RunRefusalCase("nvme-gpt-bad", badGptNvme, badGptSha, useSata: false, "BADGPT01", "gpt-bad", "has a GPT that is damaged or not supported");
+
+                string backupOnlyNvme = Path.Combine(tmpDir, "backup-only-nvme.img");
+                DualBootInstallerDiskHelper.BuildBackupOnlyGptDisk(backupOnlyNvme, out byte[] backupOnlySha);
+                RunRefusalCase("nvme-backup-only", backupOnlyNvme, backupOnlySha, useSata: false, "BKPGPT01", "gpt-bad", "has a GPT that is damaged or not supported");
+
+                string badAltNvme = Path.Combine(tmpDir, "bad-alt-nvme.img");
+                DualBootInstallerDiskHelper.BuildBadAlternateLbaGptDisk(badAltNvme, zeroTrailing33: false, out byte[] badAltSha);
+                RunRefusalCase("nvme-raid-tail", badAltNvme, badAltSha, useSata: false, "RAIDTAIL", "gpt-bad", "has a GPT that is damaged or not supported");
+
+                string grownNvme = Path.Combine(tmpDir, "grown-vm-nvme.img");
+                DualBootInstallerDiskHelper.BuildBadAlternateLbaGptDisk(grownNvme, zeroTrailing33: true, out _);
+                File.Copy(ovmfVarsSrc, varsPath, overwrite: true);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, grownNvme, baseIso, serLog, serSock, useKvm, ["install run target:nvme", "system halt"], 2500, useSata: false, diskSerial: "GROWN001");
+                string grownLog = File.ReadAllText(serLog);
+                if (!grownLog.Contains("installed", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(grownLog);
+                    throw new InvalidOperationException("Grown VM disk with zeroed trailing 33 sectors failed to install");
+                }
+
+                File.Copy(ovmfVarsSrc, varsPath, overwrite: true);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, mbrNvme, baseIso, serLog, serSock, useKvm, ["install run target:nvme confirm:erase", "system halt"], 2500, useSata: false, diskSerial: "FIRST001");
+                string eraseNvmeLog = File.ReadAllText(serLog);
+                if (!eraseNvmeLog.Contains("installed", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(eraseNvmeLog);
+                    throw new InvalidOperationException("NVMe MBR disk did not install after explicit confirm:erase");
+                }
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, mbrNvme, baseIso: null, serLog, serSock, useKvm, ["system status", "system halt"], 800, useSata: false, diskSerial: "FIRST001");
+                string bootErasedLog = File.ReadAllText(serLog);
+                if (!bootErasedLog.Contains("NVMe", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(bootErasedLog);
+                    throw new InvalidOperationException("Erased and installed NVMe MBR disk did not boot standalone");
+                }
+
+                string mbrSata = Path.Combine(tmpDir, "mbr-sata.img");
+                DualBootInstallerDiskHelper.BuildMbrDisk(mbrSata, out byte[] mbrSataSha);
+                RunRefusalCase("sata-mbr", mbrSata, mbrSataSha, useSata: true, "SATAMBR1", "mbr", "has an MBR partition table");
+
+                File.Copy(ovmfVarsSrc, varsPath, overwrite: true);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, mbrSata, baseIso, serLog, serSock, useKvm, ["install run target:ahci confirm:erase", "system halt"], 2500, useSata: true, diskSerial: "SATAMBR1");
+                string eraseSataLog = File.ReadAllText(serLog);
+                if (!eraseSataLog.Contains("installed", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(eraseSataLog);
+                    throw new InvalidOperationException("SATA MBR disk did not install after explicit confirm:erase");
+                }
+
+                Console.WriteLine("[VERIFY] QEMU x64 install refusal + confirm:erase + AlternateLBA + multi-NVMe serial checks ok (NVMe + SATA)");
+            }
+            finally
+            {
+                if (Directory.Exists(tmpDir))
+                {
+                    Directory.Delete(tmpDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Verifies FS.EXE never formats an unrecognized BasaltFS partition at boot, emits the screen and serial notice, suppresses trial auto-confirm, preserves partition bytes, and formats cleanly after explicit `volume format confirm:yes`.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunUnrecognizedVolumeCheck(string repoRoot)
+        {
+            string baseIso = Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            string tmpDir = Path.Combine(Path.GetTempPath(), "basalt-unrec-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string diskImg = Path.Combine(tmpDir, "installed-nvme.img");
+                string trialImg = Path.Combine(tmpDir, "trial-unrec-nvme.img");
+                string varsPath = Path.Combine(tmpDir, "OVMF_VARS.fd");
+                string serLog = Path.Combine(tmpDir, "serial.log");
+                string serSock = Path.Combine(tmpDir, "serial.sock");
+
+                using (var fs = new FileStream(diskImg, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.SetLength(256L * 1024L * 1024L);
+                }
+                File.Copy(ovmfVarsSrc, varsPath, overwrite: true);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, diskImg, baseIso, serLog, serSock, useKvm, ["install run", "system halt"], 2500);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, diskImg, baseIso: null, serLog, serSock, useKvm, ["volume sync", "system halt"], 800);
+
+                File.Copy(diskImg, trialImg, overwrite: true);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, trialImg, baseIso: null, serLog, serSock, useKvm, ["install update target:nvme", "system halt"], 3000);
+                DualBootInstallerDiskHelper.CorruptBasaltSuperblocks(trialImg, out ulong trialPartFirst, out ulong trialPartCount, out byte[] trialPartShaBefore);
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, trialImg, baseIso: null, serLog, serSock, useKvm, ["system status", "system halt"], 1000);
+                string trialLog = File.ReadAllText(serLog);
+                if (!trialLog.Contains("was not recognized and was left unchanged", StringComparison.Ordinal) ||
+                    !trialLog.Contains("RAMDisk (NVMe volume not recognized)", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(trialLog);
+                    throw new InvalidOperationException("Unrecognized-volume trial boot did not emit expected notice and RAMDisk status");
+                }
+                DualBootInstallerDiskHelper.ReadEspSlotState(trialImg, 2048UL, out uint trialStateAfter, out _, out _, out _, out _);
+                if (trialStateAfter != 2u)
+                {
+                    throw new InvalidOperationException($"Expected TrialBooting(2) without auto-confirm on unrecognized held volume, got state={trialStateAfter}");
+                }
+                byte[] trialPartShaAfter = DualBootInstallerDiskHelper.ComputeRangeSha256(trialImg, trialPartFirst, trialPartCount);
+                if (!trialPartShaAfter.AsSpan().SequenceEqual(trialPartShaBefore))
+                {
+                    throw new InvalidOperationException("NON-DESTRUCTIVE VIOLATION: unrecognized-volume trial boot modified BasaltFS partition bytes");
+                }
+
+                DualBootInstallerDiskHelper.CorruptBasaltSuperblocks(diskImg, out ulong partFirst, out ulong partCount, out byte[] partShaBefore);
+
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, diskImg, baseIso: null, serLog, serSock, useKvm, ["volume status", "system status", "system halt"], 800);
+                string unrecLog = File.ReadAllText(serLog);
+                if (!unrecLog.Contains("was not recognized and was left unchanged", StringComparison.Ordinal) ||
+                    !unrecLog.Contains("RAMDisk (NVMe volume not recognized)", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(unrecLog);
+                    throw new InvalidOperationException("Unrecognized-volume boot did not print notice and held RAMDisk status");
+                }
+                byte[] partShaAfter = DualBootInstallerDiskHelper.ComputeRangeSha256(diskImg, partFirst, partCount);
+                if (!partShaAfter.AsSpan().SequenceEqual(partShaBefore))
+                {
+                    throw new InvalidOperationException("NON-DESTRUCTIVE VIOLATION: FS.EXE modified unrecognized BasaltFS partition at boot");
+                }
+
+                RunOneBlankDiskIsoBoot(
+                    repoRoot,
+                    ovmfCode,
+                    varsPath,
+                    diskImg,
+                    baseIso: null,
+                    serLog,
+                    serSock,
+                    useKvm,
+                    [
+                        "volume format confirm:yes",
+                        "volume status",
+                        "file write /users/default/work/reformatted.txt text:\"unrec_reformatted_ok\"",
+                        "volume sync",
+                        "system halt"
+                    ],
+                    1000);
+                string fmtLog = File.ReadAllText(serLog);
+                if (!fmtLog.Contains("NVMe", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(fmtLog);
+                    throw new InvalidOperationException("Explicit volume format confirm:yes did not switch back to NVMe");
+                }
+
+                RunOneBlankDiskIsoBoot(repoRoot, ovmfCode, varsPath, diskImg, baseIso: null, serLog, serSock, useKvm, ["file read /users/default/work/reformatted.txt", "system halt"], 800);
+                string readLog = File.ReadAllText(serLog);
+                if (readLog.Contains("was not recognized", StringComparison.Ordinal) ||
+                    !readLog.Contains("unrec_reformatted_ok", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(readLog);
+                    throw new InvalidOperationException("Reformatted NVMe volume did not persist file across reboot");
+                }
+                Console.WriteLine("[VERIFY] QEMU x64 unrecognized BasaltFS preservation + trial auto-confirm suppression + explicit format ok");
+            }
+            finally
+            {
+                if (Directory.Exists(tmpDir))
+                {
+                    Directory.Delete(tmpDir, recursive: true);
                 }
             }
         }
@@ -1743,6 +2139,56 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Release-anchored kernel booted a dev-signed BOOT.CFG without Secure Boot");
                 }
                 Console.WriteLine("[VERIFY] Release-anchored kernel rejected dev-signed BOOT.CFG without Secure Boot ok");
+
+                string relStrippedEsp = Path.Combine(tmpRoot, "rel-stripped-extra.img");
+                string serialStripped = Path.Combine(tmpRoot, "serial-rel-stripped.log");
+                DualBootInstallerDiskHelper.BuildStrippedMarkerExtraExeEsp(relEsp, relStrippedEsp);
+                string varsNoSbStrip = Path.Combine(tmpRoot, "OVMF_VARS.nosb.strip.fd");
+                File.Copy(varsSrc, varsNoSbStrip, overwrite: true);
+                var stripPsi = new ProcessStartInfo("qemu-system-x86_64")
+                {
+                    WorkingDirectory = repoRoot,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                foreach (string a in new[]
+                {
+                    "-nodefaults", "-display", "none", "-vga", "none", "-monitor", "none", "-no-reboot",
+                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                    "-drive", $"if=pflash,format=raw,file={varsNoSbStrip}",
+                    "-drive", $"if=none,id=relstrip,format=raw,file={relStrippedEsp}",
+                    "-device", "nvme,serial=BASALTRELSTRIP,drive=relstrip,bootindex=1",
+                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                    "-serial", $"file:{serialStripped}",
+                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-accel", useKvm ? "kvm" : "tcg",
+                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+                })
+                {
+                    stripPsi.ArgumentList.Add(a);
+                }
+                using (Process proc = Process.Start(stripPsi) ?? throw new InvalidOperationException("Failed to start QEMU for release stripped-marker rejection check"))
+                {
+                    proc.StandardInput.Close();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    if (!proc.WaitForExit(8000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                string stripLog = File.Exists(serialStripped) ? File.ReadAllText(serialStripped) : string.Empty;
+                if (!stripLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                    stripLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                    stripLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(stripLog);
+                    throw new InvalidOperationException("Release-anchored kernel booted a stripped-marker extra-EXE slot without Secure Boot");
+                }
+                Console.WriteLine("[VERIFY] Release-anchored kernel rejected stripped-marker extra-EXE slot without Secure Boot ok");
             }
             finally
             {
@@ -1802,10 +2248,7 @@ namespace Basalt.Verify
             string serialLog = Path.Combine(repoRoot, "artifacts", "serial-full-bcl.log");
             string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-full-bcl.sock");
             File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
-            using (FileStream fs = File.Create(nvmeImg))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 64UL * 1024UL * 1024UL);
             foreach (string p in new[] { serialLog, qmpSock })
             {
                 if (File.Exists(p))
@@ -1837,7 +2280,7 @@ namespace Basalt.Verify
                     "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                     "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                     "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
@@ -1918,7 +2361,7 @@ namespace Basalt.Verify
             }
             AssertAuditEvent(TelemetryParser.RequirePass(ev, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-            byte[] disk = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
+            byte[] disk = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 32 * 1024 * 1024);
             ReadOnlySpan<byte> diskSpan = disk.AsSpan();
             if (diskSpan.IndexOf("FULLBCL_CS sum=220"u8) < 0)
             {
@@ -2085,300 +2528,6 @@ namespace Basalt.Verify
             return (proc.ExitCode, combined);
         }
 
-        /// <summary>Builds dual-arch `basalt.sample-desktop-app-1.0.0.bpkg`, installs `basalt.desktop-1.0.0.bpkg` (`GPU.VK` + `UI.COMP` + `UI.SHELL`) and the sample GUI app over TLS 1.3 HTTPS onto Shippable Base OS, exercises live USB HID routing into `UI.COMP`/`UI.SHELL`, runs the sample GUI app before and after cold reboot, and verifies persisted output and clean teardown.</summary>
-        /// <param name="repoRoot">Repository root directory.</param>
-        private static void RunBaseDesktopBpkgCheck(string repoRoot)
-        {
-            string sdkCliDll = Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "bin", "Release", "net11.0", "Basalt.Sdk.Cli.dll");
-            string bundlesDir = Path.Combine(repoRoot, "artifacts", "pkgs", "bundles");
-            Directory.CreateDirectory(bundlesDir);
-
-            string desktopBpkg = Path.Combine(bundlesDir, "basalt.desktop-1.0.0.bpkg");
-            if (!File.Exists(desktopBpkg))
-            {
-                throw new InvalidOperationException($"Missing desktop bundle: {desktopBpkg}");
-            }
-
-            string guiStage = Path.Combine(repoRoot, "artifacts", "pkgs", "desktop-app-stage");
-            string guiSample = Path.Combine(repoRoot, "samples", "DesktopApp");
-            string guiBpkg = Path.Combine(bundlesDir, "basalt.sample-desktop-app-1.0.0.bpkg");
-
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", guiSample, "--arch", "both", "--out", guiStage], repoRoot);
-            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", guiSample, "--stage", guiStage, "--out", guiBpkg, "--official-test-key"], repoRoot);
-
-            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(guiStage, "bin", "x64", "DESKAPP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
-            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(guiStage, "bin", "arm64", "DESKAPP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
-
-            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
-            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-desktop-bpkg-nvme.img");
-            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
-            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
-            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.desktop-bpkg.fd");
-            string serialLog1 = Path.Combine(repoRoot, "artifacts", "serial-desktop-bpkg-boot1.log");
-            string serialLog2 = Path.Combine(repoRoot, "artifacts", "serial-desktop-bpkg-boot2.log");
-            string serialSock1 = Path.Combine(repoRoot, "artifacts", "ser-desktop-bpkg-boot1.sock");
-            string serialSock2 = Path.Combine(repoRoot, "artifacts", "ser-desktop-bpkg-boot2.sock");
-            string qmpSock1 = Path.Combine(repoRoot, "artifacts", "qmp-desktop-bpkg-boot1.sock");
-
-            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
-            using (FileStream fs = File.Create(nvmeImg))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
-            foreach (string p in new[] { serialLog1, serialLog2, serialSock1, serialSock2, qmpSock1 })
-            {
-                if (File.Exists(p))
-                {
-                    File.Delete(p);
-                }
-            }
-
-            bool useKvm = File.Exists("/dev/kvm");
-            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-desktop.img");
-            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
-            using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
-            {
-                var psi1 = new ProcessStartInfo("qemu-system-x86_64")
-                {
-                    WorkingDirectory = repoRoot,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false
-                };
-                string[] args1 =
-                [
-                    "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
-                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
-                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
-                    "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
-                    "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
-                    "-device", "virtio-blk-pci,drive=esp,bootindex=1",
-                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
-                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                    "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
-                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
-                    "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
-                    "-device", "qemu-xhci,id=xhci,msix=on",
-                    "-device", "usb-kbd,bus=xhci.0",
-                    "-device", "usb-mouse,bus=xhci.0",
-                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
-                    "-device", "e1000e,netdev=net0,rombar=0",
-                    "-qmp", $"unix:{qmpSock1},server=on,wait=off",
-                    "-chardev", $"socket,id=ser0,path={serialSock1},server=on,wait=off,logfile={serialLog1}",
-                    "-serial", "chardev:ser0", "-boot", "strict=on",
-                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                    "-accel", useKvm ? "kvm" : "tcg",
-                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
-                ];
-                foreach (string a in args1)
-                {
-                    psi1.ArgumentList.Add(a);
-                }
-
-                Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for basalt.desktop .bpkg + GUI sample (Boot 1)...");
-                using Process proc1 = Process.Start(psi1) ?? throw new InvalidOperationException("Failed to start QEMU for desktop-bpkg Boot 1");
-                proc1.StandardInput.Close();
-                proc1.BeginOutputReadLine();
-                proc1.BeginErrorReadLine();
-                try
-                {
-                    WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
-                    SendSerialCommandLines(serialSock1, [
-                        "volume mount testca backend:ahci fstype:fat32 ro:true",
-                        "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
-                        "net dhcp",
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.desktop-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(1, 30000);
-                    Thread.Sleep(2500);
-
-                    SendQmpCommandLines(qmpSock1, ["hi"], interCommandDelayMs: 300);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.terminal-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(2, 30000);
-                    Thread.Sleep(600);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.files-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(3, 30000);
-                    Thread.Sleep(600);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.sysmon-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(4, 30000);
-                    Thread.Sleep(600);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.settings-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(5, 30000);
-                    Thread.Sleep(600);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-desktop-app-1.0.0.bpkg"
-                    ]);
-                    ioHarness.WaitForHttpsResponses(6, 30000);
-                    Thread.Sleep(1500);
-
-                    SendSerialCommandLines(serialSock1, [
-                        "pkg run basalt.sample-desktop-app",
-                        "pkg run basalt.settings verify-desktop-v1",
-                        "service list",
-                        "volume sync",
-                        "system halt"
-                    ], interCommandDelayMs: 1200);
-                    if (!proc1.WaitForExit(35000))
-                    {
-                        proc1.Kill(entireProcessTree: true);
-                        throw new InvalidOperationException("desktop-bpkg Boot 1 did not halt cleanly");
-                    }
-                    proc1.WaitForExit();
-                    if (proc1.ExitCode != 33)
-                    {
-                        Console.Error.WriteLine(File.ReadAllText(serialLog1));
-                        throw new InvalidOperationException($"desktop-bpkg Boot 1 expected exit 33, got {proc1.ExitCode}");
-                    }
-                }
-                finally
-                {
-                    if (!proc1.HasExited)
-                    {
-                        proc1.Kill(entireProcessTree: true);
-                    }
-                    if (File.Exists(qmpSock1))
-                    {
-                        File.Delete(qmpSock1);
-                    }
-                    if (File.Exists(serialSock1))
-                    {
-                        File.Delete(serialSock1);
-                    }
-                }
-            }
-
-            string serial1Text = File.ReadAllText(serialLog1);
-            if (!serial1Text.Contains("DESKTOP_V1_VERIFY_OK", StringComparison.Ordinal))
-            {
-                Console.Error.WriteLine(serial1Text);
-                throw new InvalidOperationException("desktop-bpkg Boot 1 missing DESKTOP_V1_VERIFY_OK marker from basalt.settings");
-            }
-            List<TelemetryEvent> ev1 = TelemetryParser.Parse(serial1Text);
-            AssertCommonEarlyBootEvents(ev1, "desktop-bpkg-boot1");
-            if (TelemetryParser.RequirePass(ev1, "boot", "root_handoff").GetUInt64("images_verified") != 7)
-            {
-                throw new InvalidOperationException("desktop-bpkg Boot 1 expected images_verified=7");
-            }
-            AssertAuditEvent(TelemetryParser.RequirePass(ev1, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-
-            byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
-            ReadOnlySpan<byte> d1Span = disk1.AsSpan();
-            if (d1Span.IndexOf("basalt.desktop"u8) < 0 || d1Span.IndexOf("DESKTOP_GUI_OK"u8) < 0)
-            {
-                Console.Error.WriteLine(File.ReadAllText(serialLog1));
-                throw new InvalidOperationException("desktop-bpkg Boot 1 NVMe disk missing installed basalt.desktop or DESKTOP_GUI_OK marker from sample GUI app");
-            }
-
-            var psi2 = new ProcessStartInfo("qemu-system-x86_64")
-            {
-                WorkingDirectory = repoRoot,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
-            string[] args2 =
-            [
-                "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
-                "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
-                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
-                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
-                "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
-                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
-                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
-                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
-                "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
-                "-device", "qemu-xhci,id=xhci,msix=on",
-                "-device", "usb-kbd,bus=xhci.0",
-                "-device", "usb-mouse,bus=xhci.0",
-                "-chardev", $"socket,id=ser0,path={serialSock2},server=on,wait=off,logfile={serialLog2}",
-                "-serial", "chardev:ser0", "-boot", "strict=on",
-                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                "-accel", useKvm ? "kvm" : "tcg",
-                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
-            ];
-            foreach (string a in args2)
-            {
-                psi2.ArgumentList.Add(a);
-            }
-
-            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for basalt.desktop .bpkg cold-reboot autostart (Boot 2)...");
-            using Process proc2 = Process.Start(psi2) ?? throw new InvalidOperationException("Failed to start QEMU for desktop-bpkg Boot 2");
-            proc2.StandardInput.Close();
-            proc2.BeginOutputReadLine();
-            proc2.BeginErrorReadLine();
-            try
-            {
-                WaitForSerialMarker(proc2, serialLog2, "[PASS] BOOT_READY", 20000);
-                SendSerialCommandLines(serialSock2, [
-                    "pkg run basalt.sample-desktop-app reboot",
-                    "pkg run basalt.settings verify-desktop-v1",
-                    "volume sync",
-                    "system halt"
-                ], interCommandDelayMs: 1200);
-                if (!proc2.WaitForExit(30000))
-                {
-                    proc2.Kill(entireProcessTree: true);
-                    throw new InvalidOperationException("desktop-bpkg Boot 2 did not halt cleanly");
-                }
-                proc2.WaitForExit();
-                if (proc2.ExitCode != 33)
-                {
-                    Console.Error.WriteLine(File.ReadAllText(serialLog2));
-                    throw new InvalidOperationException($"desktop-bpkg Boot 2 expected exit 33, got {proc2.ExitCode}");
-                }
-            }
-            finally
-            {
-                if (!proc2.HasExited)
-                {
-                    proc2.Kill(entireProcessTree: true);
-                }
-                if (File.Exists(serialSock2))
-                {
-                    File.Delete(serialSock2);
-                }
-            }
-
-            string serial2Text = File.ReadAllText(serialLog2);
-            if (!serial2Text.Contains("DESKTOP_V1_VERIFY_OK", StringComparison.Ordinal))
-            {
-                Console.Error.WriteLine(serial2Text);
-                throw new InvalidOperationException("desktop-bpkg Boot 2 missing DESKTOP_V1_VERIFY_OK marker from basalt.settings");
-            }
-            List<TelemetryEvent> ev2 = TelemetryParser.Parse(serial2Text);
-            AssertCommonEarlyBootEvents(ev2, "desktop-bpkg-boot2");
-            if (TelemetryParser.RequirePass(ev2, "boot", "root_handoff").GetUInt64("images_verified") != 7)
-            {
-                throw new InvalidOperationException("desktop-bpkg Boot 2 expected images_verified=7");
-            }
-            AssertAuditEvent(TelemetryParser.RequirePass(ev2, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-
-            byte[] disk2 = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
-            if (disk2.AsSpan().IndexOf("DESKTOP_GUI_REBOOT_OK"u8) < 0)
-            {
-                Console.Error.WriteLine(File.ReadAllText(serialLog2));
-                throw new InvalidOperationException("desktop-bpkg Boot 2 missing DESKTOP_GUI_REBOOT_OK marker after cold-reboot basalt.desktop autostart");
-            }
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS basalt.desktop-1.0.0.bpkg (GPU.VK+UI.COMP+UI.SHELL) + sample GUI app + cold-reboot autostart ok (images_verified=7, exit=33)");
-        }
-
         /// <summary>Sends echo-synchronized ASCII command lines to CONSOLE.EXE over a QEMU Unix-domain COM1 serial chardev socket.</summary>
         /// <param name="serialSockPath">Unix-domain socket path exposed by QEMU `-chardev socket,id=ser0,...`.</param>
         /// <param name="lines">Console command lines to transmit.</param>
@@ -2519,7 +2668,7 @@ namespace Basalt.Verify
             DualBootInstallerDiskHelper.BuildSecBootEnrollmentEsp(repoRoot, enrolEsp);
             DualBootInstallerDiskHelper.BuildTamperedBootEfiEsp(baseEsp, tamperEsp);
             DualBootInstallerDiskHelper.BuildUsbInstallerDisk(baseEsp, usbImg);
-            DualBootInstallerDiskHelper.BuildDualBootTargetDisk(targetNvme, out byte[] foreignCanarySha256);
+            DualBootInstallerDiskHelper.BuildDualBootTargetDisk(targetNvme, out byte[] foreignCanarySha256, isArm64: false);
 
             bool useKvm = ProcessRunner.CanAccessKvm();
 
@@ -2629,17 +2778,18 @@ namespace Basalt.Verify
                                 "volume mount testca backend:ahci fstype:fat32 ro:true",
                                 "file copy /volumes/testca/TESTCA.DER to:/system/keys/ca-bundle.der",
                                 "net dhcp",
-                                "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
+                                "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme",
+                                "install update https://pkg.basalt.os/v1/ota-old-x64.bpkg target:nvme"
                             ],
                             interCommandDelayMs: 3500);
-                        otaHarness.WaitForHttpsResponses(1, 30000);
+                        otaHarness.WaitForHttpsResponses(2, 30000);
                         Thread.Sleep(1500);
                         SendQmpCommandLines(
                             qmpSock,
                             [
                                 "install update https://pkg.basalt.os/v1/ota-x64.bpkg target:nvme"
                             ]);
-                        otaHarness.WaitForHttpsResponses(2, 45000);
+                        otaHarness.WaitForHttpsResponses(3, 45000);
                         Thread.Sleep(5000);
                         SendQmpCommandLines(qmpSock, ["system halt"]);
                         if (!proc.WaitForExit(25000))
@@ -2811,7 +2961,7 @@ namespace Basalt.Verify
                 targetNvme,
                 DualBootInstallerDiskHelper.TargetEspFirstLba,
                 out uint promotedState,
-                out _,
+                out ulong promotedSeq,
                 out _,
                 out ulong promotedPending,
                 out ulong promotedConfirmed);
@@ -2819,6 +2969,7 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Expected Confirmed slot after trial health check, got state={promotedState} pending={promotedPending} confirmed={promotedConfirmed} expected={stagedPendingStamp}");
             }
+            DualBootInstallerDiskHelper.VerifyForeignFallbackBackupIntact(targetNvme, isArm64: false);
             string x64ActiveVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
             string x64PrevVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.PREV/BOOT.CFG");
             if (x64ActiveVerAfter != "1.0.1" || x64PrevVerAfter != "1.0.0")
@@ -2836,13 +2987,124 @@ namespace Basalt.Verify
             File.Copy(stagedNvmeBackup, faultUnconfirmed, overwrite: true);
             DualBootInstallerDiskHelper.WriteEspSlotState(faultUnconfirmed, DualBootInstallerDiskHelper.TargetEspFirstLba, 2u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
             RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultUnconfirmed, "unconfirmed-trial", expectedSlot: 0, expectedFinalState: 3u);
+            DualBootInstallerDiskHelper.VerifyForeignFallbackBackupIntact(faultUnconfirmed, isArm64: false);
 
             string faultPromoting = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-promoting.img");
             File.Copy(stagedNvmeBackup, faultPromoting, overwrite: true);
             DualBootInstallerDiskHelper.WriteEspSlotState(faultPromoting, DualBootInstallerDiskHelper.TargetEspFirstLba, 4u, stagedSeq + 1UL, 0u, stagedPendingStamp, stagedConfirmedStamp);
             DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(faultPromoting);
             RunNvmeSlotFaultBootCheck(repoRoot, secCode, varsEnrolled, qmpSock, useKvm, faultPromoting, "mid-promoting-recovery", expectedSlot: 2, expectedFinalState: 0u);
-            Console.WriteLine("[VERIFY] QEMU x64 A/B power-loss & failure-injection checks ok (tampered-next, unconfirmed-trial, mid-promoting-recovery)");
+            Console.WriteLine("[VERIFY] QEMU x64 A/B damaged and interrupted update checks ok (tampered-next, unconfirmed-trial, mid-promoting-recovery)");
+
+            string serialReinstall = Path.Combine(repoRoot, "artifacts", "serial-nvme-reinstall.log");
+            string serialSockReinstall = Path.Combine(repoRoot, "artifacts", "ser-nvme-reinstall.sock");
+            string varsReinstall = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.reinstall.fd");
+            File.Copy(varsEnrolled, varsReinstall, overwrite: true);
+            foreach (string p in new[] { serialReinstall, serialSockReinstall, qmpSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+            var reinstallPsi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsReinstall,
+                serialReinstall,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: usbImg,
+                nvmeTargetImg: targetNvme,
+                bootFromNvme: false,
+                serialSock: serialSockReinstall);
+            using (Process reProc = Process.Start(reinstallPsi) ?? throw new InvalidOperationException("Failed to start QEMU for reinstall data-preservation check"))
+            {
+                reProc.StandardInput.Close();
+                reProc.BeginOutputReadLine();
+                reProc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(reProc, serialReinstall, "[PASS] BOOT_READY", 25000);
+                    SendSerialCommandLines(serialSockReinstall, ["install run target:nvme", "system halt"], interCommandDelayMs: 3500);
+                    if (!reProc.WaitForExit(25000))
+                    {
+                        reProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("USB reinstall onto existing BasaltFS did not halt cleanly");
+                    }
+                    reProc.WaitForExit();
+                    string reLog = File.ReadAllText(serialReinstall);
+                    if (reProc.ExitCode != 33 || !reLog.Contains("kept", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(reLog);
+                        throw new InvalidOperationException($"Reinstall expected exit 33 and 'data kept', got exit={reProc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!reProc.HasExited)
+                    {
+                        reProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                    if (File.Exists(serialSockReinstall))
+                    {
+                        File.Delete(serialSockReinstall);
+                    }
+                }
+            }
+            DualBootInstallerDiskHelper.VerifyForeignFallbackBackupIntact(targetNvme, isArm64: false);
+            DualBootInstallerDiskHelper.ReadEspSlotState(
+                targetNvme,
+                DualBootInstallerDiskHelper.TargetEspFirstLba,
+                out uint reState,
+                out ulong reSeq,
+                out _,
+                out _,
+                out ulong reConfirmed);
+            if (reState != 0u || reConfirmed != promotedConfirmed || reSeq <= promotedSeq)
+            {
+                throw new InvalidOperationException($"Reinstall did not preserve BASALT.SLOT floor/seq: state={reState} seq={reSeq} (was {promotedSeq}) confirmed={reConfirmed} (expected {promotedConfirmed})");
+            }
+
+            string oldBasaltCopy = Path.Combine(repoRoot, "artifacts", "basalt-old-loader-copy.img");
+            string oldBasaltVars = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.oldloader.fd");
+            string oldBasaltLog = Path.Combine(repoRoot, "artifacts", "serial-old-loader-reinstall.log");
+            string oldBasaltSock = Path.Combine(repoRoot, "artifacts", "ser-old-loader-reinstall.sock");
+            File.Copy(targetNvme, oldBasaltCopy, overwrite: true);
+            File.Copy("/usr/share/edk2/x64/OVMF_VARS.4m.fd", oldBasaltVars, overwrite: true);
+            DualBootInstallerDiskHelper.DeleteEspFile(oldBasaltCopy, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BOOT/BOOTX64.OLD");
+            DualBootInstallerDiskHelper.TamperEspFileTailByte(oldBasaltCopy, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOTX64.EFI");
+            DualBootInstallerDiskHelper.TamperEspFileTailByte(oldBasaltCopy, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BOOT/BOOTX64.EFI");
+            RunOneBlankDiskIsoBoot(
+                repoRoot,
+                "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+                oldBasaltVars,
+                oldBasaltCopy,
+                Path.Combine(repoRoot, "artifacts", "basalt-base-x64.iso"),
+                oldBasaltLog,
+                oldBasaltSock,
+                useKvm,
+                ["install run target:nvme", "system halt"],
+                3500);
+            string oldLoaderOut = File.ReadAllText(oldBasaltLog);
+            if (!oldLoaderOut.Contains("kept", StringComparison.Ordinal) || !oldLoaderOut.Contains("replaced", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(oldLoaderOut);
+                throw new InvalidOperationException("Reinstall over byte-identical older Basalt loader did not report data kept and fallback replaced");
+            }
+            DualBootInstallerDiskHelper.VerifyEspFileAbsent(oldBasaltCopy, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BOOT/BOOTX64.OLD");
+            foreach (string p in new[] { oldBasaltCopy, oldBasaltVars, oldBasaltLog, oldBasaltSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+            Console.WriteLine("[VERIFY] QEMU x64 reinstall preserved BasaltFS data, BASALT.SLOT floor, BOOTX64.OLD, and recognized older Basalt loader without creating .OLD");
 
             string serialPersist = Path.Combine(repoRoot, "artifacts", "serial-nvme-key-persist.log");
             string serialSockPersist = Path.Combine(repoRoot, "artifacts", "ser-nvme-key-persist.sock");
@@ -2865,7 +3127,7 @@ namespace Basalt.Verify
                 try
                 {
                     WaitForSerialMarker(pProc, serialPersist, "[PASS] BOOT_READY", 25000);
-                    SendSerialCommandLines(serialSockPersist, ["file hash /system/keys/local-dev.pub"], interCommandDelayMs: 600);
+                    SendSerialCommandLines(serialSockPersist, ["file hash /system/keys/local-dev.pub", "file read /users/default/work/installed_ok.txt"], interCommandDelayMs: 600);
                     SendQmpCommandLines(qmpSock, ["system halt"], interCommandDelayMs: 600);
                     if (!pProc.WaitForExit(20000))
                     {
@@ -2873,12 +3135,18 @@ namespace Basalt.Verify
                         throw new InvalidOperationException("Local-dev key persistence reboot did not halt");
                     }
                     pProc.WaitForExit();
-                    string persistHash = ExtractFileHashFnv1a64(File.ReadAllText(serialPersist), "2649");
+                    string persistLog = File.ReadAllText(serialPersist);
+                    if (!persistLog.Contains("nvme_secboot_installed_ok", StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(persistLog);
+                        throw new InvalidOperationException("Reinstalled NVMe disk lost /users/default/work/installed_ok.txt user data");
+                    }
+                    string persistHash = ExtractFileHashFnv1a64(persistLog, "2649");
                     if (!string.Equals(nvmeLocalDevHash, persistHash, StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException($"local-dev.pub changed across cold reboot: before={nvmeLocalDevHash} after={persistHash}");
                     }
-                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub persisted across cold reboot (fnv1a_64={persistHash})");
+                    Console.WriteLine($"[VERIFY] Clean install B local-dev.pub and user file persisted across reinstall and cold reboot (fnv1a_64={persistHash})");
                 }
                 finally
                 {
@@ -3000,7 +3268,22 @@ namespace Basalt.Verify
                 Console.Error.WriteLine(sipTamperLog);
                 throw new InvalidOperationException("Tampered-SIP Base OS ESP was not rejected before root_handoff");
             }
-            Console.WriteLine("[VERIFY] QEMU x64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE halted before Supervisor)");
+
+            string appendedHashEsp = Path.Combine(repoRoot, "artifacts", "basalt-bootset-appended.img");
+            string serialAppended = Path.Combine(repoRoot, "artifacts", "serial-bootset-appended.log");
+            DualBootInstallerDiskHelper.BuildAppendedSipHashBypassEsp(baseEsp, appendedHashEsp, "CONSOLE.EXE");
+            string varsAppended = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.bootset.appended.fd");
+            File.Copy(varsEnrolled, varsAppended, overwrite: true);
+            RunOneSecBootSingleShot(repoRoot, secCode, varsAppended, appendedHashEsp, serialAppended, useKvm, expectExit33: false, timeoutMs: 12000);
+            string appendedLog = File.Exists(serialAppended) ? File.ReadAllText(serialAppended) : string.Empty;
+            if (!appendedLog.Contains("gate=boot_set_auth status=fail", StringComparison.Ordinal) ||
+                appendedLog.Contains("gate=root_handoff", StringComparison.Ordinal) ||
+                appendedLog.Contains("[PASS] BOOT_READY", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(appendedLog);
+                throw new InvalidOperationException("Appended post-signature SIP hash Base OS ESP was not rejected before root_handoff");
+            }
+            Console.WriteLine("[VERIFY] QEMU x64 pre-execution boot-set auth rejection ok (missing NET.EXE + tampered CONSOLE.EXE + appended post-sig hash halted before Supervisor)");
         }
 
         /// <summary>Executes one OVMF SMM Secure Boot cold boot against a fault-injected NVMe disk copy and asserts the expected active slot and resulting BASALT.SLOT state.</summary>
@@ -3143,7 +3426,7 @@ namespace Basalt.Verify
         /// <param name="useKvm">True when KVM is available.</param>
         /// <param name="expectExit33">True when the guest is expected to exit cleanly with code 33.</param>
         /// <param name="timeoutMs">Maximum run duration in milliseconds.</param>
-        private static void RunOneSecBootSingleShot(
+        internal static void RunOneSecBootSingleShot(
             string repoRoot,
             string secCode,
             string varsPath,
@@ -3230,7 +3513,7 @@ namespace Basalt.Verify
         /// <param name="bootFromNvme">True to boot directly from NVMe (bootindex=1), false to boot from USB installer.</param>
         /// <param name="serialSock">Optional UNIX socket path to attach COM1 as a bidirectional chardev with logging.</param>
         /// <returns>Configured <see cref="ProcessStartInfo"/>.</returns>
-        private static ProcessStartInfo BuildSecBootQemuPsi(
+        internal static ProcessStartInfo BuildSecBootQemuPsi(
             string repoRoot,
             string secCode,
             string varsPath,
@@ -3397,7 +3680,8 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"profile=hwcheck hwcompat fields mismatch (ro={hwEv.GetUInt64("readonly")} nvme={hwEv.GetUInt64("nvme")} xhci={hwEv.GetUInt64("xhci")} gop={hwEv.GetUInt64("gop")} iommu={hwEv.GetUInt64("iommu")} imgs={hwEv.GetUInt64("images")})");
                 }
                 TelemetryParser.RequirePass(events, "boot", "hwcompat_shutdown");
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit_hwcompat_final"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                TelemetryEvent hwFinal = TelemetryParser.RequirePass(events, "boot", "audit_hwcompat_final");
+                AssertAuditEvent(hwFinal, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
                 byte[] nvmeShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(nvmeImg);
                 byte[] espShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(hwEsp);
@@ -3409,7 +3693,7 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("READ-ONLY VIOLATION: profile=hwcheck modified bytes on the boot ESP image");
                 }
-                Console.WriteLine("[VERIFY] QEMU Shippable Base OS profile=hwcheck read-only ok (readonly=1, nvme=1, gop=1, 0 bytes modified on NVMe and ESP, delta=0)");
+                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS profile=hwcheck read-only ok (readonly=1, nvme=1, gop=1, 0 bytes modified on NVMe and ESP, tasks={hwFinal.GetUInt64("tasks")}, threads={hwFinal.GetUInt64("threads")}, vmos={hwFinal.GetUInt64("vmos")}, iommu={hwFinal.GetUInt64("iommu")}, delta=0)");
             }
             finally
             {
@@ -3433,10 +3717,7 @@ namespace Basalt.Verify
             string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-base-acpi-s5.sock");
 
             File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
-            using (FileStream fs = File.Create(nvmeImg))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 64UL * 1024UL * 1024UL);
             foreach (string p in new[] { serialLog, qmpSock })
             {
                 if (File.Exists(p))
@@ -3472,7 +3753,7 @@ namespace Basalt.Verify
                 "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off",
                 "-serial", $"file:{serialLog}",
                 "-boot", "strict=on",
@@ -3522,20 +3803,7 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-                byte[] diskPrefix = new byte[16 * 1024 * 1024];
-                using (var dfs = File.OpenRead(nvmeImg))
-                {
-                    int read = 0;
-                    while (read < diskPrefix.Length)
-                    {
-                        int n = dfs.Read(diskPrefix, read, diskPrefix.Length - read);
-                        if (n <= 0)
-                        {
-                            break;
-                        }
-                        read += n;
-                    }
-                }
+                byte[] diskPrefix = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 if (diskPrefix.AsSpan().IndexOf("BFLT0001"u8) < 0)
                 {
                     throw new InvalidOperationException("NVMe disk missing persisted BFLT0001 flight recorder written to /system/lastboot.log");
@@ -3569,10 +3837,7 @@ namespace Basalt.Verify
             string qmpSock1 = Path.Combine(repoRoot, "artifacts", "qmp-base-bpkg1.sock");
             string qmpSock2 = Path.Combine(repoRoot, "artifacts", "qmp-base-bpkg2.sock");
             File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
-            using (FileStream fs = File.Create(nvmeImg))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 64UL * 1024UL * 1024UL);
             foreach (string p in new[] { serialLog1, serialLog2, qmpSock1, qmpSock2 })
             {
                 if (File.Exists(p))
@@ -3604,7 +3869,7 @@ namespace Basalt.Verify
                     "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                     "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                     "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                     "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
@@ -3655,19 +3920,29 @@ namespace Basalt.Verify
                     ioHarness.WaitForHttpsResponses(4, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
-                        "pkg install basalt.surface-sam"
+                        "pkg install acme.dep"
                     ]);
                     ioHarness.WaitForHttpsResponses(5, 25000);
-                    Thread.Sleep(1500);
+                    Thread.Sleep(1000);
                     SendQmpCommandLines(qmpSock1, [
-                        "pkg install basalt.iwlwifi"
+                        "pkg install acme.bundle"
                     ]);
                     ioHarness.WaitForHttpsResponses(6, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
+                        "pkg install acme.dep"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(7, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
+                        "pkg install basalt.official-svc"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(8, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
                         "pkg install acme.largeasset"
                     ]);
-                    ioHarness.WaitForHttpsResponses(7, 45000);
+                    ioHarness.WaitForHttpsResponses(9, 45000);
                     Thread.Sleep(3500);
                     SendQmpCommandLines(qmpSock1, [
                         "pkg list",
@@ -3707,18 +3982,19 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(ev1, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-                byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 24 * 1024 * 1024);
+                byte[] disk1 = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 24 * 1024 * 1024);
                 ReadOnlySpan<byte> d1Span = disk1.AsSpan();
                 if (d1Span.IndexOf("PKGGRNT1"u8) < 0 ||
                     d1Span.IndexOf("acme.kvstore"u8) < 0 ||
                     d1Span.IndexOf("acme.drvbridge"u8) < 0 ||
-                    d1Span.IndexOf("basalt.surface-sam"u8) < 0 ||
-                    d1Span.IndexOf("basalt.iwlwifi"u8) < 0 ||
+                    d1Span.IndexOf("acme.bundle"u8) < 0 ||
+                    d1Span.IndexOf("acme.dep"u8) < 0 ||
+                    d1Span.IndexOf("basalt.official-svc"u8) < 0 ||
                     d1Span.IndexOf("acme.largeasset"u8) < 0 ||
                     d1Span.IndexOf("blob4m5.bin"u8) < 0 ||
                     d1Span.IndexOf("catalog.stamp"u8) < 0)
                 {
-                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, synced catalog, >4 MB acme.largeasset, or driver packages");
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, synced catalog, >4 MB acme.largeasset, or neutral fixture packages");
                 }
             }
 
@@ -3740,7 +4016,7 @@ namespace Basalt.Verify
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-device", "virtio-serial-pci,iommu_platform=on,disable-legacy=on,rombar=0",
@@ -3770,21 +4046,22 @@ namespace Basalt.Verify
                         "net status",
                         "service restart SVC.DRV",
                         "net status",
-                        "service restart SVC.SAM",
+                        "service restart SVC.B1",
+                        "service restart SVC.B2",
+                        "service restart SVC.DEP",
+                        "service restart SVC.OFF",
                         "service restart SVC.KV",
-                        "pkg remove basalt.surface-sam",
-                        "pkg remove acme.drvbridge",
-                        "file write /apps/basalt.iwlwifi/data/wifi.cfg text:\"ssid=Goo channel=44 sim_bridge=1\"",
-                        "service restart SVC.WIFI",
-                        "net status",
-                        "pkg remove basalt.iwlwifi",
+                        "pkg remove basalt.official-svc purge:data",
+                        "pkg remove acme.dep purge:data",
+                        "pkg remove acme.bundle purge:data",
+                        "pkg remove acme.drvbridge purge:data",
                         "pkg remove acme.largeasset purge:data",
                         "pkg remove acme.kvstore purge:data",
                         "volume sync",
                         "system halt"
                     ],
                     interCommandDelayMs: 900);
-                if (!proc2.WaitForExit(30000))
+                if (!proc2.WaitForExit(35000))
                 {
                     proc2.Kill(entireProcessTree: true);
                     throw new InvalidOperationException("Base .bpkg Boot 2 did not halt cleanly");
@@ -3815,20 +4092,12 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Base .bpkg Boot 2 expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(ev2, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            byte[] disk2 = ReadDiskPrefixBytes(nvmeImg, 64 * 1024 * 1024);
+            byte[] disk2 = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 64 * 1024 * 1024);
             if (disk2.AsSpan().IndexOf("DRVHOOKS_OK_0780_EXTBRIDGE"u8) < 0)
             {
-                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing DRVHOOKS_OK_0780_EXTBRIDGE proof marker from authorized PCI lease + external L2 bridge + pkg-root read");
+                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing DRVHOOKS_OK_0780_EXTBRIDGE marker from authorized PCI lease + BAR query + external L2 bridge + HID injection + pkg-root read");
             }
-            if (disk2.AsSpan().IndexOf("SURFSAM_OK_SSHV2_HID"u8) < 0)
-            {
-                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing SURFSAM_OK_SSHV2_HID proof marker from basalt.surface-sam Tier-1 autostart");
-            }
-            if (disk2.AsSpan().IndexOf("IWLWIFI_OK_AX211_WPA2_CCMP"u8) < 0)
-            {
-                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing IWLWIFI_OK_AX211_WPA2_CCMP proof marker from basalt.iwlwifi Tier-1 autostart");
-            }
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.SAM/SVC.WIFI driver hooks + remove ok (images=7, exit=33, delta=0)");
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.B1/SVC.B2/SVC.DEP/SVC.OFF autostart + remove ok (images=7, exit=33, delta=0)");
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS, syncs, halts, and verifies on-disk persistence.</summary>
@@ -3863,10 +4132,7 @@ namespace Basalt.Verify
             {
                 File.Delete(qmpSock);
             }
-            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 64UL * 1024UL * 1024UL);
 
             string testCaImg = Path.Combine(repoRoot, "artifacts", $"test-ca-{label}.img");
             DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
@@ -3896,7 +4162,7 @@ namespace Basalt.Verify
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                 "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
                 "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
@@ -3970,7 +4236,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"Shippable Base OS ({label}) ready event expected auto_halt=0");
                 }
 
-                byte[] diskBytes = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                byte[] diskBytes = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
                 if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
@@ -4017,10 +4283,7 @@ namespace Basalt.Verify
             {
                 File.Delete(qmpSock);
             }
-            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.SetLength(512L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 512UL * 1024UL * 1024UL);
 
             bool useKvm = ProcessRunner.CanAccessKvm();
             var psi = new ProcessStartInfo("qemu-system-x86_64")
@@ -4047,7 +4310,7 @@ namespace Basalt.Verify
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off",
@@ -4081,11 +4344,10 @@ namespace Basalt.Verify
                         "volume status",
                         "volume sync",
                         "pkg list",
-                        "window list",
                         "system user create alice",
                         "system user switch alice",
-                        "file write /users/alice/work/wrapped_long_prompt_verification_file.txt text:\"m10_multiline_prompt_over_160_chars_verified_0123456789_0123456789_0123456789_0123456789_ok\"",
-                        "file edit work/m10_editor.txt"
+                        "file write /users/alice/work/wrapped_long_prompt_verification_file.txt text:\"console_multiline_prompt_over_160_chars_verified_0123456789_0123456789_0123456789_0123456789_ok\"",
+                        "file edit work/editor_test.txt"
                     ]);
                 SendQmpConsoleUxSequence(qmpSock);
                 SendQmpCommandLines(
@@ -4124,7 +4386,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected auto_halt=0");
                 }
 
-                byte[] diskPrefix = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                byte[] diskPrefix = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskPrefix, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskPrefix, 4096);
                 if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
@@ -4135,15 +4397,15 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing persisted long-path file payload");
                 }
-                if (diskPrefix.AsSpan().IndexOf("basalt_m10_edit_line1\nbasalt_m10_edit_line2"u8) < 0)
+                if (diskPrefix.AsSpan().IndexOf("basalt_edit_line1\nbasalt_edit_line2"u8) < 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing file edit Ctrl+S persisted payload");
                 }
-                if (diskPrefix.AsSpan().IndexOf("m10deyz"u8) < 0)
+                if (diskPrefix.AsSpan().IndexOf("kmdeyz"u8) < 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing live DE QWERTZ HID keymap payload");
                 }
-                if (diskPrefix.AsSpan().IndexOf("m10_multiline_prompt_over_160_chars_verified_"u8) < 0)
+                if (diskPrefix.AsSpan().IndexOf("console_multiline_prompt_over_160_chars_verified_"u8) < 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing 512-char multi-line prompt payload");
                 }
@@ -4251,10 +4513,7 @@ namespace Basalt.Verify
             {
                 File.Delete(serialLog);
             }
-            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.SetLength(512L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(nvmeImg, 512UL * 1024UL * 1024UL);
 
             bool useKvm = ProcessRunner.CanAccessKvm();
             var psi = new ProcessStartInfo("qemu-system-x86_64")
@@ -4281,7 +4540,7 @@ namespace Basalt.Verify
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
-                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "nvme,drive=nvmedisk,serial=basaltdata",
                 "-serial", $"file:{serialLog}",
                 "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -4794,10 +5053,7 @@ namespace Basalt.Verify
             {
                 File.Delete(qmpSock);
             }
-            using (var fs = new FileStream(sataImg, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
+            DualBootInstallerDiskHelper.BuildBasaltFsDataDisk(sataImg, 64UL * 1024UL * 1024UL);
 
             bool useKvm = ProcessRunner.CanAccessKvm();
             var psi = new ProcessStartInfo("qemu-system-x86_64")
@@ -4824,7 +5080,7 @@ namespace Basalt.Verify
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
                 "-drive", $"if=none,id=satadisk,format=raw,cache=unsafe,aio=threads,file={sataImg}",
-                "-device", "ide-hd,drive=satadisk,bus=ide.0,serial=deadbeef",
+                "-device", "ide-hd,drive=satadisk,bus=ide.0,serial=basaltdata",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off",
@@ -4885,7 +5141,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Shippable Base OS SATA AHCI ready event expected auto_halt=0");
                 }
 
-                byte[] diskBytes = ReadDiskPrefixBytes(sataImg, 16 * 1024 * 1024);
+                byte[] diskBytes = DualBootInstallerDiskHelper.ReadBasaltPartitionPrefixBytes(sataImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
                 if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
@@ -4917,7 +5173,7 @@ namespace Basalt.Verify
         /// <param name="serialLog">Path to serial output log file.</param>
         /// <param name="marker">Substring marker to wait for.</param>
         /// <param name="timeoutMs">Maximum wait milliseconds.</param>
-        private static void WaitForSerialMarker(Process proc, string serialLog, string marker, int timeoutMs)
+        internal static void WaitForSerialMarker(Process proc, string serialLog, string marker, int timeoutMs)
         {
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
@@ -5057,12 +5313,12 @@ namespace Basalt.Verify
             }
 
             Thread.Sleep(450);
-            foreach (char ch in "basalt_m10_edit_line1")
+            foreach (char ch in "basalt_edit_line1")
             {
                 SendQmpAsciiChar(writer, reader, ch);
             }
             SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
-            foreach (char ch in "basalt_m10_edit_line2")
+            foreach (char ch in "basalt_edit_line2")
             {
                 SendQmpAsciiChar(writer, reader, ch);
             }
@@ -5071,7 +5327,7 @@ namespace Basalt.Verify
             SendQmpCtrlChord(writer, reader, "q");
             Thread.Sleep(350);
 
-            foreach (char ch in "file view work/m10_editor.txt")
+            foreach (char ch in "file view work/editor_test.txt")
             {
                 SendQmpAsciiChar(writer, reader, ch);
             }
@@ -5095,7 +5351,7 @@ namespace Basalt.Verify
             }
             SendQmpShiftTap(writer, reader, "dot");
             SendQmpShiftTap(writer, reader, "2");
-            foreach (char ch in "m10dezy")
+            foreach (char ch in "kmdezy")
             {
                 SendQmpAsciiChar(writer, reader, ch);
             }

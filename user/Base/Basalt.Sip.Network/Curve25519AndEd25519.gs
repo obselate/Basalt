@@ -2,7 +2,8 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Pure-G# RFC 7748 X25519 key exchange and RFC 8032 Ed25519 signature verification over GF(2^255 - 19) using 16-limb signed integer arithmetic.
+/// RFC 7748 X25519 key exchange and RFC 8032 Ed25519 signature verification over GF(2^255 - 19) using 16-limb signed integer arithmetic.
+/// Field and curve arithmetic follows TweetNaCl (public domain). See THIRD-PARTY-NOTICES.txt.
 public shared class Curve25519AndEd25519 {
     /// Constant d = -121665/121666 mod (2^255 - 19) in 16-limb radix-2^16 form.
     private var _feD[]int64 = [16]int64{}

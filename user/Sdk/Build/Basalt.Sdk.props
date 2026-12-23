@@ -6,7 +6,6 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <BasaltProfile Condition="'$(BasaltProfile)' == ''">zero-gc</BasaltProfile>
-    <BasaltUseDesktop Condition="'$(BasaltUseDesktop)' == ''">false</BasaltUseDesktop>
     <BasaltSdkRoot Condition="'$(BasaltSdkRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..'))</BasaltSdkRoot>
   </PropertyGroup>
 </Project>

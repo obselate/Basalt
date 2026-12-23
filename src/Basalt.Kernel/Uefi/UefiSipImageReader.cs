@@ -451,14 +451,6 @@ namespace Basalt.Kernel.Uefi
             return false;
         }
 
-        /// <summary>Legacy wrapper staging the boot volume without caller-provided Secure Boot state.</summary>
-        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
-        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
-        internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
-        {
-            _ = StageAndAuthenticateBootSet(imageHandle, systemTable, secureBootActive: false, out _);
-        }
-
         /// <summary>Attempts to stage one boot slot directory, read its `BOOT.CFG`, stage its kernel, and verify the complete boot set when strict authentication applies.</summary>
         /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
         /// <param name="slotDirPath">Slot directory path (`\EFI\BASALT`, `\EFI\BASALT.PREV`, or `\EFI\BASALT.NEXT`).</param>
@@ -498,16 +490,17 @@ namespace Basalt.Kernel.Uefi
 
             byte* cfgPtr = GetBootCfgPtr();
             int cfgLen = (int)StagedBootCfgBytes;
-            if (cfgPtr != null && cfgLen > 0)
-            {
-                BootOptions.ParseAscii(cfgPtr, cfgLen, BootConfigSource.BootCfgFile, ref slotCfg);
-            }
 
             strict = secureBootActive ||
+                     BootTrustAnchor.RequireStrictBootSetAuth ||
                      BootSetAuthenticator.HasManifestMarker(cfgPtr, cfgLen) ||
                      IsBaseOnlySlot();
             if (!strict)
             {
+                if (cfgPtr != null && cfgLen > 0)
+                {
+                    BootOptions.ParseAscii(cfgPtr, cfgLen, BootConfigSource.BootCfgFile, ref slotCfg);
+                }
                 if (hasLoadOptions)
                 {
                     MergeLoadOptions(in loadOptsCfg, ref slotCfg);
@@ -520,6 +513,18 @@ namespace Basalt.Kernel.Uefi
                 authErr = BootSetAuthResult.Ok;
                 return true;
             }
+
+            if (cfgPtr == null || cfgLen <= 0)
+            {
+                authErr = BootSetAuthResult.MissingBootCfg;
+                return false;
+            }
+            if (!BootSetAuthenticator.TryGetSignedLength(cfgPtr, cfgLen, out int signedLen))
+            {
+                authErr = BootSetAuthResult.InvalidManifest;
+                return false;
+            }
+            BootOptions.ParseAscii(cfgPtr, signedLen, BootConfigSource.BootCfgFile, ref slotCfg);
 
             bool loadOptsForbidden = hasLoadOptions && HasForbiddenLoadOptionsOverride(in slotCfg, in loadOptsCfg);
             if (StagedCount > BootSetAuthenticator.RequiredBaseSipCount)

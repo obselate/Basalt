@@ -59,7 +59,8 @@ namespace Basalt.ImageBuilder
                     baseInternalBuildInfoGs = ReleaseTrustAnchorGenerator.WriteGeneratedBuildInfoSource(
                         generatedDir,
                         baseOsVersion,
-                        options.OsCommit ?? "dev");
+                        options.OsCommit ?? "dev",
+                        allowPrerelease: !options.ReleaseSigning);
                 }
             }
             catch (Exception ex)
@@ -107,9 +108,9 @@ namespace Basalt.ImageBuilder
             string ringBenchExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "RINGBENCH.repro.EXE")
                 : Path.Combine(efiBasaltDir, "RINGBENCH.EXE");
-            string picoHostExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "PICOHOST.repro.EXE")
-                : Path.Combine(efiBasaltDir, "PICOHOST.EXE");
+            string picoTrapExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "PICOTRAP.repro.EXE")
+                : Path.Combine(efiBasaltDir, "PICOTRAP.EXE");
             string nvmeExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "NVME.repro.EXE")
                 : Path.Combine(efiBasaltDir, "NVME.EXE");
@@ -122,18 +123,9 @@ namespace Basalt.ImageBuilder
             string consoleExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "CONSOLE.repro.EXE")
                 : Path.Combine(efiBasaltDir, "CONSOLE.EXE");
-            string shellExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "SHELL.repro.EXE")
-                : Path.Combine(efiBasaltDir, "SHELL.EXE");
             string sysQualExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "SYSQUAL.repro.EXE")
                 : Path.Combine(efiBasaltDir, "SYSQUAL.EXE");
-            string gpuDrvExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "GPUDRV.repro.EXE")
-                : Path.Combine(efiBasaltDir, "GPUDRV.EXE");
-            string compExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "COMP.repro.EXE")
-                : Path.Combine(efiBasaltDir, "COMP.EXE");
             string abiFuzzExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "ABIFUZZ.repro.EXE")
                 : Path.Combine(efiBasaltDir, "ABIFUZZ.EXE");
@@ -146,9 +138,6 @@ namespace Basalt.ImageBuilder
             string abiClientStagedExe = Path.Combine(efiBasaltDir, "ABICLNT.EXE");
             string abiV1SnapshotExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
             string abiV1StagedExe = Path.Combine(efiBasaltDir, "ABIV1.EXE");
-            string diagnosticsExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "DIAG.repro.EXE")
-                : Path.Combine(efiBasaltDir, "DIAG.EXE");
             string kernChkExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "KERNCHK.repro.EXE")
                 : Path.Combine(efiBasaltDir, "KERNCHK.EXE");
@@ -161,63 +150,12 @@ namespace Basalt.ImageBuilder
             string kvStoreExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "KVSTORE.repro.EXE")
                 : Path.Combine(artifactsDir, "pkgs", "x64", "KVSTORE.EXE");
-            string surfSamExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "SURFSAM.repro.EXE")
-                : Path.Combine(artifactsDir, "pkgs", "x64", "SURFSAM.EXE");
-            string iwlwifiExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "IWLWIFI.repro.EXE")
-                : Path.Combine(artifactsDir, "pkgs", "x64", "IWLWIFI.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
             string guestPe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTPE.repro.EXE")
                 : Path.Combine(efiBasaltDir, "GUESTPE.EXE");
-            string appElf = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPELF.repro.ELF")
-                : Path.Combine(efiBasaltDir, "APPELF.ELF");
-            string appPe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPPE.repro.EXE")
-                : Path.Combine(efiBasaltDir, "APPPE.EXE");
-            string appRust = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPRUST.repro.ELF")
-                : Path.Combine(efiBasaltDir, "APPRUST.ELF");
-            string appCElf = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPCELF.repro.ELF")
-                : Path.Combine(efiBasaltDir, "APPCELF.ELF");
-            string appCWin = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPCWIN.repro.EXE")
-                : Path.Combine(efiBasaltDir, "APPCWIN.EXE");
-            string sceneDll = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "SCENEDLL.DLL")
-                : Path.Combine(efiBasaltDir, "SCENEDLL.DLL");
-            string qoiconvElf = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "QOICONV.repro.ELF")
-                : Path.Combine(efiBasaltDir, "QOICONV.ELF");
-            string brotliElf = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "BROTLI.repro.ELF")
-                : Path.Combine(efiBasaltDir, "BROTLI.ELF");
-            string ldBasaltSo = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "LDBASALT.SO")
-                : Path.Combine(efiBasaltDir, "LDBASALT.SO");
-            string libCppSo = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "LIBCPP.SO")
-                : Path.Combine(efiBasaltDir, "LIBCPP.SO");
-            string appCppElf = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPCPP.repro.ELF")
-                : Path.Combine(efiBasaltDir, "APPCPP.ELF");
-            string mathCpDll = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "MATHCP.DLL")
-                : Path.Combine(efiBasaltDir, "MATHCP.DLL");
-            string engineCpDll = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "ENGINECP.DLL")
-                : Path.Combine(efiBasaltDir, "ENGINECP.DLL");
-            string addonCpDll = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "repro", "ADDONCP.DLL")
-                : Path.Combine(efiBasaltDir, "ADDONCP.DLL");
-            string appDx12Exe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "APPDX12.repro.EXE")
-                : Path.Combine(efiBasaltDir, "APPDX12.EXE");
             string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
             string espImg = Path.Combine(artifactsDir, "basalt-esp.img");
 
@@ -268,7 +206,8 @@ namespace Basalt.ImageBuilder
                         netExe,
                         consoleExe,
                         Path.Combine(otaDir, "basalt-base-ota-x64.bpkg"),
-                        otaVersion);
+                        otaVersion,
+                        allowPrerelease: !options.ReleaseSigning);
                 }
                 if (options.TargetArch == "all")
                 {
@@ -290,7 +229,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, iwlwifiExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental, kernelAnchorCs, baseInternalDllOverride))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoTrapExe, nvmeExe, ahciExe, fsExe, consoleExe, sysQualExe, abiFuzzExe, chaosExe, abiClientCurrentExe, kernChkExe, xhciExe, netExe, kvStoreExe, guestElf, guestPe, options.NoIncremental, kernelAnchorCs, baseInternalDllOverride))
                 {
                     return 1;
                 }
@@ -315,52 +254,32 @@ namespace Basalt.ImageBuilder
             if (!File.Exists(bootEfi) ||
                 !File.Exists(supervisorExe) ||
                 !File.Exists(ringBenchExe) ||
-                !File.Exists(picoHostExe) ||
+                !File.Exists(picoTrapExe) ||
                 !File.Exists(nvmeExe) ||
                 !File.Exists(ahciExe) ||
                 !File.Exists(fsExe) ||
                 !File.Exists(consoleExe) ||
-                !File.Exists(shellExe) ||
                 !File.Exists(sysQualExe) ||
-                !File.Exists(gpuDrvExe) ||
-                !File.Exists(compExe) ||
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
                 !File.Exists(abiClientStagedExe) ||
-                !File.Exists(diagnosticsExe) ||
                 !File.Exists(kernChkExe) ||
                 !File.Exists(xhciExe) ||
                 !File.Exists(netExe) ||
                 !File.Exists(guestElf) ||
-                !File.Exists(guestPe) ||
-                !File.Exists(appElf) ||
-                !File.Exists(appPe) ||
-                !File.Exists(appRust) ||
-                !File.Exists(appCElf) ||
-                !File.Exists(appCWin) ||
-                !File.Exists(sceneDll) ||
-                !File.Exists(qoiconvElf) ||
-                !File.Exists(brotliElf) ||
-                !File.Exists(ldBasaltSo) ||
-                !File.Exists(libCppSo) ||
-                !File.Exists(appCppElf) ||
-                !File.Exists(mathCpDll) ||
-                !File.Exists(engineCpDll) ||
-                !File.Exists(addonCpDll) ||
-                !File.Exists(appDx12Exe))
+                !File.Exists(guestPe))
             {
                 Console.Error.WriteLine($"Missing required EFI, SIP, snapshot, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, abiClientStagedExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoTrapExe, nvmeExe, ahciExe, fsExe, sysQualExe, abiFuzzExe, chaosExe, abiV1StagedExe, abiClientStagedExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             if (!options.RepackCfgOnly)
             {
                 AuthenticodePeSigner.EmitSecureBootArtifacts(Path.Combine(artifactsDir, "secboot"));
                 SecBootEnrollerBuilder.Build(repoRoot, objDir, RunProcess);
                 StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe, baseOsVersion);
-                StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
                 if (options.TargetArch == "all")
                 {
                     string arm64IlcPath = ResolveIlcPath(repoRoot);
@@ -373,36 +292,28 @@ namespace Basalt.ImageBuilder
                         return 1;
                     }
                     string arm64KvStoreExe = Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
-                    string arm64SurfSamExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
-                    string arm64IwlwifiExe = Path.Combine(artifactsDir, "pkgs", "arm64", "IWLWIFI.EXE");
-                    string arm64GpuDrvExe = Path.Combine(artifactsDir, "pkgs", "arm64", "GPUDRV.EXE");
-                    string arm64CompExe = Path.Combine(artifactsDir, "pkgs", "arm64", "COMP.EXE");
-                    string arm64ShellExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SHELL.EXE");
-                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe) &&
-                        File.Exists(surfSamExe) && File.Exists(arm64SurfSamExe) &&
-                        File.Exists(iwlwifiExe) && File.Exists(arm64IwlwifiExe))
+                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe))
                     {
                         BpkgBundleBuilder.BuildStandardBundles(
                             kvStoreExe,
                             arm64KvStoreExe,
-                            surfSamExe,
-                            arm64SurfSamExe,
-                            iwlwifiExe,
-                            arm64IwlwifiExe,
-                            Path.Combine(artifactsDir, "pkgs", "bundles"),
-                            options.IwlwifiUcodePath ?? string.Empty,
-                            options.IwlwifiPnvmPath ?? string.Empty,
-                            gpuDrvExe,
-                            compExe,
-                            shellExe,
-                            picoHostExe,
-                            arm64GpuDrvExe,
-                            arm64CompExe,
-                            arm64ShellExe);
-                        BpkgBundleBuilder.BuildDesktopAppBundles(
-                            Path.Combine(artifactsDir, "pkgs", "x64"),
-                            Path.Combine(artifactsDir, "pkgs", "arm64"),
                             Path.Combine(artifactsDir, "pkgs", "bundles"));
+                    }
+                    BpkgBundleBuilder.BuildOtaReleaseBundle(
+                        isArm64: false,
+                        bootEfi,
+                        supervisorExe,
+                        nvmeExe,
+                        ahciExe,
+                        fsExe,
+                        xhciExe,
+                        netExe,
+                        consoleExe,
+                        Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"),
+                        otaVersion,
+                        allowPrerelease: !options.ReleaseSigning);
+                    if (!options.ReleaseSigning)
+                    {
                         BpkgBundleBuilder.BuildOtaReleaseBundle(
                             isArm64: false,
                             bootEfi,
@@ -413,11 +324,28 @@ namespace Basalt.ImageBuilder
                             xhciExe,
                             netExe,
                             consoleExe,
-                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"),
-                            otaVersion);
-                        string arm64BootEfi = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
-                        string arm64BaseDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
-                        if (File.Exists(arm64BootEfi))
+                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-old-x64.bpkg"),
+                            "0.9.9",
+                            allowPrerelease: true);
+                    }
+                    string arm64BootEfi = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
+                    string arm64BaseDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
+                    if (File.Exists(arm64BootEfi))
+                    {
+                        BpkgBundleBuilder.BuildOtaReleaseBundle(
+                            isArm64: true,
+                            arm64BootEfi,
+                            Path.Combine(arm64BaseDir, "SUPERVISOR.EXE"),
+                            Path.Combine(arm64BaseDir, "NVME.EXE"),
+                            Path.Combine(arm64BaseDir, "AHCI.EXE"),
+                            Path.Combine(arm64BaseDir, "FS.EXE"),
+                            Path.Combine(arm64BaseDir, "XHCI.EXE"),
+                            Path.Combine(arm64BaseDir, "NET.EXE"),
+                            Path.Combine(arm64BaseDir, "CONSOLE.EXE"),
+                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"),
+                            otaVersion,
+                            allowPrerelease: !options.ReleaseSigning);
+                        if (!options.ReleaseSigning)
                         {
                             BpkgBundleBuilder.BuildOtaReleaseBundle(
                                 isArm64: true,
@@ -429,8 +357,9 @@ namespace Basalt.ImageBuilder
                                 Path.Combine(arm64BaseDir, "XHCI.EXE"),
                                 Path.Combine(arm64BaseDir, "NET.EXE"),
                                 Path.Combine(arm64BaseDir, "CONSOLE.EXE"),
-                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"),
-                                otaVersion);
+                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-old-arm64.bpkg"),
+                                "0.9.9",
+                                allowPrerelease: true);
                         }
                     }
                 }
@@ -460,48 +389,27 @@ namespace Basalt.ImageBuilder
             return ilcPath;
         }
 
-        /// <summary>Builds Basalt.Kernel, Ring-3 G# SIPs, and unmodified ELF64/PE32+ guest binaries deterministically.</summary>
+        /// <summary>Builds Basalt.Kernel, Ring-3 G# SIPs, and ELF64/PE32+ verification guest binaries deterministically.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="objDir">Intermediate native object directory.</param>
         /// <param name="bootEfi">Destination PE32+ EFI executable path.</param>
         /// <param name="supervisorExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
-        /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
+        /// <param name="picoTrapExe">Destination PE32+ path for PICOTRAP.EXE.</param>
         /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="ahciExe">Destination PE32+ path for AHCI.EXE.</param>
         /// <param name="fsExe">Destination PE32+ path for FS.EXE.</param>
         /// <param name="consoleExe">Destination PE32+ path for CONSOLE.EXE.</param>
-        /// <param name="shellExe">Destination PE32+ path for SHELL.EXE.</param>
         /// <param name="sysQualExe">Destination PE32+ path for SYSQUAL.EXE.</param>
-        /// <param name="gpuDrvExe">Destination PE32+ path for GPUDRV.EXE.</param>
-        /// <param name="compExe">Destination PE32+ path for COMP.EXE.</param>
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
-        /// <param name="diagnosticsExe">Destination PE32+ path for DIAG.EXE.</param>
         /// <param name="kernChkExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="xhciExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="kvStoreExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
-        /// <param name="surfSamExe">Destination PE32+ path for packaged x64 SURFSAM.EXE.</param>
-        /// <param name="iwlwifiExe">Destination PE32+ path for packaged x64 IWLWIFI.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
-        /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
-        /// <param name="appPe">Destination PE32+ path for APPPE.EXE.</param>
-        /// <param name="appRust">Destination static-PIE ELF64 path for APPRUST.ELF.</param>
-        /// <param name="appCElf">Destination static-PIE ELF64 path for APPCELF.ELF.</param>
-        /// <param name="appCWin">Destination PE32+ path for APPCWIN.EXE.</param>
-        /// <param name="sceneDll">Destination PE32+ DLL path for SCENEDLL.DLL.</param>
-        /// <param name="qoiconvElf">Destination static-PIE ELF64 path for QOICONV.ELF.</param>
-        /// <param name="brotliElf">Destination static-PIE ELF64 path for BROTLI.ELF.</param>
-        /// <param name="ldBasaltSo">Destination ELF64 dynamic linker path for LDBASALT.SO.</param>
-        /// <param name="libCppSo">Destination ELF64 C++20 shared library path for LIBCPP.SO.</param>
-        /// <param name="appCppElf">Destination dynamically linked ELF64 C++20 path for APPCPP.ELF.</param>
-        /// <param name="mathCpDll">Destination Win64 C++20 DLL path for MATHCP.DLL.</param>
-        /// <param name="engineCpDll">Destination Win64 C++20 DLL path for ENGINECP.DLL.</param>
-        /// <param name="addonCpDll">Destination Win64 C++20 plugin DLL path for ADDONCP.DLL.</param>
-        /// <param name="appDx12Exe">Destination Win64 C++20 DirectX 12 path for APPDX12.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="kernelAnchorCs">Optional path to generated `BootTrustAnchor.g.cs` for release builds.</param>
         /// <param name="baseInternalDllOverride">Optional path to an anchor-injected Basalt.BaseInternal.dll override.</param>
@@ -512,42 +420,21 @@ namespace Basalt.ImageBuilder
             string bootEfi,
             string supervisorExe,
             string ringBenchExe,
-            string picoHostExe,
+            string picoTrapExe,
             string nvmeExe,
             string ahciExe,
             string fsExe,
             string consoleExe,
-            string shellExe,
             string sysQualExe,
-            string gpuDrvExe,
-            string compExe,
             string abiFuzzExe,
             string chaosExe,
             string abiClientOutExe,
-            string diagnosticsExe,
             string kernChkExe,
             string xhciExe,
             string netExe,
             string kvStoreExe,
-            string surfSamExe,
-            string iwlwifiExe,
             string guestElf,
             string guestPe,
-            string appElf,
-            string appPe,
-            string appRust,
-            string appCElf,
-            string appCWin,
-            string sceneDll,
-            string qoiconvElf,
-            string brotliElf,
-            string ldBasaltSo,
-            string libCppSo,
-            string appCppElf,
-            string mathCpDll,
-            string engineCpDll,
-            string addonCpDll,
-            string appDx12Exe,
             bool noIncremental,
             string? kernelAnchorCs,
             string? baseInternalDllOverride)
@@ -566,42 +453,21 @@ namespace Basalt.ImageBuilder
                 objDir,
                 supervisorExe,
                 ringBenchExe,
-                picoHostExe,
+                picoTrapExe,
                 nvmeExe,
                 ahciExe,
                 fsExe,
                 consoleExe,
-                shellExe,
                 sysQualExe,
-                gpuDrvExe,
-                compExe,
                 abiFuzzExe,
                 chaosExe,
                 abiClientOutExe,
-                diagnosticsExe,
                 kernChkExe,
                 xhciExe,
                 netExe,
                 kvStoreExe,
-                surfSamExe,
-                iwlwifiExe,
                 guestElf,
                 guestPe,
-                appElf,
-                appPe,
-                appRust,
-                appCElf,
-                appCWin,
-                sceneDll,
-                qoiconvElf,
-                brotliElf,
-                ldBasaltSo,
-                libCppSo,
-                appCppElf,
-                mathCpDll,
-                engineCpDll,
-                addonCpDll,
-                appDx12Exe,
                 noIncremental,
                 RunProcess,
                 baseInternalDllOverride);
@@ -821,44 +687,24 @@ namespace Basalt.ImageBuilder
             Console.WriteLine($"[MKIMAGE] Staged deterministic unsigned {archLabel} Base OS outputs in {outDir}");
         }
 
-        /// <summary>Creates a fresh 256 MB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
+        /// <summary>Creates a fresh 256 MB FAT32 verification ESP image containing BOOTX64.EFI, BOOT.CFG, Base and verification SIPs, and guest test binaries.</summary>
         /// <param name="bootEfi">Compiled BOOTX64.EFI file path.</param>
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE Ring-3 G# SIP path.</param>
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
-        /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
+        /// <param name="picoTrapExe">Compiled PICOTRAP.EXE Ring-3 G# SIP path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
         /// <param name="ahciExe">Compiled AHCI.EXE Ring-3 G# SATA AHCI driver SIP path.</param>
         /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS filesystem SIP path.</param>
-        /// <param name="consoleExe">Compiled CONSOLE.EXE Ring-3 G# Shippable Base text console SIP path.</param>
-        /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# desktop shell SIP path.</param>
-        /// <param name="sysQualExe">Compiled SYSQUAL.EXE Ring-3 G# system qualification driver SIP path.</param>
-        /// <param name="gpuDrvExe">Compiled GPUDRV.EXE Ring-3 G# Vulkan GPU driver SIP path.</param>
-        /// <param name="compExe">Compiled COMP.EXE Ring-3 G# Vulkan desktop compositor SIP path.</param>
-        /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
-        /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
+        /// <param name="sysQualExe">Compiled SYSQUAL.EXE Ring-3 G# system qualification SIP staged as CONSOLE.EXE.</param>
+        /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# ABI fuzzer SIP path.</param>
+        /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
         /// <param name="abiClientExe">Baseline x86-64-v1 compiled ABICLIENT binary staged as ABICLNT.EXE.</param>
-        /// <param name="diagnosticsExe">Compiled DIAG.EXE Ring-3 G# boot diagnostics SIP path.</param>
         /// <param name="kernChkExe">Compiled KERNCHK.EXE Ring-3 G# kernel check suite SIP path.</param>
         /// <param name="xhciExe">Compiled XHCI.EXE Ring-3 G# USB xHCI HID input driver SIP path.</param>
-        /// <param name="netExe">Compiled NET.EXE Ring-3 G# VirtIO-Net IPv4/TCP service SIP path.</param>
+        /// <param name="netExe">Compiled NET.EXE Ring-3 G# IPv4/IPv6 TCP/TLS service SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
-        /// <param name="appElf">Compiled static ELF64 Wave 3D APPELF.ELF path.</param>
-        /// <param name="appPe">Compiled Windows PE32+ Wave 3D APPPE.EXE path.</param>
-        /// <param name="appRust">Compiled static-PIE ELF64 Wave 4A APPRUST.ELF path.</param>
-        /// <param name="appCElf">Compiled static-PIE ELF64 Wave 4A APPCELF.ELF path.</param>
-        /// <param name="appCWin">Compiled Windows PE32+ Wave 4A APPCWIN.EXE path.</param>
-        /// <param name="sceneDll">Compiled Windows PE32+ DLL Wave 4A SCENEDLL.DLL path.</param>
-        /// <param name="qoiconvElf">Compiled unmodified third-party C QOICONV.ELF path.</param>
-        /// <param name="brotliElf">Compiled unmodified third-party Rust BROTLI.ELF path.</param>
-        /// <param name="ldBasaltSo">Compiled ELF64 dynamic linker LDBASALT.SO path.</param>
-        /// <param name="libCppSo">Compiled C++20 shared library LIBCPP.SO path.</param>
-        /// <param name="appCppElf">Compiled dynamically linked C++20 APPCPP.ELF path.</param>
-        /// <param name="mathCpDll">Compiled Win64 C++20 DLL MATHCP.DLL path.</param>
-        /// <param name="engineCpDll">Compiled Win64 C++20 DLL ENGINECP.DLL path.</param>
-        /// <param name="addonCpDll">Compiled Win64 C++20 plugin DLL ADDONCP.DLL path.</param>
-        /// <param name="appDx12Exe">Compiled Win64 C++20 DirectX 12 APPDX12.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
         /// <param name="espImg">Destination raw FAT32 image path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
@@ -867,40 +713,20 @@ namespace Basalt.ImageBuilder
             string bootEfi,
             string supervisorExe,
             string ringBenchExe,
-            string picoHostExe,
+            string picoTrapExe,
             string nvmeExe,
             string ahciExe,
             string fsExe,
-            string consoleExe,
-            string shellExe,
             string sysQualExe,
-            string gpuDrvExe,
-            string compExe,
             string abiFuzzExe,
             string chaosExe,
             string abiV1Exe,
             string abiClientExe,
-            string diagnosticsExe,
             string kernChkExe,
             string xhciExe,
             string netExe,
             string guestElf,
             string guestPe,
-            string appElf,
-            string appPe,
-            string appRust,
-            string appCElf,
-            string appCWin,
-            string sceneDll,
-            string qoiconvElf,
-            string brotliElf,
-            string ldBasaltSo,
-            string libCppSo,
-            string appCppElf,
-            string mathCpDll,
-            string engineCpDll,
-            string addonCpDll,
-            string appDx12Exe,
             string bootCfgPath,
             string espImg,
             string bootCfgText,
@@ -916,40 +742,20 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("BOOT.CFG", bootCfgPath),
                     new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", supervisorExe),
                     new Fat32PartitionWriter.StagedFile("RINGBENCH.EXE", ringBenchExe),
-                    new Fat32PartitionWriter.StagedFile("PICOHOST.EXE", picoHostExe),
+                    new Fat32PartitionWriter.StagedFile("PICOTRAP.EXE", picoTrapExe),
                     new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
                     new Fat32PartitionWriter.StagedFile("AHCI.EXE", ahciExe),
                     new Fat32PartitionWriter.StagedFile("FS.EXE", fsExe),
-                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", consoleExe),
-                    new Fat32PartitionWriter.StagedFile("SHELL.EXE", shellExe),
-                    new Fat32PartitionWriter.StagedFile("SYSQUAL.EXE", sysQualExe),
-                    new Fat32PartitionWriter.StagedFile("GPUDRV.EXE", gpuDrvExe),
-                    new Fat32PartitionWriter.StagedFile("COMP.EXE", compExe),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", sysQualExe),
                     new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
                     new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
                     new Fat32PartitionWriter.StagedFile("ABICLNT.EXE", abiClientExe),
-                    new Fat32PartitionWriter.StagedFile("DIAG.EXE", diagnosticsExe),
                     new Fat32PartitionWriter.StagedFile("KERNCHK.EXE", kernChkExe),
                     new Fat32PartitionWriter.StagedFile("XHCI.EXE", xhciExe),
                     new Fat32PartitionWriter.StagedFile("NET.EXE", netExe),
                     new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
-                    new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe),
-                    new Fat32PartitionWriter.StagedFile("APPELF.ELF", appElf),
-                    new Fat32PartitionWriter.StagedFile("APPPE.EXE", appPe),
-                    new Fat32PartitionWriter.StagedFile("APPRUST.ELF", appRust),
-                    new Fat32PartitionWriter.StagedFile("APPCELF.ELF", appCElf),
-                    new Fat32PartitionWriter.StagedFile("APPCWIN.EXE", appCWin),
-                    new Fat32PartitionWriter.StagedFile("SCENEDLL.DLL", sceneDll),
-                    new Fat32PartitionWriter.StagedFile("QOICONV.ELF", qoiconvElf),
-                    new Fat32PartitionWriter.StagedFile("BROTLI.ELF", brotliElf),
-                    new Fat32PartitionWriter.StagedFile("LDBASALT.SO", ldBasaltSo),
-                    new Fat32PartitionWriter.StagedFile("LIBCPP.SO", libCppSo),
-                    new Fat32PartitionWriter.StagedFile("APPCPP.ELF", appCppElf),
-                    new Fat32PartitionWriter.StagedFile("MATHCP.DLL", mathCpDll),
-                    new Fat32PartitionWriter.StagedFile("ENGINECP.DLL", engineCpDll),
-                    new Fat32PartitionWriter.StagedFile("ADDONCP.DLL", addonCpDll),
-                    new Fat32PartitionWriter.StagedFile("APPDX12.EXE", appDx12Exe)
+                    new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe)
                 ]);
 
             long efiSize = new FileInfo(bootEfi).Length;
@@ -1055,30 +861,6 @@ namespace Basalt.ImageBuilder
                 new FileInfo(stagedConsole).Length +
                 new FileInfo(stagedBootCfg).Length;
             Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} and {baseIsoPath} (payload={totalBaseBytes} bytes)");
-        }
-
-        /// <summary>Stages optional desktop and foreign-compatibility packages under artifacts/packages/.</summary>
-        /// <param name="artifactsDir">Root artifacts output directory.</param>
-        /// <param name="gpuDrvExe">Compiled GPUDRV.EXE path.</param>
-        /// <param name="compExe">Compiled COMP.EXE path.</param>
-        /// <param name="shellExe">Compiled SHELL.EXE path.</param>
-        /// <param name="picoHostExe">Compiled PICOHOST.EXE path.</param>
-        private static void StageOptionalPackages(
-            string artifactsDir,
-            string gpuDrvExe,
-            string compExe,
-            string shellExe,
-            string picoHostExe)
-        {
-            string desktopDir = Path.Combine(artifactsDir, "packages", "desktop");
-            string picoDir = Path.Combine(artifactsDir, "packages", "picohost");
-            Directory.CreateDirectory(desktopDir);
-            Directory.CreateDirectory(picoDir);
-
-            File.Copy(gpuDrvExe, Path.Combine(desktopDir, "GPUDRV.EXE"), overwrite: true);
-            File.Copy(compExe, Path.Combine(desktopDir, "COMP.EXE"), overwrite: true);
-            File.Copy(shellExe, Path.Combine(desktopDir, "SHELL.EXE"), overwrite: true);
-            File.Copy(picoHostExe, Path.Combine(picoDir, "PICOHOST.EXE"), overwrite: true);
         }
 
         /// <summary>Executes an external toolchain command and throws on non-zero exit status.</summary>

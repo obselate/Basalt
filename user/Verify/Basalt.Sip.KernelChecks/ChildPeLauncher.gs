@@ -25,6 +25,9 @@ public shared class ChildPeLauncher {
     /// 8-byte ASCII image tag for PICOHOST.EXE.
     public const ImageTagPicoHost uint64 = 0x54534F484F434950UL
 
+    /// 8-byte ASCII image tag for PICOTRAP.EXE.
+    public const ImageTagPicoTrap uint64 = 0x504152544F434950UL
+
     /// 8-byte ASCII image tag for GUESTELF.ELF.
     public const ImageTagGuestElf uint64 = 0x464C455453455547UL
 

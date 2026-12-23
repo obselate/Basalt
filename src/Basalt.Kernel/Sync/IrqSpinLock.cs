@@ -4,7 +4,7 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Sync
 {
-    /// <summary>Defines the strict monotonic lock acquisition rank hierarchy enforcing SMP-03 deadlock freedom.</summary>
+    /// <summary>Defines the strict monotonic lock acquisition rank hierarchy enforcing deadlock-free lock ordering.</summary>
     internal enum LockRank : byte
     {
         /// <summary>Outermost sharded lock protecting canonical minId-to-maxId task and endpoint pairs.</summary>

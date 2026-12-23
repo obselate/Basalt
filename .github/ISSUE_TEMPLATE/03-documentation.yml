@@ -1,0 +1,27 @@
+name: Documentation correction
+description: Flag a missing step, broken link, incorrect example or API reference error.
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/obselate/Basalt/blob/main/SECURITY.md). Keep keys, personal data and raw logs out of issues.
+  - type: input
+    id: page
+    attributes:
+      label: Page or source file
+      description: Link to the README, guide or wiki page. For generated reference pages, include the type or member name if known.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or incorrect?
+      description: Quote the relevant line or describe where you got stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Suggested correction
+      description: If a different command worked, include it along with your platform and Basalt version.

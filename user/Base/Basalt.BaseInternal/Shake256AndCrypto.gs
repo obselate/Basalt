@@ -1,6 +1,7 @@
 package Basalt.Sip.Common
 
 /// Shared constant-time Ring-3 cryptographic primitives (FIPS 202 SHAKE128/SHAKE256, algebraic constant-time AES-128, and read-only CPU-feature-dispatched register zeroization).
+/// Keccak-f[1600] follows tiny_sha3 (MIT). See THIRD-PARTY-NOTICES.txt.
 public shared class Shake256AndCrypto {
     /// CPU feature flag bit indicating x86_64 AES-NI hardware acceleration.
     public const CpuFeatX64AesNi uint64 = 1UL << 0

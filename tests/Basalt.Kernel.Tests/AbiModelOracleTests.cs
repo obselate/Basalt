@@ -34,8 +34,8 @@ namespace Basalt.Kernel.Tests
             VerifyOrphanReclamationAndSelfRevoke(resetWorld);
             VerifyDeviceCapLeasesAndIommuFaultInjection(resetWorld);
             VerifyOverlappingFaultCleanupAndCall3(resetWorld);
-            VerifyRound5TeardownOwnershipAndOrdering(resetWorld);
-            VerifyRound2BlockersAndConcurrency(resetWorld);
+            VerifyTeardownOwnershipAndOrdering(resetWorld);
+            VerifyWaitCancelTombstoneAndFaultRingConcurrency(resetWorld);
             RunStatefulDifferentialModelChecker(seed, ModelCheckerSteps, resetWorld);
         }
 
@@ -538,9 +538,9 @@ namespace Basalt.Kernel.Tests
             }
         }
 
-        /// <summary>Verifies Round 5 findings: stopping supervisor close transfer for frozen and DMA children, Option A parent lease reuse while helper stops, and 32/32 capacity TaskCreate immediately on FaultRecord delivery during concurrent Call 3.</summary>
+        /// <summary>Verifies stopping supervisor close transfer for frozen and DMA children, parent device lease reuse while a helper stops, and immediate TaskCreate at 32/32 capacity on FaultRecord delivery during concurrent Call 3.</summary>
         /// <param name="resetWorld">World reset callback.</param>
-        private static void VerifyRound5TeardownOwnershipAndOrdering(Action resetWorld)
+        private static void VerifyTeardownOwnershipAndOrdering(Action resetWorld)
         {
             resetWorld();
             ulong baseline = PhysicalAllocator.FreeFrameCount;
@@ -548,7 +548,7 @@ namespace Basalt.Kernel.Tests
             try
             {
                 TaskControlBlock* outerSup = TaskManager.CreateHostTask(TaskFlags.None);
-                Assert(outerSup != null, "Create outerSup failed in Round 5 test 1A");
+                Assert(outerSup != null, "Create outerSup failed in frozen-child close transfer test");
                 Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong midCap, out _) == KernelStatus.Ok, "Create midSup failed");
                 TaskControlBlock* midSup = ResolveChildTask(outerSup, midCap);
                 Assert(SyscallContractCore.DispatchDualTargetCall(midSup, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong fRingVmo, out _) == KernelStatus.Ok, "Create mid fault ring VMO failed");
@@ -568,43 +568,43 @@ namespace Basalt.Kernel.Tests
                 {
                     TaskManager.OnFreezeDrainWindow = null;
                     freezeEntered.Set();
-                    Assert(freezeRelease.Wait(5000), "Round 5 test 1A freeze drain window timed out");
+                    Assert(freezeRelease.Wait(5000), "Frozen-child close transfer freeze drain window timed out");
                 };
 
                 Task freezeTask = Task.Run(() => TaskManager.SimulateFreezeFault((TaskControlBlock*)frozenAddr));
-                Assert(freezeEntered.Wait(5000), "Round 5 test 1A did not reach freeze drain window");
+                Assert(freezeEntered.Wait(5000), "Frozen-child close transfer did not reach freeze drain window");
 
                 Task<KernelStatus> midCloseTask = Task.Run(() =>
                     SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)midAddr, 3UL, frozenCap, 0UL, 0UL, 0UL, 0UL, 0UL, 2UL, out _, out _));
 
-                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(frozenId, frozenGen), "Round 5 test 1A midSup close did not register");
-                Assert(!midCloseTask.Wait(15), "Round 5 test 1A midSup Call 3 returned before freeze drain completed");
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(frozenId, frozenGen), "Frozen-child close transfer midSup close did not register");
+                Assert(!midCloseTask.Wait(15), "Frozen-child close transfer midSup Call 3 returned before freeze drain completed");
 
                 nint outerAddr = (nint)outerSup;
                 Task<KernelStatus> outerCloseTask = Task.Run(() =>
                     SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)outerAddr, 3UL, midCap, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out _, out _));
 
-                Assert(midCloseTask.Wait(5000), "Round 5 test 1A stopping midSup Call 3 did not unwind");
-                Assert(!outerCloseTask.Wait(15), "Round 5 test 1A outerSup Call 3 returned before frozenChild finished freezing and teardown");
+                Assert(midCloseTask.Wait(5000), "Frozen-child close transfer stopping midSup Call 3 did not unwind");
+                Assert(!outerCloseTask.Wait(15), "Frozen-child close transfer outerSup Call 3 returned before frozenChild finished freezing and teardown");
 
                 freezeRelease.Set();
-                Assert(freezeTask.Wait(5000), "Round 5 test 1A freeze task did not finish");
-                Assert(outerCloseTask.Wait(5000) && outerCloseTask.Result == KernelStatus.Ok, "Round 5 test 1A outerSup Call 3 must return Ok");
-                Assert(midSup->State == TaskState.Free && frozenChild->State == TaskState.Free, "Round 5 test 1A both midSup and frozenChild slots must be Free");
+                Assert(freezeTask.Wait(5000), "Frozen-child close transfer freeze task did not finish");
+                Assert(outerCloseTask.Wait(5000) && outerCloseTask.Result == KernelStatus.Ok, "Frozen-child close transfer outerSup Call 3 must return Ok");
+                Assert(midSup->State == TaskState.Free && frozenChild->State == TaskState.Free, "Frozen-child close transfer both midSup and frozenChild slots must be Free");
 
                 ulong[] refillCaps = new ulong[TaskManager.MaxTasks - 1];
                 for (int i = 0; i < refillCaps.Length; i++)
                 {
-                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out refillCaps[i], out _) == KernelStatus.Ok, $"Round 5 test 1A task slot {i} was not reusable");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out refillCaps[i], out _) == KernelStatus.Ok, $"Frozen-child close transfer task slot {i} was not reusable");
                 }
                 for (int i = 0; i < refillCaps.Length; i++)
                 {
-                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 3UL, refillCaps[i], 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, $"Round 5 test 1A refill close {i} failed");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 3UL, refillCaps[i], 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, $"Frozen-child close transfer refill close {i} failed");
                 }
                 TaskManager.DestroyHostTask(outerSup);
                 AuditReport audit1A = KernelAudit.VerifyAll();
-                Assert(audit1A.Passed && audit1A.HandleIntegrityViolations == 0UL && audit1A.FrameAccountingDelta == 0UL, "Round 5 test 1A KernelAudit failed");
-                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Round 5 test 1A leaked frames");
+                Assert(audit1A.Passed && audit1A.HandleIntegrityViolations == 0UL && audit1A.FrameAccountingDelta == 0UL, "Frozen-child close transfer KernelAudit failed");
+                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Frozen-child close transfer leaked frames");
 
                 resetWorld();
                 baseline = PhysicalAllocator.FreeFrameCount;
@@ -634,18 +634,18 @@ namespace Basalt.Kernel.Tests
                     if (stoppingId == dmaChildId)
                     {
                         stop1BEntered.Set();
-                        Assert(stop1BRelease.Wait(5000), "Round 5 test 1B child drain window timed out");
+                        Assert(stop1BRelease.Wait(5000), "DMA-child close transfer child drain window timed out");
                     }
                 };
 
                 Task<bool> childFault1B = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)dmaChildAddr));
-                Assert(stop1BEntered.Wait(5000), "Round 5 test 1B dmaChild did not enter stopping drain");
+                Assert(stop1BEntered.Wait(5000), "DMA-child close transfer dmaChild did not enter stopping drain");
 
                 Task<KernelStatus> midClose1B = Task.Run(() =>
                     SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)mid1BAddr, 3UL, dmaChildCap, 0UL, 0UL, 0UL, 0UL, 0UL, 6UL, out _, out _));
 
-                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(dmaChildId, dmaChildGen), "Round 5 test 1B mid1B close did not register");
-                Assert(!midClose1B.Wait(15), "Round 5 test 1B mid1B Call 3 returned prematurely");
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(dmaChildId, dmaChildGen), "DMA-child close transfer mid1B close did not register");
+                Assert(!midClose1B.Wait(15), "DMA-child close transfer mid1B Call 3 returned prematurely");
 
                 ulong outer1BOut0 = 0x55UL;
                 ulong outer1BOut1 = 0x66UL;
@@ -657,28 +657,28 @@ namespace Basalt.Kernel.Tests
                     return st;
                 });
 
-                Assert(midClose1B.Wait(5000), "Round 5 test 1B stopping mid1B Call 3 did not unwind");
-                Assert(!outerClose1B.Wait(15), "Round 5 test 1B outer1B Call 3 returned before dmaChild finished teardown");
+                Assert(midClose1B.Wait(5000), "DMA-child close transfer stopping mid1B Call 3 did not unwind");
+                Assert(!outerClose1B.Wait(15), "DMA-child close transfer outer1B Call 3 returned before dmaChild finished teardown");
 
                 KernelPlatform.FailNextIommuDomainSync = true;
                 stop1BRelease.Set();
-                Assert(childFault1B.Wait(5000) && !childFault1B.Result, "Round 5 test 1B dmaChild fault teardown must report hardware timeout");
-                Assert(outerClose1B.Wait(5000) && outerClose1B.Result == KernelStatus.HardwareError && outer1BOut0 == 0UL && outer1BOut1 == 0UL, "Round 5 test 1B outer1B Call 3 must propagate HardwareError (-12) with zero outputs");
-                Assert(mid1B->State == TaskState.Free && dmaChild->State == TaskState.Free, "Round 5 test 1B mid1B and dmaChild slots must be Free");
+                Assert(childFault1B.Wait(5000) && !childFault1B.Result, "DMA-child close transfer dmaChild fault teardown must report hardware timeout");
+                Assert(outerClose1B.Wait(5000) && outerClose1B.Result == KernelStatus.HardwareError && outer1BOut0 == 0UL && outer1BOut1 == 0UL, "DMA-child close transfer outer1B Call 3 must propagate HardwareError (-12) with zero outputs");
+                Assert(mid1B->State == TaskState.Free && dmaChild->State == TaskState.Free, "DMA-child close transfer mid1B and dmaChild slots must be Free");
                 for (int p = 0; p < frames1B.Length; p++)
                 {
-                    Assert(IommuDomainStore.IsFrameQuarantined(frames1B[p]), $"Round 5 test 1B frame {p} was not quarantined");
+                    Assert(IommuDomainStore.IsFrameQuarantined(frames1B[p]), $"DMA-child close transfer frame {p} was not quarantined");
                 }
                 TaskManager.OnTaskStoppingDrainWindow = null;
                 TaskManager.DestroyHostTask(outer1B);
                 AuditReport audit1B = KernelAudit.VerifyAll();
-                Assert(audit1B.Passed && audit1B.FrameAccountingDelta == 0UL && audit1B.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Round 5 test 1B KernelAudit failed");
+                Assert(audit1B.Passed && audit1B.FrameAccountingDelta == 0UL && audit1B.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "DMA-child close transfer KernelAudit failed");
 
                 resetWorld();
                 baseline = PhysicalAllocator.FreeFrameCount;
                 IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
                 uint dev2 = RegisterSyntheticNvmeDevice(0x0078, 0x001A_0000UL);
-                Assert(dev2 != 0u, "Register dev2 failed in Round 5 test 2");
+                Assert(dev2 != 0u, "Register dev2 failed in lease reuse test");
                 TaskControlBlock* sup2 = TaskManager.CreateHostTask(TaskFlags.None);
                 Assert(sup2 != null, "Create sup2 failed");
                 Assert(IommuDomainStore.GrantDeviceToTask(sup2, dev2, out ulong dev2Root) == KernelStatus.Ok, "Grant dev2 root failed");
@@ -703,7 +703,7 @@ namespace Basalt.Kernel.Tests
                     if (stoppingId == helper2Id)
                     {
                         helperEntered.Set();
-                        Assert(helperRelease.Wait(5000), "Round 5 test 2 helper drain window timed out");
+                        Assert(helperRelease.Wait(5000), "Lease reuse test helper drain window timed out");
                     }
                 };
 
@@ -711,21 +711,21 @@ namespace Basalt.Kernel.Tests
                 Task<KernelStatus> closeDrv2 = Task.Run(() =>
                     SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup2Addr, 3UL, drvCap2, 0UL, 0UL, 0UL, 0UL, 0UL, 9UL, out _, out _));
 
-                Assert(helperEntered.Wait(5000), "Round 5 test 2 helperChild did not enter stopping drain");
-                Assert(!closeDrv2.Wait(15), "Round 5 test 2 Call 3 returned before helperChild finished stopping");
-                Assert(drv2->State == TaskState.Stopping, "Round 5 test 2 parentDriver slot must remain Stopping until helperChild completes");
+                Assert(helperEntered.Wait(5000), "Lease reuse test helperChild did not enter stopping drain");
+                Assert(!closeDrv2.Wait(15), "Lease reuse test Call 3 returned before helperChild finished stopping");
+                Assert(drv2->State == TaskState.Stopping, "Lease reuse test parentDriver slot must remain Stopping until helperChild completes");
 
-                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 2UL, dev2Root, (ulong)leaseRights, 0UL, 0UL, 0UL, 0UL, 9UL, out ulong reusedLease2, out _) == KernelStatus.Ok, "Round 5 test 2 Option A device lease must be reusable after owner IOMMU sync while helper stops");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 2UL, dev2Root, (ulong)leaseRights, 0UL, 0UL, 0UL, 0UL, 9UL, out ulong reusedLease2, out _) == KernelStatus.Ok, "Device lease must be reusable after owner IOMMU sync while helper stops");
                 Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 3UL, reusedLease2, 0UL, 0UL, 0UL, 0UL, 0UL, 9UL, out _, out _) == KernelStatus.Ok, "Revoke reusedLease2 failed");
 
                 helperRelease.Set();
-                Assert(closeDrv2.Wait(5000) && closeDrv2.Result == KernelStatus.Ok, "Round 5 test 2 Call 3 did not complete with Ok");
-                Assert(drv2->State == TaskState.Free && helper2->State == TaskState.Free, "Round 5 test 2 slots must be Free");
+                Assert(closeDrv2.Wait(5000) && closeDrv2.Result == KernelStatus.Ok, "Lease reuse test Call 3 did not complete with Ok");
+                Assert(drv2->State == TaskState.Free && helper2->State == TaskState.Free, "Lease reuse test slots must be Free");
                 TaskManager.OnTaskStoppingDrainWindow = null;
                 TaskManager.DestroyHostTask(sup2);
                 AuditReport audit2 = KernelAudit.VerifyAll();
-                Assert(audit2.Passed && audit2.FrameAccountingDelta == 0UL, "Round 5 test 2 KernelAudit failed");
-                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Round 5 test 2 leaked frames");
+                Assert(audit2.Passed && audit2.FrameAccountingDelta == 0UL, "Lease reuse test KernelAudit failed");
+                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Lease reuse test leaked frames");
 
                 for (int pass = 0; pass < 2; pass++)
                 {
@@ -734,7 +734,7 @@ namespace Basalt.Kernel.Tests
                     baseline = PhysicalAllocator.FreeFrameCount;
                     IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
                     TaskControlBlock* sup3 = TaskManager.CreateHostTask(TaskFlags.None);
-                    Assert(sup3 != null, "Create sup3 failed in Round 5 test 3");
+                    Assert(sup3 != null, "Create sup3 failed in fault publish slot reuse test");
                     Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out ulong fRing3, out _) == KernelStatus.Ok, "Create fRing3 failed");
                     Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 4UL, fRing3, 16UL, 0UL, 0UL, 0UL, 0UL, 10UL, out ulong fEpA3, out _) == KernelStatus.Ok, "Create fEpA3 failed");
                     ulong[] fRingFrames = CaptureVmoBackingFrames(sup3, fRing3, 2u);
@@ -743,11 +743,11 @@ namespace Basalt.Kernel.Tests
                     ulong[] fillers = new ulong[TaskManager.MaxTasks - 2];
                     for (int i = 0; i < fillers.Length; i++)
                     {
-                        Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out fillers[i], out _) == KernelStatus.Ok, $"Round 5 test 3 filler {i} failed");
+                        Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out fillers[i], out _) == KernelStatus.Ok, $"Fault publish test filler {i} failed");
                     }
-                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, (ulong)TaskFlags.FaultTag, fEpA3, 0UL, 0xCAFE_0001UL + (ulong)pass, 0UL, 0UL, 10UL, out ulong victimCap, out _) == KernelStatus.Ok, "Round 5 test 3 victim create failed");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, (ulong)TaskFlags.FaultTag, fEpA3, 0UL, 0xCAFE_0001UL + (ulong)pass, 0UL, 0UL, 10UL, out ulong victimCap, out _) == KernelStatus.Ok, "Fault publish test victim create failed");
                     TaskControlBlock* victim = ResolveChildTask(sup3, victimCap);
-                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out _, out _) == KernelStatus.OutOfMemory, "Round 5 test 3 must be at 32/32 capacity");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out _, out _) == KernelStatus.OutOfMemory, "Fault publish test must be at 32/32 capacity");
 
                     if (injectTimeout)
                     {
@@ -771,42 +771,42 @@ namespace Basalt.Kernel.Tests
                     {
                         TaskManager.OnStoppingDrainWindow = null;
                         vEntered.Set();
-                        Assert(vRelease.Wait(5000), "Round 5 test 3 victim drain timed out");
+                        Assert(vRelease.Wait(5000), "Fault publish test victim drain timed out");
                     };
                     TaskManager.OnAfterFaultPublish = () =>
                     {
                         TaskManager.OnAfterFaultPublish = null;
                         uint seq = KernelPlatform.AtomicLoadAcquireU32(fRingWriteSeqPtr);
-                        Assert(seq == 1u, "Round 5 test 3 FaultRecord WriteSeq must be 1 on publish");
-                        Assert(((TaskControlBlock*)victimAddr)->State == TaskState.Free, "Round 5 test 3 victim slot must already be Free before FaultRecord delivery");
+                        Assert(seq == 1u, "Fault publish test FaultRecord WriteSeq must be 1 on publish");
+                        Assert(((TaskControlBlock*)victimAddr)->State == TaskState.Free, "Fault publish test victim slot must already be Free before FaultRecord delivery");
                         KernelStatus repSt = SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup3Addr, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 11UL, out replacementCap, out _);
-                        Assert(repSt == KernelStatus.Ok && replacementCap != 0UL, "Round 5 test 3 replacement TaskCreate at 32/32 capacity must succeed immediately on FaultRecord delivery");
+                        Assert(repSt == KernelStatus.Ok && replacementCap != 0UL, "Fault publish test replacement TaskCreate at 32/32 capacity must succeed immediately on FaultRecord delivery");
                         verifiedAtPublish = true;
                     };
 
                     Task<bool> vFaultTask = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)victimAddr));
-                    Assert(vEntered.Wait(5000), "Round 5 test 3 victim did not reach stopping drain");
+                    Assert(vEntered.Wait(5000), "Fault publish test victim did not reach stopping drain");
 
                     Task<KernelStatus> vCloseTask = Task.Run(() =>
                         SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup3Addr, 3UL, victimCap, 0UL, 0UL, 0UL, 0UL, 0UL, 11UL, out _, out _));
 
-                    SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(victimId, victimGen), "Round 5 test 3 concurrent Call 3 did not register");
-                    Assert(!vCloseTask.Wait(15), "Round 5 test 3 concurrent Call 3 returned prematurely");
+                    SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(victimId, victimGen), "Fault publish test concurrent Call 3 did not register");
+                    Assert(!vCloseTask.Wait(15), "Fault publish test concurrent Call 3 returned prematurely");
 
                     if (injectTimeout)
                     {
                         KernelPlatform.FailNextIommuDomainSync = true;
                     }
                     vRelease.Set();
-                    Assert(vFaultTask.Wait(5000) && (vFaultTask.Result == !injectTimeout), "Round 5 test 3 fault teardown return mismatch");
-                    Assert(verifiedAtPublish, "Round 5 test 3 OnAfterFaultPublish did not execute");
+                    Assert(vFaultTask.Wait(5000) && (vFaultTask.Result == !injectTimeout), "Fault publish test fault teardown return mismatch");
+                    Assert(verifiedAtPublish, "Fault publish test OnAfterFaultPublish did not execute");
                     KernelStatus expectedCloseSt = injectTimeout ? KernelStatus.HardwareError : KernelStatus.Ok;
-                    Assert(vCloseTask.Wait(5000) && vCloseTask.Result == expectedCloseSt, "Round 5 test 3 concurrent Call 3 lost completion status across immediate slot reuse");
+                    Assert(vCloseTask.Wait(5000) && vCloseTask.Result == expectedCloseSt, "Fault publish test concurrent Call 3 lost completion status across immediate slot reuse");
 
                     TaskManager.DestroyHostTask(sup3);
                     AuditReport audit3 = KernelAudit.VerifyAll();
-                    Assert(audit3.Passed && audit3.FrameAccountingDelta == 0UL && audit3.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Round 5 test 3 KernelAudit failed");
-                    Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "Round 5 test 3 frame accounting mismatch");
+                    Assert(audit3.Passed && audit3.FrameAccountingDelta == 0UL && audit3.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Fault publish test KernelAudit failed");
+                    Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "Fault publish test frame accounting mismatch");
                 }
             }
             finally
@@ -863,14 +863,14 @@ namespace Basalt.Kernel.Tests
             return frames;
         }
 
-        /// <summary>Verifies R2 lock-rank wait cancel, R3 Call 9 zeroed RDX boundary, R4 killed tombstone lifecycle, R5 deep nested inbox cleanup, and R6 concurrent atomic fault-ring wrap.</summary>
+        /// <summary>Verifies lock-rank wait cancellation, Call 9 zeroed RDX boundary, killed tombstone lifecycle, deep nested inbox cleanup, and concurrent atomic fault-ring wrap.</summary>
         /// <param name="resetWorld">World reset callback.</param>
-        private static void VerifyRound2BlockersAndConcurrency(Action resetWorld)
+        private static void VerifyWaitCancelTombstoneAndFaultRingConcurrency(Action resetWorld)
         {
             resetWorld();
             ulong baseline = PhysicalAllocator.FreeFrameCount;
             TaskControlBlock* sup = TaskManager.CreateHostTask(TaskFlags.None);
-            Assert(sup != null, "CreateHostTask failed in VerifyRound2BlockersAndConcurrency");
+            Assert(sup != null, "CreateHostTask failed in VerifyWaitCancelTombstoneAndFaultRingConcurrency");
 
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong ringVmo, out _) == KernelStatus.Ok, "Create ringVmo failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 2UL, out ulong bPeer, out ulong bMove) == KernelStatus.Ok, "Create bootstrap channel failed");
@@ -878,8 +878,8 @@ namespace Basalt.Kernel.Tests
             TaskManager.TotalWakeupCount = 0;
             ChannelStore.BeginWait(sup, 6u, 0u, 0UL, bMove, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 10UL, out _, out _, out bool bBlocked);
             Assert(bBlocked, "Parent thread 6 must block on bMove");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, (ulong)(TaskFlags.BootstrapChannel | TaskFlags.FaultTag), 0UL, bMove, 0xB0070002UL, 0UL, 0UL, 11UL, out ulong bChild, out ulong bChildLocal) == KernelStatus.Ok && bChildLocal != 0, "R2 Call 10 bootstrap move with blocked waiter failed");
-            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle && TaskManager.LastWokenAbiRdx == 0UL, "R2 cancelled waiter must receive InvalidHandle with RDX == 0");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, (ulong)(TaskFlags.BootstrapChannel | TaskFlags.FaultTag), 0UL, bMove, 0xB0070002UL, 0UL, 0UL, 11UL, out ulong bChild, out ulong bChildLocal) == KernelStatus.Ok && bChildLocal != 0, "Call 10 bootstrap move with blocked waiter failed");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle && TaskManager.LastWokenAbiRdx == 0UL, "Cancelled waiter must receive InvalidHandle with RDX == 0");
 
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 12UL, out ulong w0A, out ulong w0B) == KernelStatus.Ok, "Create w0 failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 12UL, out ulong w1A, out ulong w1B) == KernelStatus.Ok, "Create w1 failed");
@@ -889,7 +889,7 @@ namespace Basalt.Kernel.Tests
             wArr[1] = w1B;
             Assert(VmoStore.WriteBytes(sup, wArrVmo, 0UL, (byte*)wArr, 16UL) == KernelStatus.Ok, "Write wArrVmo failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w1A, 0UL, 0UL, 0UL, 0UL, 0UL, 13UL, out _, out _) == KernelStatus.Ok, "Close w1A failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 9UL, wArrVmo, 0UL, 2UL, (ulong)WaitMode.WaitAll, 0UL, 0UL, 14UL, out ulong call9Out0, out ulong call9Out1) == KernelStatus.PeerClosed && call9Out0 == 0UL && call9Out1 == 0UL, "R3 Call 9 PeerClosed on index 1 must zero RDX and R8 at ABI boundary");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 9UL, wArrVmo, 0UL, 2UL, (ulong)WaitMode.WaitAll, 0UL, 0UL, 14UL, out ulong call9Out0, out ulong call9Out1) == KernelStatus.PeerClosed && call9Out0 == 0UL && call9Out1 == 0UL, "Call 9 PeerClosed on index 1 must zero RDX and R8 at ABI boundary");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w0A, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w0A failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w0B, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w0B failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w1B, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w1B failed");
@@ -902,16 +902,16 @@ namespace Basalt.Kernel.Tests
             bChildGen = bChildSlot->TargetGeneration;
             TaskControlBlock* bChildTcb = TaskManager.GetTaskById(bChildId);
             TaskManager.SimulateFaultKill(bChildTcb);
-            Assert(bChildTcb->State == TaskState.Killed && bChildTcb->Pml4Physical == 0 && bChildTcb->TrampolinePhys == 0, "R4 faulted child must reclaim frames and retain TaskState.Killed until parent CapRevoke");
-            Assert(KernelAudit.VerifyAll().Passed, "R4 KernelAudit must pass while TaskState.Killed tombstone is owned by parent");
+            Assert(bChildTcb->State == TaskState.Killed && bChildTcb->Pml4Physical == 0 && bChildTcb->TrampolinePhys == 0, "Faulted child must reclaim frames and retain TaskState.Killed until parent CapRevoke");
+            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit must pass while TaskState.Killed tombstone is owned by parent");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 16UL, out ulong otherChild, out _) == KernelStatus.Ok, "Create otherChild failed");
-            Assert(TaskManager.TryResolveHandle(sup, otherChild, ObjectKind.Task, out CapabilitySlot* otherSlot) && otherSlot->ObjectId != bChildId, "R4 TaskCreate must not reuse TaskState.Killed slot before parent CapRevoke");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 1UL, bChild, ringVmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.Read, 16UL, out _, out _) == KernelStatus.InvalidHandle, "R4 VmoMap into TaskState.Killed must fail InvalidHandle");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.Ok, "R4 first CapRevoke on faulted child must return Ok");
-            Assert(bChildTcb->State == TaskState.Free, "R4 first CapRevoke must release TaskState.Killed slot to Free");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.InvalidHandle, "R4 repeat CapRevoke on faulted child must return InvalidHandle");
+            Assert(TaskManager.TryResolveHandle(sup, otherChild, ObjectKind.Task, out CapabilitySlot* otherSlot) && otherSlot->ObjectId != bChildId, "TaskCreate must not reuse TaskState.Killed slot before parent CapRevoke");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 1UL, bChild, ringVmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.Read, 16UL, out _, out _) == KernelStatus.InvalidHandle, "VmoMap into TaskState.Killed must fail InvalidHandle");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.Ok, "First CapRevoke on faulted child must return Ok");
+            Assert(bChildTcb->State == TaskState.Free, "First CapRevoke must release TaskState.Killed slot to Free");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.InvalidHandle, "Repeat CapRevoke on faulted child must return InvalidHandle");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 18UL, out ulong reusedChild, out _) == KernelStatus.Ok, "Create reusedChild failed");
-            Assert(TaskManager.TryResolveHandle(sup, reusedChild, ObjectKind.Task, out CapabilitySlot* reusedSlot) && reusedSlot->ObjectId == bChildId && reusedSlot->TargetGeneration != bChildGen, "R4 freed task slot must be reusable with incremented generation");
+            Assert(TaskManager.TryResolveHandle(sup, reusedChild, ObjectKind.Task, out CapabilitySlot* reusedSlot) && reusedSlot->ObjectId == bChildId && reusedSlot->TargetGeneration != bChildGen, "Freed task slot must be reusable with incremented generation");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, otherChild, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close otherChild failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, reusedChild, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close reusedChild failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bPeer, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close bPeer failed");
@@ -928,7 +928,7 @@ namespace Basalt.Kernel.Tests
                 midSlotPtr->Rights,
                 ObjectKind.Channel,
                 (uint)midSlotTok);
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 5UL, guessedInFlight, 0UL, 0UL, 0UL, 0UL, 0UL, 21UL, out _, out _) == KernelStatus.InvalidHandle, "R5 undelivered InFlightInbox handle must reject premature RingSignal");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 5UL, guessedInFlight, 0UL, 0UL, 0UL, 0UL, 0UL, 21UL, out _, out _) == KernelStatus.InvalidHandle, "Undelivered InFlightInbox handle must reject premature RingSignal");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, midA, in1B, 0UL, 0UL, 0UL, 0UL, 22UL, out _, out _) == KernelStatus.Ok, "Move in1B into midB failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, midA, in2B, 0UL, 0UL, 0UL, 0UL, 22UL, out _, out _) == KernelStatus.Ok, "Move in2B into midB failed");
             for (int c = 0; c < 12; c++)
@@ -937,15 +937,15 @@ namespace Basalt.Kernel.Tests
                 ulong dstEp = (c < 6) ? in1A : in2A;
                 Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, dstEp, nChild, 0UL, 0UL, 0UL, 0UL, 23UL + (ulong)c, out _, out _) == KernelStatus.Ok, $"Send nested child {c} failed");
             }
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, outB, 0UL, 0UL, 0UL, 0UL, 0UL, 40UL, out _, out _) == KernelStatus.Ok, "R5 closing outer endpoint with 12 deeply nested children failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, outB, 0UL, 0UL, 0UL, 0UL, 0UL, 40UL, out _, out _) == KernelStatus.Ok, "Closing outer endpoint with 12 deeply nested children failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, outA, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close outA failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, midA, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close midA failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, in1A, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close in1A failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, in2A, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close in2A failed");
-            Assert(KernelAudit.VerifyAll().Passed && PhysicalAllocator.FreeFrameCount == beforeNestedFrames, "R5 deeply nested unread inbox cleanup leaked tasks or frames");
+            Assert(KernelAudit.VerifyAll().Passed && PhysicalAllocator.FreeFrameCount == beforeNestedFrames, "Deeply nested unread inbox cleanup leaked tasks or frames");
 
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 50UL, out ulong fRingVmo, out _) == KernelStatus.Ok, "Create R6 fault ring VMO failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, fRingVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 51UL, out ulong fSupEp, out ulong fPeerEp) == KernelStatus.Ok, "Create R6 fault channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 50UL, out ulong fRingVmo, out _) == KernelStatus.Ok, "Create fault ring VMO failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, fRingVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 51UL, out ulong fSupEp, out ulong fPeerEp) == KernelStatus.Ok, "Create fault channel failed");
             uint fSupEpId = 0;
             byte* fHdr = null;
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
@@ -959,7 +959,7 @@ namespace Basalt.Kernel.Tests
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
             }
-            Assert(fHdr != null && fSupEpId != 0, "R6 page zero pointer missing");
+            Assert(fHdr != null && fSupEpId != 0, "Fault ring page zero pointer missing");
 
             RunConcurrentFaultRingPass(fSupEpId, fHdr, startSeq: 0u, totalCount: 600);
             RunConcurrentFaultRingPass(fSupEpId, fHdr, startSeq: 0xFFFF_FF00u, totalCount: 520);
@@ -1002,7 +1002,7 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(sup);
             IommuDomainStore.ResetAllForTests();
             AuditReport finalAudit = KernelAudit.VerifyAll();
-            Assert(finalAudit.Passed && PhysicalAllocator.FreeFrameCount == baseline, "VerifyRound2BlockersAndConcurrency leaked frames or failed audit");
+            Assert(finalAudit.Passed && PhysicalAllocator.FreeFrameCount == baseline, "VerifyWaitCancelTombstoneAndFaultRingConcurrency leaked frames or failed audit");
         }
 
         /// <summary>Runs a concurrent producer/consumer fault-ring pass crossing 255 to 256 and 32-bit wrap boundaries with exact tag and drop verification.</summary>

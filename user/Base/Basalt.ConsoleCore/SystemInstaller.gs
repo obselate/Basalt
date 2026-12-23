@@ -189,17 +189,18 @@ public shared class InstallCommandHandler {
         )
     }
 
-    /// Executes `install inspect` enumerating candidate physical block devices, foreign partition protection counts, ESP geometry, and free unallocated space.
+    /// Executes `install inspect` enumerating candidate physical block devices, serial prefixes, layout states, foreign partition protection counts, ESP geometry, and free unallocated space.
     /// @param exec Owning CommandExecutor.
     /// @param result Output structured disk inspection table.
     private func ExecuteInspect(exec CommandExecutor, result ConsoleTable) void {
         result.Reset(ConsoleTable.KindTable)
         let _ = result.AddColumn("target", false)
-        let _ = result.AddColumn("size_mib", true)
-        let _ = result.AddColumn("gpt", false)
-        let _ = result.AddColumn("esp_mib", true)
+        let _ = result.AddColumn("serial", false)
+        let _ = result.AddColumn("size_mb", true)
+        let _ = result.AddColumn("layout", false)
+        let _ = result.AddColumn("esp_mb", true)
         let _ = result.AddColumn("foreign", true)
-        let _ = result.AddColumn("free_mib", true)
+        let _ = result.AddColumn("free_mb", true)
         let _ = result.AddColumn("status", false)
 
         InspectOneBlockTarget(exec, SipServiceProtocol.ServiceTagBlockNvme, "nvme", true, result)
@@ -213,7 +214,7 @@ public shared class InstallCommandHandler {
     /// @returns True when booted on RAMDisk and an unpartitioned blank NVMe or SATA target disk is available.
     public func TryDetectBlankInstallTarget(exec CommandExecutor, out hint string) bool {
         hint = ""
-        if exec.CachedVolumeKind != 3U {
+        if exec.CachedVolumeKind != 3U || exec.IsHeldUnrecognizedVolume {
             return false
         }
         if ProbeBlankTarget(exec, SipServiceProtocol.ServiceTagBlockNvme) {
@@ -227,10 +228,10 @@ public shared class InstallCommandHandler {
         return false
     }
 
-    /// Opens a transient admin inspection session on one block service and reports whether it exposes a blank disk with zero foreign partitions.
+    /// Opens a transient admin inspection session on one block service and reports whether the driver classified it as a blank disk with zero foreign partitions.
     /// @param exec Owning CommandExecutor.
     /// @param serviceTag Target block service tag (`BLK.NVME` or `BLK.AHCI`).
-    /// @returns True when LBA 0..1 are all zeros, total size is at least 128 MB, and zero foreign partitions are locked.
+    /// @returns True when the driver reported DiskLayoutBlank, total size is at least 128 MB, and zero foreign partitions are locked.
     private func ProbeBlankTarget(exec CommandExecutor, serviceTag uint64) bool {
         var blkEp uint64 = 0UL
         var blkRingVmo uint64 = 0UL
@@ -239,6 +240,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             serviceTag,
@@ -248,17 +251,17 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             return false
         }
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
-        let ok = prov.InspectDisk()
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
-        return ok && prov.IsBlankDisk && foreignDriver == 0U
+        return layoutState == SipServiceProtocol.DiskLayoutBlank && totalSec >= 262144UL && foreignDriver == 0U
     }
 
-    /// Connects an admin inspection session to one block service tag and appends its GPT layout row to <paramref name="result"/>.
+    /// Connects an admin inspection session to one block service tag and appends its disk layout row to <paramref name="result"/>.
     /// @param exec Owning CommandExecutor.
     /// @param serviceTag Target block service tag.
     /// @param label Display target name (nvme, ahci, or usb).
@@ -278,6 +281,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             serviceTag,
@@ -287,53 +292,78 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             return
         }
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
         let ok = prov.InspectDisk()
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
-        if !ok {
-            return
-        }
 
         let r = result.AddRow()
         if r < 0 {
             return
         }
         result.SetCellLiteral(r, 0, label, 0UL)
-        result.SetCellU64(r, 1, totalSec >> 11)
-        result.SetCellLiteral(
+        let serBuf = [16]uint8{}
+        var serLen int32 = 0
+        AppendDiskSerial(serBuf, ref serLen, 16, serialWord)
+        result.SetCellSlice(r, 1, serBuf, 0, serLen, 0UL)
+        result.SetCellU64(r, 2, totalSec >> 11)
+        result.SetCellLiteral(r, 3, LayoutStateName(layoutState), 0UL)
+        result.SetCellU64(
             r,
-            2,
-            if prov.HasValidGpt {
-                "yes"
+            4,
+            if ok && prov.HasValidGpt {
+                prov.EspSectorCount >> 11
             } else {
-                "blank"
-            },
-            0UL
+                0UL
+            }
         )
-        result.SetCellU64(r, 3, prov.EspSectorCount >> 11)
-        let fCount = if prov.ForeignPartCount > foreignDriver {
+        let fCount = if ok && prov.ForeignPartCount > foreignDriver {
             prov.ForeignPartCount
         } else {
             foreignDriver
         }
-        result.SetCellU64(r, 4, uint64(fCount))
-        result.SetCellU64(r, 5, prov.FreeGapSectors >> 11)
-        let readyStr = if !writableTarget {
-            "source_ro"
-        } else if prov.BasaltSectorCount >= 32768UL || prov.FreeGapSectors >= 32768UL {
-            "ready"
+        result.SetCellU64(r, 5, uint64(fCount))
+        let freeMb = if ok &&
+            (layoutState == SipServiceProtocol.DiskLayoutBlank || layoutState == SipServiceProtocol.DiskLayoutGpt) {
+            prov.FreeGapSectors >> 11
         } else {
-            "no_space"
+            0UL
         }
-        result.SetCellLiteral(r, 6, readyStr, 0UL)
+        result.SetCellU64(r, 6, freeMb)
+        let statusStr = if !writableTarget {
+            "source_ro"
+        } else if !ok || layoutState == SipServiceProtocol.DiskLayoutUnreadable {
+            "unreadable"
+        } else if layoutState == SipServiceProtocol.DiskLayoutMbr ||
+            layoutState == SipServiceProtocol.DiskLayoutGptBad ||
+            layoutState == SipServiceProtocol.DiskLayoutData {
+            "needs_erase"
+        } else if prov.HasValidGpt && prov.EspPartNumber != 0U && prov.BasaltSectorCount >= 32768UL {
+            "installed"
+        } else {
+            let needSec = if !prov.HasValidGpt || (prov.EspPartNumber == 0U && prov.BasaltFirstLba == 0UL) {
+                163840UL
+            } else if prov.EspPartNumber == 0U {
+                131072UL
+            } else {
+                32768UL
+            }
+            if prov.FreeGapSectors >= needSec {
+                "ready"
+            } else {
+                "no_space"
+            }
+        }
+        result.SetCellLiteral(r, 7, statusStr, 0UL)
     }
 
-    /// Executes `install run [target:nvme|ahci]` verifying all 8 PE32+ images, carving GPT non-destructively, installing Base OS + BOOT.CFG + NVRAM.REQ, and initializing BasaltFS.
+    /// Executes `install run [target:nvme|ahci] [confirm:erase]` verifying all 8 PE32+ images, enforcing disk-layout safety, preserving existing BasaltFS data and foreign fallback loaders, and writing Base OS + BOOT.CFG + NVRAM.REQ.
     /// @param exec Owning CommandExecutor.
     /// @param line Input ASCII command line buffer.
     /// @param st Parsed command stage.
@@ -343,6 +373,25 @@ public shared class InstallCommandHandler {
         var targetLabel = "nvme"
         if !ResolveInstallTarget(line, st, out targetTag, out targetLabel) {
             result.SetError("Invalid target. Specify target:nvme or target:ahci")
+            return
+        }
+
+        var cOff int32 = 0
+        var cLen int32 = 0
+        var confirmErase = false
+        if FindKvOption(line, st, "confirm", out cOff, out cLen) {
+            if !TextBuf.EqualsIgnoreCase(line, cOff, cLen, "erase") {
+                result.SetError("Invalid confirm option. Use 'confirm:erase' to erase a non-blank disk")
+                return
+            }
+            confirmErase = true
+        }
+
+        var tOff int32 = 0
+        var tLen int32 = 0
+        let hasExplicitTarget = FindKvOption(line, st, "target", out tOff, out tLen)
+        if confirmErase && !hasExplicitTarget {
+            result.SetError("Refused: confirm:erase needs a target. Use 'install run target:nvme confirm:erase'")
             return
         }
 
@@ -359,6 +408,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             targetTag,
@@ -368,10 +419,136 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             result.SetError("Failed to connect admin provisioning session to target disk")
             return
+        }
+
+        let diskKindName = if targetTag == SipServiceProtocol.ServiceTagBlockAhci {
+            "SATA"
+        } else {
+            "NVMe"
+        }
+        let diskMb = totalSec >> 11
+
+        if layoutState == SipServiceProtocol.DiskLayoutUnreadable || totalSec < 131072UL {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "could not be checked (read error or unsupported sector size). Nothing was written",
+                ""
+            )
+            return
+        }
+
+        if confirmErase && layoutState == SipServiceProtocol.DiskLayoutGpt {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            result.Reset(ConsoleTable.KindError)
+            var eLen int32 = 0
+            TextBuf.AppendLiteral(
+                result.TextPool,
+                ref eLen,
+                4096,
+                "Refused: confirm:erase does not remove partitions from a disk with a valid GPT. Run 'install run target:"
+            )
+            TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, targetLabel)
+            TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, "' to use its free space")
+            result.TextLen = eLen
+            return
+        }
+
+        if confirmErase && basaltVis > 0UL {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "holds a BasaltFS volume that is in use. Nothing was written",
+                ""
+            )
+            return
+        }
+
+        if !confirmErase && layoutState == SipServiceProtocol.DiskLayoutMbr {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "has an MBR partition table. Nothing was written. To erase the whole disk and install, run 'install run target:",
+                targetLabel
+            )
+            return
+        }
+        if !confirmErase && layoutState == SipServiceProtocol.DiskLayoutGptBad {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "has a GPT that is damaged or not supported. Nothing was written. To erase the whole disk and install, run 'install run target:",
+                targetLabel
+            )
+            return
+        }
+        if !confirmErase && layoutState == SipServiceProtocol.DiskLayoutData {
+            CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "has no partition table but is not empty. It may hold a filesystem or encrypted data. Nothing was written. To erase the whole disk and install, run 'install run target:",
+                targetLabel
+            )
+            return
+        }
+
+        var eraseAuthorized = false
+        if confirmErase {
+            var er0 uint64 = 0UL
+            var er1 uint64 = 0UL
+            var er2 uint64 = 0UL
+            var er3 uint64 = 0UL
+            let erSt = SipServiceProtocol.CallSessionBlocking(
+                blkEp,
+                AdminBlkRingBase,
+                SipServiceProtocol.BlkOpAuthorizeErase,
+                0U,
+                5UL,
+                SipServiceProtocol.EraseDiskConfirmMagic,
+                totalSec,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out er0,
+                out er1,
+                out er2,
+                out er3
+            )
+            if erSt != SipServiceProtocol.RpcOk {
+                CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+                SetDiskRefusalError(
+                    result,
+                    diskKindName,
+                    diskMb,
+                    serialWord,
+                    "holds a BasaltFS volume that is in use or refused erase authorization. Nothing was written",
+                    ""
+                )
+                return
+            }
+            eraseAuthorized = true
         }
 
         var copyVmo uint64 = 0UL
@@ -386,9 +563,13 @@ public shared class InstallCommandHandler {
             out mapped
         ) == 0L
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
+        var writesStarted = false
         if ok {
-            ok = prov.EnsureGptAndMountEsp()
+            ok = prov.EnsureGptAndMountEsp(eraseAuthorized)
+            if ok {
+                writesStarted = true
+            }
         }
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
@@ -406,8 +587,45 @@ public shared class InstallCommandHandler {
         if ok {
             ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
         }
+
+        var fallbackExists = false
+        var fallbackIsOurs = true
+        var fallbackResult uint32 = Fat32EspProvisioner.FallbackWritten
+        let kernName = KernelFileNameForArch(archKind)
         if ok {
-            ok = WriteVerifiedBaseImagesToEsp(exec, prov, basaltCl, bootCl, archKind)
+            fallbackIsOurs = IsFallbackLoaderOurs(prov, bootCl, basaltCl, prevCl, kernName, out fallbackExists)
+        }
+
+        var prevSlotSeq uint64 = 0UL
+        var prevSlotConfirmed uint64 = 0UL
+        if ok {
+            var oldSt uint32 = 0U
+            var oldAtt uint32 = 0U
+            var oldPend uint64 = 0UL
+            if !ReadEspSlotState(
+                prov,
+                bootCl,
+                out oldSt,
+                out prevSlotSeq,
+                out oldAtt,
+                out oldPend,
+                out prevSlotConfirmed
+            ) {
+                prevSlotSeq = 0UL
+                prevSlotConfirmed = 0UL
+            }
+        }
+
+        if ok {
+            ok = WriteVerifiedBaseImagesToEsp(
+                exec,
+                prov,
+                basaltCl,
+                bootCl,
+                archKind,
+                fallbackIsOurs,
+                out fallbackResult
+            )
         }
         if ok {
             ok = WriteDefaultBootConfig(exec, prov, basaltCl)
@@ -422,10 +640,18 @@ public shared class InstallCommandHandler {
             ok = WriteDefaultBootConfig(exec, prov, prevCl)
         }
         if ok {
-            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, 1UL, 0U, 0UL, 0UL)
-        }
-        if ok {
-            ok = prov.InitializeFreshBasaltPartition()
+            let nextSeq = if prevSlotSeq > 0UL {
+                prevSlotSeq + 1UL
+            } else {
+                1UL
+            }
+            let runStamp = BaseBuildInfo.GetReleaseStamp()
+            let installFloor = if prevSlotConfirmed > runStamp {
+                prevSlotConfirmed
+            } else {
+                runStamp
+            }
+            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, nextSeq, 0U, 0UL, installFloor)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -437,7 +663,59 @@ public shared class InstallCommandHandler {
         CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
 
         if !ok {
-            result.SetError("Non-destructive disk installation failed (insufficient free space or I/O error)")
+            if prov.LastErrorReason == Fat32EspProvisioner.ErrNoSpace {
+                result.Reset(ConsoleTable.KindError)
+                var eLen int32 = 0
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, "Refused: the ")
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, diskKindName)
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " disk (")
+                TextBuf.AppendU64(result.TextPool, ref eLen, 4096, diskMb)
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " MB, serial ")
+                AppendDiskSerial(result.TextPool, ref eLen, 4096, serialWord)
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, ") needs ")
+                TextBuf.AppendU64(result.TextPool, ref eLen, 4096, prov.NeededMb)
+                TextBuf.AppendLiteral(
+                    result.TextPool,
+                    ref eLen,
+                    4096,
+                    " MB of free space in one block. Largest free block is "
+                )
+                TextBuf.AppendU64(result.TextPool, ref eLen, 4096, prov.AvailableMb)
+                TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " MB. Nothing was written")
+                result.TextLen = eLen
+                return
+            }
+            if prov.LastErrorReason == Fat32EspProvisioner.ErrEspNotFat32 {
+                SetDiskRefusalError(
+                    result,
+                    diskKindName,
+                    diskMb,
+                    serialWord,
+                    "has an EFI partition that is not FAT32. Nothing was written",
+                    ""
+                )
+                return
+            }
+            if prov.LastErrorReason == Fat32EspProvisioner.ErrBackupConflict {
+                result.SetError(
+                    "Install stopped because an existing .OLD fallback loader backup points to another file. Remove or rename it on the EFI partition before reinstalling"
+                )
+                return
+            }
+            if writesStarted || prov.LastErrorReason == Fat32EspProvisioner.ErrWriteAfterStart {
+                result.SetError(
+                    "Install stopped after writing began (disk error or EFI partition full). Other partitions were not changed. Run 'install run' again"
+                )
+                return
+            }
+            SetDiskRefusalError(
+                result,
+                diskKindName,
+                diskMb,
+                serialWord,
+                "could not be checked (read error or unsupported sector size). Nothing was written",
+                ""
+            )
             return
         }
 
@@ -450,6 +728,27 @@ public shared class InstallCommandHandler {
         AppendKvU64Row(result, "basalt_lba", prov.BasaltFirstLba)
         AppendKvU64Row(result, "foreign_preserved", uint64(prov.ForeignPartCount))
         AppendKvU64Row(result, "images_verified", 8UL)
+        AppendKvRow(
+            result,
+            "data",
+            if prov.CreatedFreshBasalt {
+                "new"
+            } else {
+                "kept"
+            }
+        )
+        let fallbackStr = if fallbackResult == Fat32EspProvisioner.FallbackSavedBackup {
+            if archKind == 2UL {
+                "saved as BOOTAA64.OLD"
+            } else {
+                "saved as BOOTX64.OLD"
+            }
+        } else if fallbackResult == Fat32EspProvisioner.FallbackReplaced {
+            "replaced"
+        } else {
+            "written"
+        }
+        AppendKvRow(result, "fallback", fallbackStr)
         AppendKvRow(result, "nvram_req", "written")
     }
 
@@ -493,6 +792,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             targetTag,
@@ -502,7 +803,9 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             result.SetError("Failed to connect admin provisioning session to target disk")
             return
@@ -520,7 +823,7 @@ public shared class InstallCommandHandler {
             out mapped
         ) == 0L
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
         var efiCl uint32 = 0U
         var nextCl uint32 = 0U
         var bootCl uint32 = 0U
@@ -633,7 +936,13 @@ public shared class InstallCommandHandler {
         let archSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(OtaBundleMapBase, otaBytes, _otaParsed)
         var sigSt = archSt
         if archSt == SipServiceProtocol.RpcOk {
-            let otaStamp = ReadOtaStampSec(exec)
+            let fsStamp = ReadOtaStampSec(exec)
+            let runStamp = BaseBuildInfo.GetReleaseStamp()
+            let otaStamp = if fsStamp > runStamp {
+                fsStamp
+            } else {
+                runStamp
+            }
             var rotated = false
             sigSt = BpkgArchiveAndManifest.VerifyHybridSignature(
                 OtaBundleMapBase,
@@ -727,6 +1036,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             targetTag,
@@ -736,7 +1047,9 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
             let _ = SipAbi.CapRevoke(otaVmo, 1UL)
@@ -755,7 +1068,7 @@ public shared class InstallCommandHandler {
             out mapped
         ) == 0L
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
         var efiCl uint32 = 0U
         var nextCl uint32 = 0U
         var bootCl uint32 = 0U
@@ -788,10 +1101,16 @@ public shared class InstallCommandHandler {
                 out curConfirmed
             )
             let fsStamp = ReadOtaStampSec(exec)
-            let floorStamp = if curConfirmed > fsStamp {
+            let runStamp = BaseBuildInfo.GetReleaseStamp()
+            let minStamp = if fsStamp > runStamp {
+                fsStamp
+            } else {
+                runStamp
+            }
+            let floorStamp = if curConfirmed > minStamp {
                 curConfirmed
             } else {
-                fsStamp
+                minStamp
             }
             if _otaParsed.TimestampUnixSec < floorStamp {
                 rollbackRejected = true
@@ -875,7 +1194,7 @@ public shared class InstallCommandHandler {
         }
         var roVmo uint64 = 0UL
         var fBytes uint64 = 0UL
-        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
+        if !FsRootClient.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
             if roVmo != 0UL {
                 let _ = SipAbi.CapRevoke(roVmo, 1UL)
             }
@@ -1088,6 +1407,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             targetTag,
@@ -1097,7 +1418,9 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             return false
         }
@@ -1114,7 +1437,7 @@ public shared class InstallCommandHandler {
             out mapped
         ) == 0L
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
         var prevCl uint32 = 0U
@@ -1175,14 +1498,18 @@ public shared class InstallCommandHandler {
         }
         if ok {
             let kernName = KernelFileNameForArch(archKind)
-            var kernSize uint32 = 0U
-            if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
-                kernSize > 0U &&
-                PeAuthenticodeVerifier
-                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
-                ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
-            } else {
-                ok = false
+            var fbExists = false
+            let fbOurs = IsFallbackLoaderOurs(prov, bootCl, basaltCl, prevCl, kernName, out fbExists)
+            if !fbExists || fbOurs {
+                var kernSize uint32 = 0U
+                if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
+                    kernSize > 0U &&
+                    PeAuthenticodeVerifier
+                    .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                    ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
+                } else {
+                    ok = false
+                }
             }
         }
         if ok {
@@ -1252,6 +1579,8 @@ public shared class InstallCommandHandler {
         var totalSec uint64 = 0UL
         var foreignDriver uint32 = 0U
         var basaltVis uint64 = 0UL
+        var layoutState uint32 = 0U
+        var serialWord uint64 = 0UL
         if !OpenAdminBlockSession(
             exec,
             targetTag,
@@ -1261,7 +1590,9 @@ public shared class InstallCommandHandler {
             out bufSlot,
             out totalSec,
             out foreignDriver,
-            out basaltVis
+            out basaltVis,
+            out layoutState,
+            out serialWord
         ) {
             result.SetError("Failed to connect admin provisioning session to target disk")
             return
@@ -1279,7 +1610,7 @@ public shared class InstallCommandHandler {
             out mapped
         ) == 0L
 
-        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, layoutState, 10UL)
         var efiCl uint32 = 0U
         var basaltCl uint32 = 0U
         var prevCl uint32 = 0U
@@ -1335,14 +1666,18 @@ public shared class InstallCommandHandler {
         }
         if ok {
             let kernName = KernelFileNameForArch(archKind)
-            var kernSize uint32 = 0U
-            if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
-                kernSize > 0U &&
-                PeAuthenticodeVerifier
-                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
-                ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
-            } else {
-                ok = false
+            var fbExists = false
+            let fbOurs = IsFallbackLoaderOurs(prov, bootCl, basaltCl, prevCl, kernName, out fbExists)
+            if !fbExists || fbOurs {
+                var kernSize uint32 = 0U
+                if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
+                    kernSize > 0U &&
+                    PeAuthenticodeVerifier
+                    .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                    ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
+                } else {
+                    ok = false
+                }
             }
         }
         if ok {
@@ -1403,20 +1738,30 @@ public shared class InstallCommandHandler {
         return true
     }
 
-    /// Fetches, Authenticode-verifies, and writes the kernel EFI binary plus all 7 Base OS SIPs into `\EFI\BASALT` and `\EFI\BOOT`.
+    /// Fetches, Authenticode-verifies, and writes the kernel EFI binary plus all 7 Base OS SIPs into `\EFI\BASALT` and `\EFI\BOOT`, preserving any foreign fallback loader as `.OLD`.
     /// @param exec Owning CommandExecutor.
     /// @param prov Mounted FAT32 ESP provisioner.
     /// @param basaltCl Starting cluster of `\EFI\BASALT`.
     /// @param bootCl Starting cluster of `\EFI\BOOT`.
     /// @param archKind Target architecture identifier (1=x64, 2=arm64).
+    /// @param fallbackIsOurs True when an existing `\EFI\BOOT` loader was verified as ours prior to overwriting `\EFI\BASALT`.
+    /// @param outFallbackResult Receives Fat32EspProvisioner.Fallback* status for `\EFI\BOOT`.
     /// @returns True when all 8 verified binaries were written cleanly.
     private func WriteVerifiedBaseImagesToEsp(
         exec CommandExecutor,
         prov Fat32EspProvisioner,
         basaltCl uint32,
         bootCl uint32,
-        archKind uint64
+        archKind uint64,
+        fallbackIsOurs bool,
+        out outFallbackResult uint32
     ) bool {
+        outFallbackResult = Fat32EspProvisioner.FallbackWritten
+        let backupName = if archKind == 2UL {
+            "BOOTAA64.OLD"
+        } else {
+            "BOOTX64.OLD"
+        }
         let tags = GetBaseImageTags()
         var i int32 = 0
         while i < 8 {
@@ -1442,7 +1787,15 @@ public shared class InstallCommandHandler {
                 let fname = BaseImageFileName(i, archKind)
                 ok = prov.WriteFileAtomicReplace(basaltCl, fname, BootImageMapBase, uint32(bytes))
                 if ok && i == 0 {
-                    ok = prov.WriteFileAtomicReplace(bootCl, fname, BootImageMapBase, uint32(bytes))
+                    ok = prov.ReplaceFileKeepingBackup(
+                        bootCl,
+                        fname,
+                        backupName,
+                        fallbackIsOurs,
+                        BootImageMapBase,
+                        uint32(bytes),
+                        out outFallbackResult
+                    )
                 }
             }
             let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, mapBytes)
@@ -1453,6 +1806,196 @@ public shared class InstallCommandHandler {
             i = i + 1
         }
         return true
+    }
+
+    /// Checks whether an existing `\EFI\BOOT` fallback loader is ours by Authenticode verification or exact comparison against `\EFI\BASALT` or `\EFI\BASALT.PREV`.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param bootCl Starting cluster of `\EFI\BOOT`.
+    /// @param basaltCl Starting cluster of `\EFI\BASALT`.
+    /// @param prevCl Starting cluster of `\EFI\BASALT.PREV`.
+    /// @param kernName Architecture loader filename (`BOOTX64.EFI` or `BOOTAA64.EFI`).
+    /// @param outExists Receives true when a fallback loader currently exists in `\EFI\BOOT`.
+    /// @returns True when no fallback loader exists or the existing fallback loader is recognized as ours.
+    private func IsFallbackLoaderOurs(
+        prov Fat32EspProvisioner,
+        bootCl uint32,
+        basaltCl uint32,
+        prevCl uint32,
+        kernName string,
+        out outExists bool
+    ) bool {
+        outExists = false
+        var fbCl uint32 = 0U
+        var fbSize uint32 = 0U
+        var fbIsDir = false
+        if !prov.InspectDirectoryEntry(bootCl, kernName, out fbCl, out fbSize, out fbIsDir) {
+            return true
+        }
+        outExists = true
+        if fbIsDir || fbSize == 0U || uint64(fbSize) > MaxBootImageBytes {
+            return false
+        }
+        var readLen uint32 = 0U
+        if !prov.ReadFileFromDirectory(bootCl, kernName, CopyStagingBase, MaxBootImageBytes, out readLen) ||
+            readLen != fbSize {
+            return false
+        }
+        if PeAuthenticodeVerifier.VerifyMappedPe(CopyStagingBase, uint64(fbSize)) {
+            return true
+        }
+        if MatchesSlotKernelBytes(prov, basaltCl, kernName, fbSize) {
+            return true
+        }
+        if MatchesSlotKernelBytes(prov, prevCl, kernName, fbSize) {
+            return true
+        }
+        return false
+    }
+
+    /// Compares <paramref name="expectedSize"/> bytes loaded at <see cref="CopyStagingBase"/> against <paramref name="kernName"/> inside <paramref name="slotCl"/>.
+    /// @param prov Mounted FAT32 ESP provisioner.
+    /// @param slotCl Slot directory starting cluster (`\EFI\BASALT` or `\EFI\BASALT.PREV`).
+    /// @param kernName Architecture loader filename.
+    /// @param expectedSize Expected file byte length already loaded at <see cref="CopyStagingBase"/>.
+    /// @returns True when the slot file exists with the exact same size and content.
+    private func MatchesSlotKernelBytes(
+        prov Fat32EspProvisioner,
+        slotCl uint32,
+        kernName string,
+        expectedSize uint32
+    ) bool {
+        if slotCl < 2U || expectedSize == 0U || uint64(expectedSize) > MaxBootImageBytes {
+            return false
+        }
+        var slotClNum uint32 = 0U
+        var slotSize uint32 = 0U
+        var slotIsDir = false
+        if !prov.InspectDirectoryEntry(slotCl, kernName, out slotClNum, out slotSize, out slotIsDir) ||
+            slotIsDir ||
+            slotSize != expectedSize {
+            return false
+        }
+        let mapBytes = (uint64(expectedSize) + 4095UL) & ~4095UL
+        var cmpVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(mapBytes, out cmpVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            cmpVmo,
+            BootImageMapBase,
+            0UL,
+            mapBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if cmpVmo != 0UL {
+                let _ = SipAbi.CapRevoke(cmpVmo, 1UL)
+            }
+            return false
+        }
+        var cmpLen uint32 = 0U
+        var equal = prov.ReadFileFromDirectory(slotCl, kernName, BootImageMapBase, mapBytes, out cmpLen) &&
+            cmpLen == expectedSize
+        if equal {
+            var off uint64 = 0UL
+            while off < uint64(expectedSize) {
+                if SipAbi.ReadU8(CopyStagingBase + off) != SipAbi.ReadU8(BootImageMapBase + off) {
+                    equal = false
+                    break
+                }
+                off = off + 1UL
+            }
+        }
+        let _ = SipAbi.VmoUnmap(0UL, cmpVmo, BootImageMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(cmpVmo, 1UL)
+        return equal
+    }
+
+    /// Formats a standardized disk refusal message naming the bus, size in MB, and serial into <paramref name="result"/>.
+    /// @param result Destination console table receiving the error text.
+    /// @param diskKindName Bus display label (`NVMe` or `SATA`).
+    /// @param diskMb Disk capacity in MB.
+    /// @param serialWord Little-endian 8-byte ASCII serial prefix from the block driver.
+    /// @param reasonSuffix Descriptive refusal sentence following the disk identity.
+    /// @param eraseTargetLabel Non-empty target label (`nvme` or `ahci`) when appending ` confirm:erase'`.
+    private func SetDiskRefusalError(
+        result ConsoleTable,
+        diskKindName string,
+        diskMb uint64,
+        serialWord uint64,
+        reasonSuffix string,
+        eraseTargetLabel string
+    ) void {
+        result.Reset(ConsoleTable.KindError)
+        var eLen int32 = 0
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, "Refused: the ")
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, diskKindName)
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " disk (")
+        TextBuf.AppendU64(result.TextPool, ref eLen, 4096, diskMb)
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " MB, serial ")
+        AppendDiskSerial(result.TextPool, ref eLen, 4096, serialWord)
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, ") ")
+        TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, reasonSuffix)
+        if eraseTargetLabel.Length > 0 {
+            TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, eraseTargetLabel)
+            TextBuf.AppendLiteral(result.TextPool, ref eLen, 4096, " confirm:erase'")
+        }
+        result.TextLen = eLen
+    }
+
+    /// Appends printable trimmed ASCII characters from an 8-byte little-endian serial word, or `"unknown"` when empty.
+    /// @param dst Destination ASCII byte buffer.
+    /// @param len Current valid byte count updated in place.
+    /// @param cap Maximum capacity of <paramref name="dst"/>.
+    /// @param serialWord Packed 8-byte little-endian serial prefix.
+    private func AppendDiskSerial(dst[]uint8, ref len int32, cap int32, serialWord uint64) void {
+        let tmp = [8]uint8{}
+        var rawLen int32 = 0
+        var i int32 = 0
+        while i < 8 {
+            let ch = uint8((serialWord >> (i * 8)) & 0xFFUL)
+            if ch == 0U {
+                break
+            }
+            if ch >= 32U && ch <= 126U {
+                tmp[rawLen] = ch
+                rawLen = rawLen + 1
+            }
+            i = i + 1
+        }
+        while rawLen > 0 && tmp[rawLen - 1] == 32U {
+            rawLen = rawLen - 1
+        }
+        var start int32 = 0
+        while start < rawLen && tmp[start] == 32U {
+            start = start + 1
+        }
+        if start >= rawLen {
+            TextBuf.AppendLiteral(dst, ref len, cap, "unknown")
+            return
+        }
+        TextBuf.AppendSlice(dst, ref len, cap, tmp, start, rawLen - start)
+    }
+
+    /// Maps a SipServiceProtocol.DiskLayout* numeric constant to its concise display token.
+    /// @param layoutState Driver layout classification constant.
+    /// @returns Display token (`blank`, `gpt`, `mbr`, `gpt-bad`, `data`, or `unreadable`).
+    private func LayoutStateName(layoutState uint32) string {
+        if layoutState == SipServiceProtocol.DiskLayoutBlank {
+            return "blank"
+        }
+        if layoutState == SipServiceProtocol.DiskLayoutGpt {
+            return "gpt"
+        }
+        if layoutState == SipServiceProtocol.DiskLayoutMbr {
+            return "mbr"
+        }
+        if layoutState == SipServiceProtocol.DiskLayoutGptBad {
+            return "gpt-bad"
+        }
+        if layoutState == SipServiceProtocol.DiskLayoutData {
+            return "data"
+        }
+        return "unreadable"
     }
 
     /// Fetches, Authenticode-verifies, writes, and SHA-256-readback-verifies the kernel EFI binary and all 7 Base OS SIPs into a single slot directory.
@@ -1923,6 +2466,8 @@ public shared class InstallCommandHandler {
     /// @param outTotalSectors Receives total physical 512-byte disk sectors.
     /// @param outForeignCount Receives driver-reported pre-existing foreign partition count.
     /// @param outBasaltVisible Receives current BasaltFS visible sector count.
+    /// @param outLayoutState Receives driver-classified SipServiceProtocol.DiskLayout* state.
+    /// @param outSerialWord Receives packed 8-byte little-endian ASCII serial prefix.
     /// @returns True when the admin block session and DMA staging buffer are ready.
     private func OpenAdminBlockSession(
         exec CommandExecutor,
@@ -1933,7 +2478,9 @@ public shared class InstallCommandHandler {
         out outBufSlot uint64,
         out outTotalSectors uint64,
         out outForeignCount uint32,
-        out outBasaltVisible uint64
+        out outBasaltVisible uint64,
+        out outLayoutState uint32,
+        out outSerialWord uint64
     ) bool {
         outBlkEp = 0UL
         outBlkRingVmo = 0UL
@@ -1942,6 +2489,8 @@ public shared class InstallCommandHandler {
         outTotalSectors = 0UL
         outForeignCount = 0U
         outBasaltVisible = 0UL
+        outLayoutState = SipServiceProtocol.DiskLayoutUnreadable
+        outSerialWord = 0UL
 
         var cliEp uint64 = 0UL
         var srvEp uint64 = 0UL
@@ -2031,15 +2580,17 @@ public shared class InstallCommandHandler {
             out r2,
             out r3
         )
-        if laySt != SipServiceProtocol.RpcOk || r0 < 131072UL {
+        if laySt != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
             let _ = SipAbi.VmoUnmap(0UL, ringVmo, AdminBlkRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
         outTotalSectors = r0
-        outForeignCount = uint32(r1 >> 32)
+        outForeignCount = uint32((r1 >> 32) & 0xFFFFUL)
+        outLayoutState = uint32((r1 >> 48) & 0xFFUL)
         outBasaltVisible = r2
+        outSerialWord = r3
 
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         var dmaVmo uint64 = 0UL

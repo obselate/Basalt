@@ -31,6 +31,42 @@ public class Fat32EspProvisioner {
     /// Deterministic DOS calendar date representing 2026-01-01.
     private const FixedDosDate uint16 = 0x5C21U
 
+    /// Provisioner error code indicating no error.
+    public const ErrNone uint32 = 0U
+
+    /// Provisioner error code indicating an unreadable disk or unsupported logical sector size.
+    public const ErrIoOrUnreadable uint32 = 1U
+
+    /// Provisioner error code indicating an MBR partition table that requires explicit erase confirmation.
+    public const ErrMbr uint32 = 2U
+
+    /// Provisioner error code indicating a damaged or unsupported GPT layout.
+    public const ErrGptBad uint32 = 3U
+
+    /// Provisioner error code indicating non-zero unpartitioned data on disk.
+    public const ErrData uint32 = 4U
+
+    /// Provisioner error code indicating insufficient contiguous free space or GPT slots.
+    public const ErrNoSpace uint32 = 5U
+
+    /// Provisioner error code indicating an existing EFI System Partition is not mountable FAT32.
+    public const ErrEspNotFat32 uint32 = 6U
+
+    /// Provisioner error code indicating a failure after disk writes began.
+    public const ErrWriteAfterStart uint32 = 7U
+
+    /// Provisioner error code indicating an existing .OLD backup loader points at different clusters.
+    public const ErrBackupConflict uint32 = 8U
+
+    /// Fallback loader outcome indicating a fresh fallback loader was written where none existed.
+    public const FallbackWritten uint32 = 0U
+
+    /// Fallback loader outcome indicating an existing Basalt fallback loader was replaced.
+    public const FallbackReplaced uint32 = 1U
+
+    /// Fallback loader outcome indicating a foreign fallback loader was preserved as .OLD before installing ours.
+    public const FallbackSavedBackup uint32 = 2U
+
     /// Active admin block channel endpoint handle.
     private let _blkEp uint64
 
@@ -76,8 +112,23 @@ public class Fat32EspProvisioner {
     /// True when the ESP was newly created and formatted during this provision run.
     public var FormattedFreshEsp bool
 
-    /// True when LBA 0 and LBA 1 are completely zeroed and the disk is at least 128 MB.
+    /// True when the BasaltFS partition was newly created during this provision run.
+    public var CreatedFreshBasalt bool
+
+    /// True when the driver classified the disk as completely blank and total size is at least 128 MB.
     public var IsBlankDisk bool
+
+    /// Driver-reported disk layout state (SipServiceProtocol.DiskLayout*).
+    public var DriverLayoutState uint32
+
+    /// Structured failure reason code from the last failed inspect or provision call.
+    public var LastErrorReason uint32
+
+    /// Contiguous space required in MB when <see cref="LastErrorReason"/> is <see cref="ErrNoSpace"/>.
+    public var NeededMb uint64
+
+    /// Largest available contiguous gap in MB when <see cref="LastErrorReason"/> is <see cref="ErrNoSpace"/>.
+    public var AvailableMb uint64
 
     /// FAT32 BPB sectors per cluster.
     private var _secPerClus uint32
@@ -117,12 +168,21 @@ public class Fat32EspProvisioner {
     /// @param blkRing Mapped 4 KB block session ring virtual base address.
     /// @param bufSlot Registered 512 KB DMA buffer slot index mapped at <see cref="DmaStagingBase"/>.
     /// @param totalSectors Total physical 512-byte sectors reported by BlkOpQueryDiskLayout.
+    /// @param driverLayoutState Driver-classified disk layout state (SipServiceProtocol.DiskLayout*).
     /// @param startReqId Initial RPC correlation identifier.
-    public init(blkEp uint64, blkRing uint64, bufSlot uint64, totalSectors uint64, startReqId uint64) {
+    public init(
+        blkEp uint64,
+        blkRing uint64,
+        bufSlot uint64,
+        totalSectors uint64,
+        driverLayoutState uint32,
+        startReqId uint64
+    ) {
         _blkEp = blkEp
         _blkRing = blkRing
         _bufSlot = bufSlot
         TotalSectors = totalSectors
+        DriverLayoutState = driverLayoutState
         _reqId = startReqId
         ForeignPartCount = 0U
         EspPartNumber = 0U
@@ -134,7 +194,11 @@ public class Fat32EspProvisioner {
         FreeGapSectors = 0UL
         HasValidGpt = false
         FormattedFreshEsp = false
+        CreatedFreshBasalt = false
         IsBlankDisk = false
+        LastErrorReason = ErrNone
+        NeededMb = 0UL
+        AvailableMb = 0UL
         _secPerClus = 1U
         _rsvdSecCnt = 32U
         _numFats = 2U
@@ -149,8 +213,8 @@ public class Fat32EspProvisioner {
         InitCrc32Table()
     }
 
-    /// Reads the target disk GPT read-only to populate ESP, BasaltFS, foreign partition count, and free gap telemetry.
-    /// @returns True when raw disk LBA 0..33 was read cleanly.
+    /// Reads the target disk GPT read-only using the driver's layout classification to populate ESP, BasaltFS, foreign partition count, and free gap telemetry.
+    /// @returns True when the disk is readable and raw LBA 0..33 was read cleanly.
     public func InspectDisk() bool {
         HasValidGpt = false
         IsBlankDisk = false
@@ -161,31 +225,36 @@ public class Fat32EspProvisioner {
         BasaltFirstLba = 0UL
         BasaltSectorCount = 0UL
         FreeGapSectors = 0UL
-        if TotalSectors < 131072UL {
+        LastErrorReason = ErrNone
+        if DriverLayoutState == SipServiceProtocol.DiskLayoutUnreadable || TotalSectors < 131072UL {
+            LastErrorReason = ErrIoOrUnreadable
             return false
         }
         if !ReadRawSectors(0UL, 34UL, WorkBufOff) {
+            LastErrorReason = ErrIoOrUnreadable
             return false
         }
 
-        var headNonZero uint64 = 0UL
-        var zOff uint64 = 0UL
-        while zOff < 1024UL {
-            headNonZero = headNonZero | SipAbi.ReadU64(DmaStagingBase + WorkBufOff + zOff)
-            zOff = zOff + 8UL
+        IsBlankDisk = DriverLayoutState == SipServiceProtocol.DiskLayoutBlank && TotalSectors >= 262144UL
+        if DriverLayoutState != SipServiceProtocol.DiskLayoutGpt {
+            if DriverLayoutState == SipServiceProtocol.DiskLayoutBlank {
+                FreeGapSectors = TotalSectors - 4096UL
+            } else {
+                FreeGapSectors = 0UL
+            }
+            return true
         }
-        IsBlankDisk = headNonZero == 0UL && TotalSectors >= 262144UL
 
         let hdrBase = DmaStagingBase + WorkBufOff + 512UL
         if SipAbi.ReadU64(hdrBase + 0UL) != SipServiceProtocol.GptHeaderMagic {
-            FreeGapSectors = TotalSectors - 4096UL
+            FreeGapSectors = 0UL
             return true
         }
         let partLba = SipAbi.ReadU64(hdrBase + 72UL)
         let numEnt = SipAbi.ReadU32(hdrBase + 80UL)
         let entSize = SipAbi.ReadU32(hdrBase + 84UL)
-        if partLba != 2UL || entSize != 128U || numEnt == 0U || numEnt > 128U {
-            FreeGapSectors = TotalSectors - 4096UL
+        if partLba != 2UL || entSize != 128U || numEnt != 128U {
+            FreeGapSectors = 0UL
             return true
         }
 
@@ -216,6 +285,8 @@ public class Fat32EspProvisioner {
                             EspUniqueGuid[g] = SipAbi.ReadU8(ent + 16UL + uint64(g))
                             g = g + 1
                         }
+                    } else {
+                        ForeignPartCount = ForeignPartCount + 1U
                     }
                 } else if tLo == SipServiceProtocol.BasaltFsPartitionGuidLow &&
                     tHi == SipServiceProtocol
@@ -223,6 +294,8 @@ public class Fat32EspProvisioner {
                     if BasaltFirstLba == 0UL {
                         BasaltFirstLba = fLba
                         BasaltSectorCount = (lLba - fLba) + 1UL
+                    } else {
+                        ForeignPartCount = ForeignPartCount + 1U
                     }
                 } else {
                     ForeignPartCount = ForeignPartCount + 1U
@@ -240,13 +313,18 @@ public class Fat32EspProvisioner {
         return true
     }
 
-    /// Non-destructively provisions or reuses a GPT ESP and BasaltFS partition, rebinds the block driver, and mounts or formats the FAT32 ESP.
+    /// Non-destructively provisions or reuses a GPT ESP and BasaltFS partition, rebinds the block driver, initializes a newly carved BasaltFS partition only, and mounts or formats the FAT32 ESP.
+    /// @param eraseAuthorized True only when the admin explicitly authorized erasing a non-blank non-GPT disk via BlkOpAuthorizeErase.
     /// @returns True when GPT headers, FAT32 ESP, and BasaltFS partition bounds are ready for installation.
-    public func EnsureGptAndMountEsp() bool {
+    public func EnsureGptAndMountEsp(eraseAuthorized bool) bool {
+        LastErrorReason = ErrNone
+        NeededMb = 0UL
+        AvailableMb = 0UL
+        FormattedFreshEsp = false
+        CreatedFreshBasalt = false
         if !InspectDisk() {
             return false
         }
-        FormattedFreshEsp = false
         let entriesBase = DmaStagingBase + WorkBufOff + 1024UL
         let mbrBase = DmaStagingBase + WorkBufOff
         let hdrBase = DmaStagingBase + WorkBufOff + 512UL
@@ -254,10 +332,33 @@ public class Fat32EspProvisioner {
         var gptDirty = false
 
         if !HasValidGpt {
+            if !eraseAuthorized && DriverLayoutState != SipServiceProtocol.DiskLayoutBlank {
+                if DriverLayoutState == SipServiceProtocol.DiskLayoutMbr {
+                    LastErrorReason = ErrMbr
+                } else if DriverLayoutState == SipServiceProtocol.DiskLayoutGptBad {
+                    LastErrorReason = ErrGptBad
+                } else if DriverLayoutState == SipServiceProtocol.DiskLayoutData {
+                    LastErrorReason = ErrData
+                } else {
+                    LastErrorReason = ErrIoOrUnreadable
+                }
+                return false
+            }
             SipAbi.MemZero(DmaStagingBase + WorkBufOff, 34UL * 512UL)
             BuildProtectiveMbr(mbrBase, TotalSectors)
             HasValidGpt = true
             gptDirty = true
+        }
+
+        if EspPartNumber != 0U {
+            if !MountExistingFat32Esp() {
+                LastErrorReason = ErrEspNotFat32
+                return false
+            }
+            if !ReadRawSectors(0UL, 34UL, WorkBufOff) {
+                LastErrorReason = ErrIoOrUnreadable
+                return false
+            }
         }
 
         let usedFirst = [128]uint64{}
@@ -278,21 +379,55 @@ public class Fat32EspProvisioner {
             i = i + 1U
         }
 
+        let espSectors uint64 = 131072UL
+        if EspPartNumber == 0U || BasaltFirstLba == 0UL {
+            var gStart uint64 = 0UL
+            var gEnd uint64 = 0UL
+            FindLargestFreeGap(usedFirst, usedLast, usedCount, lastUsable, out gStart, out gEnd)
+            let availSec = if gStart > 0UL && gEnd >= gStart {
+                (gEnd - gStart) + 1UL
+            } else {
+                0UL
+            }
+            let minNeeded = if EspPartNumber == 0U && BasaltFirstLba == 0UL {
+                espSectors + 32768UL
+            } else if EspPartNumber == 0U {
+                espSectors
+            } else {
+                32768UL
+            }
+            if availSec < minNeeded {
+                LastErrorReason = ErrNoSpace
+                NeededMb = minNeeded >> 11
+                AvailableMb = availSec >> 11
+                return false
+            }
+        }
+
         if EspPartNumber == 0U {
             var gStart uint64 = 0UL
             var gEnd uint64 = 0UL
             FindLargestFreeGap(usedFirst, usedLast, usedCount, lastUsable, out gStart, out gEnd)
-            let espSectors uint64 = 131072UL
             let minNeeded = if BasaltFirstLba == 0UL {
                 espSectors + 32768UL
             } else {
                 espSectors
             }
             if gStart == 0UL || gEnd < gStart || ((gEnd - gStart) + 1UL) < minNeeded {
+                LastErrorReason = ErrNoSpace
+                NeededMb = minNeeded >> 11
+                AvailableMb = if gStart > 0UL && gEnd >= gStart {
+                    ((gEnd - gStart) + 1UL) >> 11
+                } else {
+                    0UL
+                }
                 return false
             }
             let freeSlot = FindEmptyGptSlot(entriesBase)
             if freeSlot < 0 {
+                LastErrorReason = ErrNoSpace
+                NeededMb = minNeeded >> 11
+                AvailableMb = 0UL
                 return false
             }
             let eFirst = gStart
@@ -327,14 +462,23 @@ public class Fat32EspProvisioner {
             var gEnd uint64 = 0UL
             FindLargestFreeGap(usedFirst, usedLast, usedCount, lastUsable, out gStart, out gEnd)
             if gStart == 0UL || gEnd < gStart {
+                LastErrorReason = ErrNoSpace
+                NeededMb = 16UL
+                AvailableMb = 0UL
                 return false
             }
             let alignedLen = ((gEnd - gStart) + 1UL) & ~7UL
             if alignedLen < 32768UL {
+                LastErrorReason = ErrNoSpace
+                NeededMb = 16UL
+                AvailableMb = alignedLen >> 11
                 return false
             }
             let freeSlot = FindEmptyGptSlot(entriesBase)
             if freeSlot < 0 {
+                LastErrorReason = ErrNoSpace
+                NeededMb = 16UL
+                AvailableMb = 0UL
                 return false
             }
             let bFirst = gStart
@@ -351,6 +495,7 @@ public class Fat32EspProvisioner {
             )
             BasaltFirstLba = bFirst
             BasaltSectorCount = alignedLen
+            CreatedFreshBasalt = true
             gptDirty = true
         }
 
@@ -364,6 +509,7 @@ public class Fat32EspProvisioner {
             }
             BuildGptHeader(hdrBase, 1UL, TotalSectors - 1UL, 2UL, lastUsable, diskGuidLo, diskGuidHi, entriesCrc)
             if !WriteProvisionSectors(0UL, 34UL, WorkBufOff) {
+                LastErrorReason = ErrWriteAfterStart
                 return false
             }
 
@@ -380,20 +526,34 @@ public class Fat32EspProvisioner {
                 entriesCrc
             )
             if !WriteProvisionSectors(TotalSectors - 33UL, 33UL, WorkBufOff + (34UL * 512UL)) {
+                LastErrorReason = ErrWriteAfterStart
                 return false
             }
         }
 
         if !RebindTargetBlockDriver() {
+            LastErrorReason = ErrWriteAfterStart
             return false
+        }
+
+        if CreatedFreshBasalt {
+            if !InitializeFreshBasaltPartition() {
+                LastErrorReason = ErrWriteAfterStart
+                return false
+            }
         }
 
         if FormattedFreshEsp {
             if !FormatFreshFat32Esp() {
+                LastErrorReason = ErrWriteAfterStart
                 return false
             }
         }
-        return MountExistingFat32Esp()
+        if !MountExistingFat32Esp() {
+            LastErrorReason = ErrWriteAfterStart
+            return false
+        }
+        return true
     }
 
     /// Mounts an already existing FAT32 EFI System Partition for non-destructive file updates or rollbacks.
@@ -588,6 +748,141 @@ public class Fat32EspProvisioner {
                 return false
             }
         }
+        return true
+    }
+
+    /// Looks up one entry in <paramref name="dirCluster"/> and returns its starting cluster, size, and directory flag.
+    /// @param dirCluster Starting cluster of the FAT32 directory.
+    /// @param name Target ASCII entry name.
+    /// @param outFirstCluster Receives the starting data cluster.
+    /// @param outFileSize Receives the file size in bytes.
+    /// @param outIsDir Receives true when the entry is a subdirectory.
+    /// @returns True when the entry exists.
+    public func InspectDirectoryEntry(
+        dirCluster uint32,
+        name string,
+        out outFirstCluster uint32,
+        out outFileSize uint32,
+        out outIsDir bool
+    ) bool {
+        var eCl uint32 = 0U
+        var eOff uint32 = 0U
+        return FindEntryInDirectory(
+            dirCluster,
+            name,
+            out eCl,
+            out eOff,
+            out outFirstCluster,
+            out outFileSize,
+            out outIsDir
+        )
+    }
+
+    /// Replaces <paramref name="name"/> in <paramref name="dirCluster"/>, preserving an unrecognized foreign file by pointing <paramref name="backupName"/> at its existing cluster chain without copying payload bytes.
+    /// @param dirCluster Starting cluster of `\EFI\BOOT`.
+    /// @param name Target loader filename (`BOOTX64.EFI` or `BOOTAA64.EFI`).
+    /// @param backupName Backup filename (`BOOTX64.OLD` or `BOOTAA64.OLD`).
+    /// @param isExistingOurs True when an existing <paramref name="name"/> has already been verified as a Basalt loader.
+    /// @param srcVaddr Readable Ring-3 virtual address of our verified loader payload.
+    /// @param fileSize Exact byte length of our verified loader payload.
+    /// @param outResult Receives FallbackWritten, FallbackReplaced, or FallbackSavedBackup.
+    /// @returns True when the replacement (and optional foreign cluster-chain backup) succeeded cleanly.
+    public func ReplaceFileKeepingBackup(
+        dirCluster uint32,
+        name string,
+        backupName string,
+        isExistingOurs bool,
+        srcVaddr uint64,
+        fileSize uint32,
+        out outResult uint32
+    ) bool {
+        outResult = FallbackWritten
+        var eCl uint32 = 0U
+        var eOff uint32 = 0U
+        var oldFirstCl uint32 = 0U
+        var oldSize uint32 = 0U
+        var isDir = false
+        let exists = FindEntryInDirectory(dirCluster, name, out eCl, out eOff, out oldFirstCl, out oldSize, out isDir)
+        if !exists {
+            outResult = FallbackWritten
+            return WriteFileAtomicReplace(dirCluster, name, srcVaddr, fileSize)
+        }
+        if isDir {
+            LastErrorReason = ErrWriteAfterStart
+            return false
+        }
+        if isExistingOurs {
+            outResult = FallbackReplaced
+            return WriteFileAtomicReplace(dirCluster, name, srcVaddr, fileSize)
+        }
+
+        var bakECl uint32 = 0U
+        var bakEOff uint32 = 0U
+        var bakFirstCl uint32 = 0U
+        var bakSize uint32 = 0U
+        var bakIsDir = false
+        let bakExists = FindEntryInDirectory(
+            dirCluster,
+            backupName,
+            out bakECl,
+            out bakEOff,
+            out bakFirstCl,
+            out bakSize,
+            out bakIsDir
+        )
+        if bakExists {
+            if bakIsDir || bakFirstCl != oldFirstCl {
+                LastErrorReason = ErrBackupConflict
+                return false
+            }
+        } else {
+            if !AppendDirectoryEntry(dirCluster, backupName, 0x20U, oldFirstCl, oldSize) || !FlushFatCache() {
+                LastErrorReason = ErrWriteAfterStart
+                return false
+            }
+        }
+
+        var newFirstCl uint32 = 0U
+        if fileSize > 0U {
+            let clBytes = uint64(_secPerClus) * 512UL
+            let clCount = uint32((uint64(fileSize) + clBytes - 1UL) / clBytes)
+            if !AllocateClusterChain(clCount, out newFirstCl) {
+                LastErrorReason = ErrWriteAfterStart
+                return false
+            }
+            if !WritePayloadToChain(newFirstCl, srcVaddr, uint64(fileSize)) {
+                let _ = FreeClusterChain(newFirstCl)
+                let _ = FlushFatCache()
+                LastErrorReason = ErrWriteAfterStart
+                return false
+            }
+            if !FlushFatCache() {
+                LastErrorReason = ErrWriteAfterStart
+                return false
+            }
+        }
+
+        if !ReadCluster(eCl, DirBufOff) {
+            if newFirstCl >= 2U {
+                let _ = FreeClusterChain(newFirstCl)
+                let _ = FlushFatCache()
+            }
+            LastErrorReason = ErrWriteAfterStart
+            return false
+        }
+        let ent = DmaStagingBase + DirBufOff + uint64(eOff)
+        SipAbi.WriteU16(ent + 20UL, uint16(newFirstCl >> 16))
+        SipAbi.WriteU16(ent + 26UL, uint16(newFirstCl & 0xFFFFU))
+        SipAbi.WriteU32(ent + 28UL, fileSize)
+        if !WriteCluster(eCl, DirBufOff) || !FlushFatCache() {
+            if newFirstCl >= 2U {
+                let _ = FreeClusterChain(newFirstCl)
+                let _ = FlushFatCache()
+            }
+            LastErrorReason = ErrWriteAfterStart
+            return false
+        }
+        outResult = FallbackSavedBackup
         return true
     }
 

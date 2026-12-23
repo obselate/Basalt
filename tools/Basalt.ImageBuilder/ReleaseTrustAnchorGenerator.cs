@@ -203,6 +203,8 @@ namespace Basalt.ImageBuilder
             cs.Append("    /// <summary>Provides the injected 256-byte big-endian RSA-2048 DB modulus used for pre-execution boot-set authentication.</summary>\n");
             cs.Append("    internal static unsafe class BootTrustAnchor\n");
             cs.Append("    {\n");
+            cs.Append("        /// <summary>Indicates whether unsigned verification boot sets are forbidden even when UEFI Secure Boot is disabled (true in release builds).</summary>\n");
+            cs.Append("        internal const bool RequireStrictBootSetAuth = true;\n\n");
             cs.Append("        /// <summary>Populates the injected 256-byte big-endian RSA-2048 DB modulus matching `PeAuthenticodeVerifier.gs`.</summary>\n");
             cs.Append("        /// <param name=\"dst\">Destination 256-byte buffer.</param>\n");
             cs.Append("        internal static void PopulateDbModulusBytes(byte* dst)\n");
@@ -338,19 +340,25 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Emits a generated `BaseBuildInfo.g.gs` file stamping validated version and commit literals into `Basalt.BaseInternal`.</summary>
+        /// <summary>Emits a generated `BaseBuildInfo.g.gs` file stamping validated version, commit, and monotonic release stamp literals into `Basalt.BaseInternal`.</summary>
         /// <param name="outDir">Intermediate generated-source output directory.</param>
         /// <param name="osVersion">Validated Base OS release version string.</param>
         /// <param name="osCommit">Validated short build commit identifier.</param>
+        /// <param name="allowPrerelease">True for non-release builds that permit prerelease suffixes.</param>
         /// <returns>Absolute path to the generated `BaseBuildInfo.g.gs` file.</returns>
-        internal static string WriteGeneratedBuildInfoSource(string outDir, string osVersion, string osCommit)
+        internal static string WriteGeneratedBuildInfoSource(
+            string outDir,
+            string osVersion,
+            string osCommit,
+            bool allowPrerelease = false)
         {
+            ulong releaseStamp = ReleaseStamp.FromVersion(osVersion, allowPrerelease: allowPrerelease);
             Directory.CreateDirectory(outDir);
             string gsPath = Path.Combine(outDir, "BaseBuildInfo.g.gs");
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("package Basalt.Sip.Common");
             sb.AppendLine();
-            sb.AppendLine("/// Provides the build-time Base OS release version and commit identity stamped into Base OS images.");
+            sb.AppendLine("/// Provides the build-time Base OS release version, commit identity, and anti-rollback floor stamp stamped into Base OS images.");
             sb.AppendLine("public shared class BaseBuildInfo {");
             sb.AppendLine("    /// Returns the Base OS release version string (1..32 ASCII semver characters).");
             sb.AppendLine("    /// @returns ASCII release version literal.");
@@ -359,6 +367,10 @@ namespace Basalt.ImageBuilder
             sb.AppendLine("    /// Returns the short build commit identifier, or dev when unspecified.");
             sb.AppendLine("    /// @returns ASCII commit identifier literal.");
             sb.Append("    public func GetOsCommit() string -> \"").Append(osCommit).AppendLine("\"");
+            sb.AppendLine();
+            sb.AppendLine("    /// Returns the deterministic version-derived OTA anti-rollback floor stamp for this Base OS build.");
+            sb.AppendLine("    /// @returns Monotonic unsigned 64-bit release stamp.");
+            sb.Append("    public func GetReleaseStamp() uint64 -> ").Append(releaseStamp).AppendLine("UL");
             sb.AppendLine("}");
             File.WriteAllText(gsPath, sb.ToString(), new UTF8Encoding(false));
             return gsPath;

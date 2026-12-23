@@ -101,9 +101,9 @@ public shared class FsScalabilityRunner {
             return mvSt
         }
 
-        let phaseDSt = VerifyPhaseDAdversarialFsAndConsole(ctx)
-        if phaseDSt != 1UL {
-            return phaseDSt
+        let advFsSt = VerifyAdversarialFsAndConsole(ctx)
+        if advFsSt != 1UL {
+            return advFsSt
         }
 
         if !RmdirLiteral(ctx, workDir, "fsv2_qual", 0U) {
@@ -131,7 +131,7 @@ public shared class FsScalabilityRunner {
             }
             return 0xDEAD9503UL
         }
-        let ok = FileFormatInspector.VerifySelfTest(StreamScratchBase)
+        let ok = ConsoleSelfChecks.VerifyFileFormatInspector(StreamScratchBase)
         let _ = SipAbi.VmoUnmap(0UL, vmo, StreamScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         return if ok {
@@ -3529,7 +3529,7 @@ public shared class FsScalabilityRunner {
             return 0xDEAD95EBUL
         }
 
-        let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)
+        let exec = CommandExecutor(ctx, 0UL, 2000000000UL)
         let parsed = ParsedCommandLine()
         let tbl = ConsoleTable()
         let cmdStr = "volume list"
@@ -3839,10 +3839,10 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Executes Phase D adversarial FS deadlock-DoS, evil FAT32/BasaltFS RAM mounts, DiskProvisionGuard overflow, UartAnsiDecoder CSI flood, and CommandParser boundary probes.
+    /// Executes adversarial FS deadlock-DoS, evil FAT32/BasaltFS RAM mounts, DiskProvisionGuard overflow, UartAnsiDecoder CSI flood, and CommandParser boundary probes.
     /// @param ctx Active shell execution context connected to FS.ROOT.
     /// @returns 1UL when every adversarial probe was contained cleanly, or a 0xDEAD95Fx diagnostic code.
-    private func VerifyPhaseDAdversarialFsAndConsole(ctx ShellContext) uint64 {
+    private func VerifyAdversarialFsAndConsole(ctx ShellContext) uint64 {
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -3908,6 +3908,7 @@ public shared class FsScalabilityRunner {
 
         let guardObj = DiskProvisionGuard()
         guardObj.BeginScan()
+        guardObj.LayoutState = SipServiceProtocol.DiskLayoutGpt
         guardObj.RecordPartitionEntry(
             SipServiceProtocol.EspPartitionGuidLow,
             SipServiceProtocol.EspPartitionGuidHigh,
@@ -4065,6 +4066,11 @@ public shared class FsScalabilityRunner {
             return 0xDEAD95F6UL
         }
 
+        let unrecSt = VerifyUnrecognizedVolumeNotFormatted(ctx)
+        if unrecSt != 1UL {
+            return unrecSt
+        }
+
         let advDec = UartAnsiDecoder()
         var decOk = advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U
         var fi int32 = 0
@@ -4107,6 +4113,74 @@ public shared class FsScalabilityRunner {
         }
 
         return 1UL
+    }
+
+    /// Mounts a writable RAM VMO holding two damaged pre-release BasaltFS superblocks without the format magic and asserts refusal with zero modified bytes.
+    /// @param ctx Active shell execution context connected to FS.ROOT.
+    /// @returns 1UL on pass, or 0xDEAD95F9UL on failure.
+    private func VerifyUnrecognizedVolumeNotFormatted(ctx ShellContext) uint64 {
+        var ramVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(65536UL, out ramVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ramVmo,
+            StreamScratchBase,
+            0UL,
+            65536UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if ramVmo != 0UL {
+                let _ = SipAbi.CapRevoke(ramVmo, 1UL)
+            }
+            return 0xDEAD95F9UL
+        }
+        SipAbi.MemZero(StreamScratchBase, 65536UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x0000UL, 0xBA5A174653563032UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x0008UL, 7UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x1000UL, 0xBA5A174653563032UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x1008UL, 8UL)
+        SipAbi.MemoryFence()
+        let beforeHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, 65536UL)
+
+        let rwGrantRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grantVmo uint64 = 0UL
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        var ok = SipAbi.VmoGrant(ramVmo, rwGrantRights, out grantVmo) == 0L && SipServiceProtocol.SendHandleBlocking(
+            ctx.FsEp,
+            grantVmo
+        )
+        if ok {
+            let st = SipServiceProtocol.CallSessionBlocking(
+                ctx.FsEp,
+                ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpMountVolume,
+                SipServiceProtocol.FsFlagMountRamVmo,
+                ctx.AllocReqId(),
+                65536UL,
+                uint64(SipServiceProtocol.MountFsKindBasaltFs),
+                0UL,
+                0UL,
+                0x316365726E75UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            let afterHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, 65536UL)
+            ok = st == SipServiceProtocol.RpcErrUnsupportedFormat && afterHash == beforeHash
+        }
+        let _ = SipAbi.VmoUnmap(0UL, ramVmo, StreamScratchBase, 0UL, 65536UL)
+        let _ = SipAbi.CapRevoke(ramVmo, 1UL)
+        return if ok {
+            1UL
+        } else {
+            0xDEAD95F9UL
+        }
     }
 
     /// Mints a new capability-scoped FS session over <paramref name="parentEp"/> locked to (<paramref name="targetDir"/>, <paramref name="rights"/>).

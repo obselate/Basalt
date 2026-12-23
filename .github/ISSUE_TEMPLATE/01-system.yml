@@ -1,0 +1,58 @@
+name: OS or device bug
+description: Report a boot failure, crash, installer problem or unexpected behavior in a running system.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/obselate/Basalt/blob/main/SECURITY.md). Keep keys, personal data and raw logs out of issues.
+  - type: input
+    id: revision
+    attributes:
+      label: Basalt version or commit
+      description: For a source build, run `git rev-parse --short HEAD`. Enter unknown if unavailable.
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Guest or device architecture
+      options:
+        - x86_64
+        - ARM64
+        - Unknown
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Virtual machine or physical hardware
+      description: Include the VM version or device model. Omit serial numbers.
+      placeholder: QEMU with KVM, q35, OVMF, RAM disk
+    validations:
+      required: true
+  - type: input
+    id: component
+    attributes:
+      label: Affected device, service or package
+      description: If you reached the console, include the relevant storage or IOMMU status from `system status`.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact commands and any settings you changed.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: What should have happened? What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Paste a short, redacted excerpt around the first error or warning.
+      render: text

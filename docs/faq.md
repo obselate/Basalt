@@ -2,11 +2,11 @@
 
 ## Can I install Basalt on my computer?
 
-Use a [disposable VM](try-basalt.md) for now. The installer and A/B update rollback pass QEMU tests, but default builds use development keys and physical hardware testing is limited.
+Use a [disposable VM](try-basalt.md) for now. The installer and update rollback pass QEMU tests, including refusal on non-blank disks and data preservation on reinstall, but physical hardware testing is limited and images built from source use development keys.
 
 ## What can I do at the console?
 
-Run `system version` to check the OS version and build commit, and `system status` to see CPUs, memory, IOMMU state and storage backend. Run `pkg list` to list installed packages, `install run` to install onto an attached blank disk when an IOMMU is active, and `system halt` to stop the VM.
+Run `system version` to check the OS version and build commit, and `system status` to see CPUs, memory, IOMMU state and storage backend. Run `pkg list` to list installed packages, `install inspect` to inspect attached disks, `install run` to install onto an attached blank disk or free GPT space when an IOMMU is active, and `system halt` to stop the VM.
 
 ## Why am I using a RAM disk?
 
@@ -22,4 +22,4 @@ No. The build machine compiles the kernel and services ahead of time. The [C#](.
 
 ## Can I run Linux or Windows programs?
 
-The experimental compatibility host runs selected [test programs](../user/Verify/Guests/). General application compatibility is unconfirmed. See [optional packages](roadmap.md#outside-the-base-os).
+No. The Base OS runs programs built for Basalt. Use the [Basalt SDK](sdk-cli.md) to build one.

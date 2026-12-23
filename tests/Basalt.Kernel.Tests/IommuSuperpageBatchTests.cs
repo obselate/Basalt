@@ -9,10 +9,10 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Deterministic host verification covering Stage A3 PCIe ATS lockout, strict 2 MB IOMMU superpages with atomic split across VT-d, AMD-Vi, and SMMUv3, and 256-frame destroyed-VMO flush batching.</summary>
+    /// <summary>Deterministic host verification covering PCIe ATS lockout, strict 2 MB IOMMU superpages with atomic split across VT-d, AMD-Vi, and SMMUv3, and 256-frame destroyed-VMO flush batching.</summary>
     internal static unsafe class IommuSuperpageBatchTests
     {
-        /// <summary>Runs all Stage A3 ATS lockout, 2 MB superpage, atomic split, and destroyed-VMO holding-pen batching tests.</summary>
+        /// <summary>Runs all ATS lockout, 2 MB superpage, atomic split, and destroyed-VMO holding-pen batching tests.</summary>
         /// <param name="resetKernelWorld">Callback resetting the 128 MB host arena, allocator, PML4, and task tables.</param>
         internal static void Run(Action resetKernelWorld)
         {
@@ -33,7 +33,7 @@ namespace Basalt.Kernel.Tests
         {
             if (!cond)
             {
-                throw new InvalidOperationException($"[StageA3] {message}");
+                throw new InvalidOperationException($"[IommuSuperpageBatch] {message}");
             }
         }
 

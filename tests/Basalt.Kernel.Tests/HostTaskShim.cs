@@ -222,7 +222,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Bitmask of simulated thread IDs (1..64) marked exited for host WaitSetWait tests.</summary>
         internal static ulong HostExitedThreadMask;
 
-        /// <summary>Simulated generation counters for host thread IDs (1..512) used to verify K08 generation checks.</summary>
+        /// <summary>Simulated generation counters for host thread IDs (1..512) used to verify handle generation checks.</summary>
         internal static readonly uint[] HostThreadGenerations = new uint[512];
 
         /// <summary>Most recent thread ID woken by <see cref="DeliverWaitWakeup"/> during host tests.</summary>

@@ -476,7 +476,7 @@ public class ConsoleTable {
     public const ColNameStride int32 = 16
 
     /// Fixed byte stride per table cell text buffer.
-    public const CellStride int32 = 32
+    public const CellStride int32 = 48
 
     /// Active structured result kind.
     public var Kind uint32 = 0U
@@ -496,8 +496,8 @@ public class ConsoleTable {
     /// Non-zero when a column stores numeric values in CellNums for numeric pipe comparisons and sorting.
     public var ColIsNumeric[]uint8 = [8]uint8{}
 
-    /// Packed ASCII cell text (MaxRows * MaxCols * CellStride = 16,384 bytes).
-    public var CellText[]uint8 = [16384]uint8{}
+    /// Packed ASCII cell text (MaxRows * MaxCols * CellStride = 24,576 bytes).
+    public var CellText[]uint8 = [24576]uint8{}
 
     /// Valid byte length per cell indexed by row * MaxCols + col.
     public var CellLens[]int32 = [512]int32{}
@@ -807,8 +807,8 @@ public class ConsoleLineLog {
                 }
                 r = r + 1
             }
-            widths[c] = if w > 28 {
-                28
+            widths[c] = if w > 44 {
+                44
             } else {
                 w
             }
