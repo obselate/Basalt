@@ -432,7 +432,7 @@ public shared class BpkgArchiveAndManifest {
     /// Verifies BOTH cofactored Ed448 and ML-DSA-87 (`BSLTSIG1`) signatures plus namespace, Tier-1 root delegation/rollback, Tier-2 publisher pinning/rotation, or Tier-3 local-dev key match.
     /// @param baseAddr Mapped readable virtual base address of the validated `.bpkg` archive.
     /// @param parsed Validated <see cref="BpkgParsedManifest"/> populated by <see cref="ValidateArchiveAndManifest"/>.
-    /// @param minTier1Stamp Stored minimum Tier-1 anti-rollback timestamp from `/system/keys/tier1.stamp`.
+    /// @param minTier1Stamp Stored minimum Tier-1 anti-rollback timestamp from `/system/keys/tier1-<id>.stamp` (or OTA/catalog stamp).
     /// @param hasPinnedPub True when a 2,649-byte pinned publisher key exists in `/system/keys/pub-<publisher>.key`.
     /// @param pinnedPub2649 Pinned 2,649-byte publisher hybrid public key (when <paramref name="hasPinnedPub"/> is true).
     /// @param hasLocalDevPub True when this machine's 2,649-byte local-dev public key is available.

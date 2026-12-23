@@ -178,7 +178,7 @@ public shared class BpkgProtocol {
     /// RPC error code indicating an unauthorized package attempted to claim a reserved namespace (`basalt.*` or `local.*`).
     public const RpcErrPkgNamespaceReserved int32 = -23
 
-    /// RPC error code indicating a Tier-1 official package timestamp is older than `/system/keys/tier1.stamp` or past certificate expiry.
+    /// RPC error code indicating a Tier-1 official package timestamp is older than `/system/keys/tier1-<id>.stamp` or past certificate expiry.
     public const RpcErrPkgRollback int32 = -24
 
     /// RPC error code indicating an invalid `manifest.json` schema, unknown capability, or missing host architecture binary.

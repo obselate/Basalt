@@ -345,7 +345,7 @@ namespace Basalt.ImageBuilder
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(qoiManifest), 0)
                 ],
                 TierOfficialRelease,
-                1800000100UL,
+                1800000200UL,
                 1900000000UL,
                 Tier1RelEdSeed,
                 Tier1RelMlSeed,

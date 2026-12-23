@@ -2506,7 +2506,11 @@ public shared class PackageServiceHost {
             return BpkgProtocol.RpcErrPkgMissingDep
         }
 
-        let minTier1Stamp = ReadTier1StampOnFs()
+        let minTier1Stamp = if _parsed.Tier == BpkgProtocol.TierOfficialRelease {
+            ReadTier1StampOnFs(_parsed.Id, _parsed.IdLen)
+        } else {
+            0UL
+        }
         var hasPinnedPub = false
         if _parsed.Tier == BpkgProtocol.TierPublisher {
             hasPinnedPub = ReadPublisherKeyOnFs(_parsed.Publisher, _parsed.PublisherLen, _pinnedPub)
@@ -2584,7 +2588,7 @@ public shared class PackageServiceHost {
             txFlags = txFlags | 1U
         }
         if _parsed.Tier == BpkgProtocol.TierOfficialRelease && _parsed.TimestampUnixSec > minTier1Stamp {
-            if !WriteTier1StampOnFs(_parsed.TimestampUnixSec, true) {
+            if !WriteTier1StampOnFs(_parsed.Id, _parsed.IdLen, _parsed.TimestampUnixSec, true) {
                 CleanupStageArtifacts(_parsed.Id, _parsed.IdLen, _parsed.Publisher, _parsed.PublisherLen, txFlags | 2U)
                 outR0 = 4UL
                 return SipServiceProtocol.RpcErrIo
@@ -3528,7 +3532,7 @@ public shared class PackageServiceHost {
         Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
     }
 
-    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and unique hardware-entropy `/system/keys/local-dev.{seed,pub}` exist on BasaltFS.
+    /// Ensures `/system/keys/root.pub` and unique hardware-entropy `/system/keys/local-dev.{seed,pub}` exist on BasaltFS.
     private func EnsureSystemKeysOnFs() void {
         if _fsClientEp == 0UL {
             _localDevReady = false
@@ -3544,12 +3548,6 @@ public shared class PackageServiceHost {
 
         if LookupChildLiteral(keysIno, "root.pub") == 0U {
             let _ = FsWriteBytesFile(keysIno, "root.pub", _rootAnchor, BpkgProtocol.RootAnchorBytes)
-        }
-        if LookupChildLiteral(keysIno, "tier1.stamp") == 0U {
-            let stamp = [8]uint8{}
-            BpkgProtocol.WriteU64Le(stamp, 0, 1800000000UL)
-            let _ = FsWriteBytesFile(keysIno, "tier1.stamp", stamp, 8)
-            SipHeap.Release(stamp)
         }
 
         let seedIno = LookupChildLiteral(keysIno, "local-dev.seed")
@@ -3884,11 +3882,17 @@ public shared class PackageServiceHost {
             }
         }
 
-        if (txFlags & 2U) != 0U {
-            let stampTmpIno = LookupChildLiteral(keysRoot, "tier1.stamp.tmp")
+        if (txFlags & 2U) != 0U && idLen > 0 {
+            var stTmpLen int32 = 0
+            AppendLiteral(_pathBuf2, ref stTmpLen, 128, "tier1-")
+            AppendSlice(_pathBuf2, ref stTmpLen, 128, id, 0, idLen)
+            AppendLiteral(_pathBuf2, ref stTmpLen, 128, ".stamp.tmp")
+            let stampTmpIno = LookupChildSlice(keysRoot, _pathBuf2, 0, stTmpLen)
             if stampTmpIno != 0U {
                 var dstLen int32 = 0
-                AppendLiteral(_pathBuf, ref dstLen, 128, "tier1.stamp")
+                AppendLiteral(_pathBuf, ref dstLen, 128, "tier1-")
+                AppendSlice(_pathBuf, ref dstLen, 128, id, 0, idLen)
+                AppendLiteral(_pathBuf, ref dstLen, 128, ".stamp")
                 if !FsRenameSlice(stampTmpIno, keysRoot, _pathBuf, 0, dstLen, true) {
                     SipHeap.Release(oldName)
                     SipHeap.Release(stageName)
@@ -3969,9 +3973,11 @@ public shared class PackageServiceHost {
                 AppendLiteral(_pathBuf2, ref pLen, 128, ".key.tmp")
                 let _ = FsUnlinkSlice(keysRoot, _pathBuf2, 0, pLen)
             }
-            if (txFlags & 2U) != 0U {
+            if (txFlags & 2U) != 0U && idLen > 0 {
                 var stLen int32 = 0
-                AppendLiteral(_pathBuf2, ref stLen, 128, "tier1.stamp.tmp")
+                AppendLiteral(_pathBuf2, ref stLen, 128, "tier1-")
+                AppendSlice(_pathBuf2, ref stLen, 128, id, 0, idLen)
+                AppendLiteral(_pathBuf2, ref stLen, 128, ".stamp.tmp")
                 let _ = FsUnlinkSlice(keysRoot, _pathBuf2, 0, stLen)
             }
         }
@@ -4868,16 +4874,22 @@ public shared class PackageServiceHost {
         return true
     }
 
-    /// Reads `/system/keys/tier1.stamp`, returning 0 when absent.
-    /// @returns Stored 64-bit minimum Tier-1 UNIX timestamp.
-    private func ReadTier1StampOnFs() uint64 {
-        let ino = LookupPathLiteral("/system/keys/tier1.stamp")
+    /// Reads `/system/keys/tier1-<id>.stamp`, returning the `1800000000` epoch floor when absent.
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
+    /// @returns Stored 64-bit minimum Tier-1 UNIX timestamp for this package.
+    private func ReadTier1StampOnFs(id[]uint8, idLen int32) uint64 {
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf2, ref pLen, 128, "/system/keys/tier1-")
+        AppendSlice(_pathBuf2, ref pLen, 128, id, 0, idLen)
+        AppendLiteral(_pathBuf2, ref pLen, 128, ".stamp")
+        let ino = LookupPathSlice(_pathBuf2, 0, pLen)
         if ino == 0U {
-            return 0UL
+            return 1800000000UL
         }
         let buf = [8]uint8{}
         var rLen int32 = 0
-        var val uint64 = 0UL
+        var val uint64 = 1800000000UL
         if FsReadSmallFileByInode(ino, buf, 8, out rLen) && rLen >= 8 {
             val = BpkgProtocol.ReadU64Le(buf, 0)
         }
@@ -4885,23 +4897,33 @@ public shared class PackageServiceHost {
         return val
     }
 
-    /// Persists the updated Tier-1 anti-rollback snapshot timestamp into `/system/keys/tier1.stamp` (or `.tmp` when staged).
+    /// Persists the updated per-package Tier-1 anti-rollback timestamp into `/system/keys/tier1-<id>.stamp` (or `.tmp` when staged).
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
     /// @param stamp New monotonic UNIX timestamp.
-    /// @param isTmp True to write `tier1.stamp.tmp` prior to transactional commit.
+    /// @param isTmp True to write `tier1-<id>.stamp.tmp` prior to transactional commit.
     /// @returns True when written to BasaltFS.
-    private func WriteTier1StampOnFs(stamp uint64, isTmp bool) bool {
+    private func WriteTier1StampOnFs(id[]uint8, idLen int32, stamp uint64, isTmp bool) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
             return false
         }
         let buf = [8]uint8{}
         BpkgProtocol.WriteU64Le(buf, 0, stamp)
-        let targetName = if isTmp {
-            "tier1.stamp.tmp"
-        } else {
-            "tier1.stamp"
-        }
-        let ok = FsWriteBytesFile(keysIno, targetName, buf, 8)
+        var nLen int32 = 0
+        AppendLiteral(_pathBuf2, ref nLen, 128, "tier1-")
+        AppendSlice(_pathBuf2, ref nLen, 128, id, 0, idLen)
+        AppendLiteral(
+            _pathBuf2,
+            ref nLen,
+            128,
+            if isTmp {
+                ".stamp.tmp"
+            } else {
+                ".stamp"
+            }
+        )
+        let ok = FsWriteBytesFileSlice(keysIno, _pathBuf2, 0, nLen, buf, 8)
         SipHeap.Release(buf)
         return ok
     }
