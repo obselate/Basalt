@@ -6,11 +6,61 @@
     <RootNamespace>Basalt.Sdk.Cli</RootNamespace>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>basalt-sdk</ToolCommandName>
+    <PackageId>Basalt.Sdk.Cli</PackageId>
+    <Version Condition="'$(Version)' == ''">0.1.0-dev</Version>
+    <Authors>Basalt OS</Authors>
+    <Description>Self-contained compiler, packer, and hybrid Ed448+ML-DSA-87 signer CLI (basalt-sdk) for dual-arch Basalt OS Ring-3 packages.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/obselate/Basalt</RepositoryUrl>
+    <BasaltRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))</BasaltRepoRoot>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PrepareBasaltToolSubstrate</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Basalt.ImageBuilder\Basalt.ImageBuilder.csproj" />
     <InternalsVisibleTo Include="Basalt.Kernel.Tests" />
   </ItemGroup>
+  <Target Name="PrepareBasaltToolSubstrate" Returns="@(TfmSpecificPackageFile)">
+    <PropertyGroup>
+      <_SubstrateStageDir Condition="'$(BasaltSubstrateDir)' != ''">$(BasaltSubstrateDir)</_SubstrateStageDir>
+      <_SubstrateStageDir Condition="'$(_SubstrateStageDir)' == ''">$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'substrate'))</_SubstrateStageDir>
+      <_ClangExe Condition="'$(BASALT_CLANG_PATH)' != ''">$(BASALT_CLANG_PATH)</_ClangExe>
+      <_ClangExe Condition="'$(_ClangExe)' == ''">clang</_ClangExe>
+    </PropertyGroup>
+    <RemoveDir Directories="$(_SubstrateStageDir)" Condition="'$(BasaltSubstrateDir)' == ''" />
+    <MakeDir Directories="$(_SubstrateStageDir)" Condition="'$(BasaltSubstrateDir)' == ''" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Interop/Basalt.ZeroCore.SystemRuntime/Basalt.ZeroCore.SystemRuntime.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Interop/Basalt.ZeroCore.InteropServices/Basalt.ZeroCore.InteropServices.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Interop/Basalt.Sip.Heap/Basalt.Sip.Heap.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Runtime/Basalt.Sip.Runtime/Basalt.Sip.Runtime.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Basalt.Sdk.Abi/Basalt.Sdk.Abi.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="dotnet build user/Sdk/Basalt.Sdk/Basalt.Sdk.csproj -c Release -warnaserror -nologo" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=x86_64-pc-windows-msvc -Werror -x assembler -c user/Sdk/Arch/x64/sip_abi.S -o &quot;$(_SubstrateStageDir)/sip_abi_x64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=aarch64-pc-windows-msvc -Werror -x assembler -c user/Sdk/Arch/arm64/sip_abi.S -o &quot;$(_SubstrateStageDir)/sip_abi_arm64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=x86_64-pc-windows-msvc -Werror -x assembler -c user/Sdk/Pal/arch/x64/pal_entry.S -o &quot;$(_SubstrateStageDir)/pal_entry_x64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -c user/Sdk/Pal/basalt_pal_mem.c -o &quot;$(_SubstrateStageDir)/pal_mem_x64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -c user/Sdk/Pal/basalt_pal_sync.c -o &quot;$(_SubstrateStageDir)/pal_sync_x64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=aarch64-pc-windows-msvc -Werror -x assembler -c user/Sdk/Pal/arch/arm64/pal_entry.S -o &quot;$(_SubstrateStageDir)/pal_entry_arm64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -c user/Sdk/Pal/basalt_pal_mem.c -o &quot;$(_SubstrateStageDir)/pal_mem_arm64.obj&quot;" />
+    <Exec Condition="'$(BasaltSubstrateDir)' == ''" WorkingDirectory="$(BasaltRepoRoot)" Command="&quot;$(_ClangExe)&quot; --target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -c user/Sdk/Pal/basalt_pal_sync.c -o &quot;$(_SubstrateStageDir)/pal_sync_arm64.obj&quot;" />
+    <ItemGroup Condition="'$(BasaltSubstrateDir)' == ''">
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/src/Basalt.ZeroCore/bin/Release/net11.0/Basalt.ZeroCore.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Interop/Basalt.ZeroCore.SystemRuntime/bin/Release/net11.0/System.Runtime.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Interop/Basalt.ZeroCore.InteropServices/bin/Release/net11.0/System.Runtime.InteropServices.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Interop/Basalt.Sip.Heap/bin/Release/net11.0/Basalt.Sip.Heap.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Runtime/Basalt.Sip.Runtime/bin/Release/net11.0/Basalt.Sip.Runtime.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Basalt.Sdk.Abi/bin/Release/net11.0/Basalt.Sdk.Abi.dll" />
+      <_SubstrateManagedDlls Include="$(BasaltRepoRoot)/user/Sdk/Basalt.Sdk/bin/Release/net11.0/Basalt.Sdk.dll" />
+    </ItemGroup>
+    <Copy Condition="'$(BasaltSubstrateDir)' == ''" SourceFiles="@(_SubstrateManagedDlls)" DestinationFolder="$(_SubstrateStageDir)" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(_SubstrateStageDir)/*">
+        <PackagePath>tools/$(TargetFramework)/any/substrate/</PackagePath>
+      </TfmSpecificPackageFile>
+    </ItemGroup>
+  </Target>
 </Project>

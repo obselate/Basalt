@@ -23,9 +23,20 @@ namespace Basalt.Sdk.Cli
         /// <param name="targetDir">Destination project directory path.</param>
         /// <param name="packageId">Normalized `&lt;publisher&gt;.&lt;name&gt;` package identifier.</param>
         /// <param name="language">Source language (`cs`, `fs`, or `gs`).</param>
-        /// <param name="sdkRoot">Absolute path to the Basalt SDK repository root.</param>
+        /// <param name="sdkRoot">Absolute path to the Basalt SDK repository root, or empty for out-of-tree NuGet mode.</param>
         /// <param name="profile">Execution profile (`zero-gc` or `full-bcl`).</param>
         internal static void Scaffold(string templateKind, string targetDir, string packageId, string language, string sdkRoot, string profile)
+            => Scaffold(templateKind, targetDir, packageId, language, sdkRoot, profile, NativeSipBuilder.GetToolVersion());
+
+        /// <summary>Creates a new Basalt package project directory with an explicit runtime profile and optional NuGet `Basalt.Sdk` package version for out-of-tree projects.</summary>
+        /// <param name="templateKind">Template kind (`app`, `service`, `driver`, or `bundle`).</param>
+        /// <param name="targetDir">Destination project directory path.</param>
+        /// <param name="packageId">Normalized `&lt;publisher&gt;.&lt;name&gt;` package identifier.</param>
+        /// <param name="language">Source language (`cs`, `fs`, or `gs`).</param>
+        /// <param name="sdkRoot">Absolute path to the Basalt SDK repository root, or empty for out-of-tree NuGet mode.</param>
+        /// <param name="profile">Execution profile (`zero-gc` or `full-bcl`).</param>
+        /// <param name="sdkPackageVersion">NuGet version string used for `Basalt.Sdk` when scaffolding outside the Base OS source tree.</param>
+        internal static void Scaffold(string templateKind, string targetDir, string packageId, string language, string sdkRoot, string profile, string sdkPackageVersion)
         {
             PackageManifestConfig.ValidatePackageId(packageId);
             if (templateKind != "app" && templateKind != "service" && templateKind != "driver" && templateKind != "bundle")
@@ -46,15 +57,17 @@ namespace Basalt.Sdk.Cli
             }
 
             Directory.CreateDirectory(targetDir);
-            string propsPath = Path.Combine(sdkRoot, "user", "Sdk", "Build", "Basalt.Sdk.props");
-            string targetsPath = Path.Combine(sdkRoot, "user", "Sdk", "Build", "Basalt.Sdk.targets");
+            bool inSourceTree = NativeSipBuilder.IsSourceTreeSdkRoot(sdkRoot);
+            string propsPath = inSourceTree ? Path.Combine(sdkRoot, "user", "Sdk", "Build", "Basalt.Sdk.props") : string.Empty;
+            string targetsPath = inSourceTree ? Path.Combine(sdkRoot, "user", "Sdk", "Build", "Basalt.Sdk.targets") : string.Empty;
+            string resolvedSdkVer = string.IsNullOrWhiteSpace(sdkPackageVersion) ? NativeSipBuilder.GetToolVersion() : sdkPackageVersion.Trim();
             string projectName = SanitizeAssemblyName(packageId);
             string exeName = BuildExeName(packageId);
 
             if (templateKind == "bundle")
             {
                 string compDir = Path.Combine(targetDir, "ServiceA");
-                Scaffold("service", compDir, packageId, language, sdkRoot, profile);
+                Scaffold("service", compDir, packageId, language, sdkRoot, profile, resolvedSdkVer);
                 string ext = language == "gs" ? ".gsproj" : (language == "fs" ? ".fsproj" : ".csproj");
                 string compProj = $"ServiceA/{projectName}{ext}";
                 string bundleJson =
@@ -83,10 +96,10 @@ namespace Basalt.Sdk.Cli
                 ? $"{projectName}.gsproj"
                 : (language == "fs" ? $"{projectName}.fsproj" : $"{projectName}.csproj");
             string projXml = language == "gs"
-                ? BuildGsProjXml(propsPath, targetsPath, projectName)
+                ? BuildGsProjXml(inSourceTree, propsPath, targetsPath, resolvedSdkVer, projectName)
                 : (language == "fs"
-                    ? BuildFsProjXml(propsPath, targetsPath, projectName)
-                    : BuildCsProjXml(propsPath, targetsPath, projectName, profile));
+                    ? BuildFsProjXml(inSourceTree, propsPath, targetsPath, resolvedSdkVer, projectName)
+                    : BuildCsProjXml(inSourceTree, propsPath, targetsPath, resolvedSdkVer, projectName, profile));
             File.WriteAllText(Path.Combine(targetDir, projFile), projXml);
 
             if (language == "gs")
@@ -177,68 +190,142 @@ namespace Basalt.Sdk.Cli
             return n == 0 ? "APP.EXE" : new string(buf, 0, n) + ".EXE";
         }
 
-        /// <summary>Builds a minimal C# `.csproj` importing `Basalt.Sdk.props` and `Basalt.Sdk.targets`.</summary>
-        /// <param name="propsPath">Path to `Basalt.Sdk.props`.</param>
-        /// <param name="targetsPath">Path to `Basalt.Sdk.targets`.</param>
+        /// <summary>Builds a minimal C# `.csproj` referencing `Basalt.Sdk` via in-tree props/targets or NuGet `PackageReference`.</summary>
+        /// <param name="inSourceTree">True when scaffolding inside a Base OS source checkout.</param>
+        /// <param name="propsPath">Path to in-tree `Basalt.Sdk.props` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="targetsPath">Path to in-tree `Basalt.Sdk.targets` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="sdkVersion">NuGet `Basalt.Sdk` package version when <paramref name="inSourceTree"/> is false.</param>
         /// <param name="assemblyName">Target assembly and root namespace name.</param>
         /// <param name="profile">Execution profile (`zero-gc` or `full-bcl`).</param>
         /// <returns>MSBuild XML contents.</returns>
-        private static string BuildCsProjXml(string propsPath, string targetsPath, string assemblyName, string profile)
+        private static string BuildCsProjXml(
+            bool inSourceTree,
+            string propsPath,
+            string targetsPath,
+            string sdkVersion,
+            string assemblyName,
+            string profile)
         {
             string outType = profile == "full-bcl" ? "    <OutputType>Exe</OutputType>\n" : string.Empty;
+            if (inSourceTree)
+            {
+                return
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+                    $"  <Import Project=\"{propsPath}\" />\n" +
+                    "  <PropertyGroup>\n" +
+                    outType +
+                    $"    <BasaltProfile>{profile}</BasaltProfile>\n" +
+                    $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
+                    $"    <RootNamespace>{assemblyName}</RootNamespace>\n" +
+                    "    <Nullable>disable</Nullable>\n" +
+                    "    <ImplicitUsings>disable</ImplicitUsings>\n" +
+                    "  </PropertyGroup>\n" +
+                    $"  <Import Project=\"{targetsPath}\" />\n" +
+                    "</Project>\n";
+            }
             return
                 "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
-                $"  <Import Project=\"{propsPath}\" />\n" +
                 "  <PropertyGroup>\n" +
+                "    <TargetFramework>net11.0</TargetFramework>\n" +
                 outType +
                 $"    <BasaltProfile>{profile}</BasaltProfile>\n" +
                 $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
                 $"    <RootNamespace>{assemblyName}</RootNamespace>\n" +
+                "    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n" +
                 "    <Nullable>disable</Nullable>\n" +
                 "    <ImplicitUsings>disable</ImplicitUsings>\n" +
                 "  </PropertyGroup>\n" +
-                $"  <Import Project=\"{targetsPath}\" />\n" +
+                "  <ItemGroup>\n" +
+                $"    <PackageReference Include=\"Basalt.Sdk\" Version=\"{sdkVersion}\" />\n" +
+                "  </ItemGroup>\n" +
                 "</Project>\n";
         }
 
-        /// <summary>Builds a minimal F# `.fsproj` targeting the Full-BCL profile and importing `Basalt.Sdk.props` and `Basalt.Sdk.targets`.</summary>
-        /// <param name="propsPath">Path to `Basalt.Sdk.props`.</param>
-        /// <param name="targetsPath">Path to `Basalt.Sdk.targets`.</param>
+        /// <summary>Builds a minimal F# `.fsproj` targeting the Full-BCL profile and referencing `Basalt.Sdk`.</summary>
+        /// <param name="inSourceTree">True when scaffolding inside a Base OS source checkout.</param>
+        /// <param name="propsPath">Path to in-tree `Basalt.Sdk.props` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="targetsPath">Path to in-tree `Basalt.Sdk.targets` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="sdkVersion">NuGet `Basalt.Sdk` package version when <paramref name="inSourceTree"/> is false.</param>
         /// <param name="assemblyName">Target assembly name.</param>
         /// <returns>MSBuild XML contents.</returns>
-        private static string BuildFsProjXml(string propsPath, string targetsPath, string assemblyName)
+        private static string BuildFsProjXml(
+            bool inSourceTree,
+            string propsPath,
+            string targetsPath,
+            string sdkVersion,
+            string assemblyName)
         {
+            if (inSourceTree)
+            {
+                return
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+                    $"  <Import Project=\"{propsPath}\" />\n" +
+                    "  <PropertyGroup>\n" +
+                    "    <OutputType>Exe</OutputType>\n" +
+                    "    <BasaltProfile>full-bcl</BasaltProfile>\n" +
+                    $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
+                    "  </PropertyGroup>\n" +
+                    "  <ItemGroup>\n" +
+                    "    <Compile Include=\"Program.fs\" />\n" +
+                    "  </ItemGroup>\n" +
+                    $"  <Import Project=\"{targetsPath}\" />\n" +
+                    "</Project>\n";
+            }
             return
                 "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
-                $"  <Import Project=\"{propsPath}\" />\n" +
                 "  <PropertyGroup>\n" +
+                "    <TargetFramework>net11.0</TargetFramework>\n" +
                 "    <OutputType>Exe</OutputType>\n" +
                 "    <BasaltProfile>full-bcl</BasaltProfile>\n" +
                 $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
+                "    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n" +
                 "  </PropertyGroup>\n" +
                 "  <ItemGroup>\n" +
                 "    <Compile Include=\"Program.fs\" />\n" +
+                $"    <PackageReference Include=\"Basalt.Sdk\" Version=\"{sdkVersion}\" />\n" +
                 "  </ItemGroup>\n" +
-                $"  <Import Project=\"{targetsPath}\" />\n" +
                 "</Project>\n";
         }
 
-        /// <summary>Builds a minimal G# `.gsproj` importing `Basalt.Sdk.props` and `Basalt.Sdk.targets`.</summary>
-        /// <param name="propsPath">Path to `Basalt.Sdk.props`.</param>
-        /// <param name="targetsPath">Path to `Basalt.Sdk.targets`.</param>
+        /// <summary>Builds a minimal G# `.gsproj` referencing `Basalt.Sdk` via in-tree props/targets or NuGet `PackageReference`.</summary>
+        /// <param name="inSourceTree">True when scaffolding inside a Base OS source checkout.</param>
+        /// <param name="propsPath">Path to in-tree `Basalt.Sdk.props` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="targetsPath">Path to in-tree `Basalt.Sdk.targets` when <paramref name="inSourceTree"/> is true.</param>
+        /// <param name="sdkVersion">NuGet `Basalt.Sdk` package version when <paramref name="inSourceTree"/> is false.</param>
         /// <param name="assemblyName">Target assembly and root namespace name.</param>
         /// <returns>MSBuild XML contents.</returns>
-        private static string BuildGsProjXml(string propsPath, string targetsPath, string assemblyName)
+        private static string BuildGsProjXml(
+            bool inSourceTree,
+            string propsPath,
+            string targetsPath,
+            string sdkVersion,
+            string assemblyName)
         {
+            if (inSourceTree)
+            {
+                return
+                    "<Project Sdk=\"Gsharp.NET.Sdk\">\n" +
+                    $"  <Import Project=\"{propsPath}\" />\n" +
+                    "  <PropertyGroup>\n" +
+                    "    <OutputType>Library</OutputType>\n" +
+                    $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
+                    $"    <RootNamespace>{assemblyName}</RootNamespace>\n" +
+                    "  </PropertyGroup>\n" +
+                    $"  <Import Project=\"{targetsPath}\" />\n" +
+                    "</Project>\n";
+            }
             return
                 "<Project Sdk=\"Gsharp.NET.Sdk\">\n" +
-                $"  <Import Project=\"{propsPath}\" />\n" +
                 "  <PropertyGroup>\n" +
+                "    <TargetFramework>net11.0</TargetFramework>\n" +
                 "    <OutputType>Library</OutputType>\n" +
                 $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
                 $"    <RootNamespace>{assemblyName}</RootNamespace>\n" +
+                "    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n" +
                 "  </PropertyGroup>\n" +
-                $"  <Import Project=\"{targetsPath}\" />\n" +
+                "  <ItemGroup>\n" +
+                $"    <PackageReference Include=\"Basalt.Sdk\" Version=\"{sdkVersion}\" />\n" +
+                "  </ItemGroup>\n" +
                 "</Project>\n";
         }
 

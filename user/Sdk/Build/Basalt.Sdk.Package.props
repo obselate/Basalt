@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <AllowUnsafeBlocks Condition="'$(AllowUnsafeBlocks)' == ''">true</AllowUnsafeBlocks>
+    <Deterministic Condition="'$(Deterministic)' == ''">true</Deterministic>
+    <CopyLocalLockFileAssemblies Condition="'$(CopyLocalLockFileAssemblies)' == ''">true</CopyLocalLockFileAssemblies>
+    <BasaltProfile Condition="'$(BasaltProfile)' == ''">zero-gc</BasaltProfile>
+  </PropertyGroup>
+</Project>

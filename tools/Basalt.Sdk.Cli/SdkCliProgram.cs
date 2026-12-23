@@ -18,6 +18,11 @@ namespace Basalt.Sdk.Cli
                     PrintUsage();
                     return 0;
                 }
+                if (args[0] == "--version" || args[0] == "-v" || args[0] == "version")
+                {
+                    Console.WriteLine($"basalt-sdk {NativeSipBuilder.GetToolVersion()}");
+                    return 0;
+                }
 
                 string verb = args[0].ToLowerInvariant();
                 string sdkRoot = ResolveSdkRoot(args);
@@ -57,30 +62,31 @@ namespace Basalt.Sdk.Cli
             }
         }
 
-        /// <summary>Handles `basalt-sdk new app|service|driver|bundle &lt;dir&gt; --id &lt;pub.name&gt; [--lang cs|fs|gs] [--profile zero-gc|full-bcl]`.</summary>
+        /// <summary>Handles `basalt-sdk new app|service|driver|bundle &lt;dir&gt; --id &lt;pub.name&gt; [--lang cs|fs|gs] [--profile zero-gc|full-bcl] [--sdk-version &lt;ver&gt;]`.</summary>
         /// <param name="args">CLI arguments.</param>
-        /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
+        /// <param name="sdkRoot">Resolved Basalt SDK source root path, or empty in out-of-tree NuGet mode.</param>
         /// <returns>Exit code `0` on success.</returns>
         private static int HandleNew(string[] args, string sdkRoot)
         {
             if (args.Length < 3)
             {
-                throw new InvalidOperationException("Usage: basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl]");
+                throw new InvalidOperationException("Usage: basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl] [--sdk-version <ver>]");
             }
             string template = args[1].ToLowerInvariant();
             string targetDir = Path.GetFullPath(args[2]);
             string pkgId = ReadFlag(args, "--id", defaultValue: "local.sample");
             string lang = ReadFlag(args, "--lang", defaultValue: "cs").ToLowerInvariant();
-            string defaultProfile = lang == "fs" ? "full-bcl" : "zero-gc";
+            string defaultProfile = (lang == "fs" || (template == "app" && lang == "cs")) ? "full-bcl" : "zero-gc";
             string profile = ReadFlag(args, "--profile", defaultValue: defaultProfile).ToLowerInvariant();
-            TemplateScaffolder.Scaffold(template, targetDir, pkgId, lang, sdkRoot, profile);
+            string sdkVersion = ReadFlag(args, "--sdk-version", defaultValue: NativeSipBuilder.GetToolVersion());
+            TemplateScaffolder.Scaffold(template, targetDir, pkgId, lang, sdkRoot, profile, sdkVersion);
             Console.WriteLine($"[BASALT-SDK] Created {template} ({lang}, profile={profile}) package '{pkgId}' in {targetDir}");
             return 0;
         }
 
         /// <summary>Handles `basalt-sdk build [&lt;dir&gt;] [--arch x64|arm64|both] [--out &lt;dir&gt;]`.</summary>
         /// <param name="args">CLI arguments.</param>
-        /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
+        /// <param name="sdkRoot">Resolved Basalt SDK source root path, or empty in out-of-tree tool mode.</param>
         /// <returns>Exit code `0` on success.</returns>
         private static int HandleBuild(string[] args, string sdkRoot)
         {
@@ -93,7 +99,7 @@ namespace Basalt.Sdk.Cli
             return 0;
         }
 
-        /// <summary>Handles `basalt-sdk pack [&lt;dir&gt;] [--stage &lt;dir&gt;] [--out &lt;file.bpkg&gt;] [--key &lt;file&gt;]`.</summary>
+        /// <summary>Handles `basalt-sdk pack [&lt;dir&gt;] [--stage &lt;dir&gt;] [--out &lt;file.bpkg&gt;] [--alias &lt;alias.bpkg&gt;] [--key &lt;file&gt;]`.</summary>
         /// <param name="args">CLI arguments.</param>
         /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
         /// <returns>Exit code `0` on success.</returns>
@@ -105,10 +111,26 @@ namespace Basalt.Sdk.Cli
             string stageDir = Path.GetFullPath(ReadFlag(args, "--stage", defaultValue: Path.Combine(projDir, "dist")));
             string defaultOut = Path.Combine(stageDir, $"{cfg.Id}-{cfg.Version}.bpkg");
             string outFile = Path.GetFullPath(ReadFlag(args, "--out", defaultValue: defaultOut));
+            string aliasFlag = ReadFlag(args, "--alias", defaultValue: string.Empty);
             string keyFile = ReadFlag(args, "--key", defaultValue: string.Empty);
             bool officialTestKey = HasFlag(args, "--official-test-key");
             int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile, 1800000100UL, officialTestKey);
             Console.WriteLine($"[BASALT-SDK] Packed signed .bpkg '{outFile}' ({bytes} bytes)");
+            if (!string.IsNullOrWhiteSpace(aliasFlag))
+            {
+                string outDir = Path.GetDirectoryName(outFile) ?? stageDir;
+                string aliasPath = Path.IsPathRooted(aliasFlag) ? Path.GetFullPath(aliasFlag) : Path.GetFullPath(Path.Combine(outDir, aliasFlag));
+                if (!string.Equals(aliasPath, outFile, StringComparison.Ordinal))
+                {
+                    string aliasParent = Path.GetDirectoryName(aliasPath);
+                    if (!string.IsNullOrEmpty(aliasParent))
+                    {
+                        Directory.CreateDirectory(aliasParent);
+                    }
+                    File.Copy(outFile, aliasPath, overwrite: true);
+                    Console.WriteLine($"[BASALT-SDK] Wrote .bpkg alias '{aliasPath}' ({bytes} bytes)");
+                }
+            }
             return 0;
         }
 
@@ -151,7 +173,7 @@ namespace Basalt.Sdk.Cli
 
         /// <summary>Handles `basalt-sdk run [&lt;dir&gt;] [--arch x64]`.</summary>
         /// <param name="args">CLI arguments.</param>
-        /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
+        /// <param name="sdkRoot">Resolved Basalt SDK source root path, or empty in out-of-tree mode.</param>
         /// <returns>Exit code `0` on success.</returns>
         private static int HandleRun(string[] args, string sdkRoot)
         {
@@ -164,13 +186,13 @@ namespace Basalt.Sdk.Cli
                 NativeSipBuilder.BuildPackage(projDir, cfg, sdkRoot, "x64", stageDir);
                 _ = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, bpkgPath);
             }
-            BundlePackerAndRunner.LaunchQemuPreview(sdkRoot, bpkgPath);
+            BundlePackerAndRunner.LaunchQemuPreview(string.IsNullOrEmpty(sdkRoot) ? Directory.GetCurrentDirectory() : sdkRoot, bpkgPath);
             return 0;
         }
 
-        /// <summary>Resolves the Basalt SDK root directory from `--sdk-root`, `BASALT_SDK_ROOT`, or walking upward from current directory.</summary>
+        /// <summary>Resolves the Basalt SDK source root directory from `--sdk-root`, `BASALT_SDK_ROOT`, or walking upward from current directory, returning empty when running out-of-tree.</summary>
         /// <param name="args">CLI arguments.</param>
-        /// <returns>Absolute Basalt SDK root path.</returns>
+        /// <returns>Absolute Basalt SDK source root path when present, or empty string for bundled tool mode.</returns>
         internal static string ResolveSdkRoot(string[] args)
         {
             string fromFlag = ReadFlag(args, "--sdk-root", defaultValue: string.Empty);
@@ -186,13 +208,13 @@ namespace Basalt.Sdk.Cli
             string cur = Directory.GetCurrentDirectory();
             while (!string.IsNullOrEmpty(cur))
             {
-                if (File.Exists(Path.Combine(cur, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.csproj")))
+                if (NativeSipBuilder.IsSourceTreeSdkRoot(cur))
                 {
                     return cur;
                 }
                 cur = Path.GetDirectoryName(cur);
             }
-            return Directory.GetCurrentDirectory();
+            return string.Empty;
         }
 
         /// <summary>Resolves the target package directory from positional `args[1]` or current working directory.</summary>
@@ -243,13 +265,14 @@ namespace Basalt.Sdk.Cli
         /// <summary>Prints concise CLI usage summary to standard output.</summary>
         private static void PrintUsage()
         {
-            Console.WriteLine("Basalt SDK CLI (basalt-sdk)");
-            Console.WriteLine("  basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl]");
+            Console.WriteLine($"Basalt SDK CLI (basalt-sdk {NativeSipBuilder.GetToolVersion()})");
+            Console.WriteLine("  basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl] [--sdk-version <ver>]");
             Console.WriteLine("  basalt-sdk build [<dir>] [--arch x64|arm64|both] [--out <dir>]");
-            Console.WriteLine("  basalt-sdk pack [<dir>] [--stage <dir>] [--out <file.bpkg>] [--key <keyfile>]");
+            Console.WriteLine("  basalt-sdk pack [<dir>] [--stage <dir>] [--out <file.bpkg>] [--alias <alias.bpkg>] [--key <keyfile>]");
             Console.WriteLine("  basalt-sdk sign <in.bpkg> --key <keyfile> [--out <out.bpkg>]");
             Console.WriteLine("  basalt-sdk keygen <out.key> [--seed-label <label>]");
             Console.WriteLine("  basalt-sdk run [<dir>]");
+            Console.WriteLine("  basalt-sdk --version");
         }
     }
 }

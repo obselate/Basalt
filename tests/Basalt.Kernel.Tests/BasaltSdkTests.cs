@@ -396,9 +396,23 @@ namespace Basalt.Kernel.Tests
                 Assert(File.Exists(Path.Combine(fsAppDir, "Program.fs")) && File.Exists(Path.Combine(fsAppDir, "Acme.FsDemo.fsproj")), "Scaffolded F# project files missing");
 
                 string csBclDir = Path.Combine(tempRoot, "csbcl");
-                TemplateScaffolder.Scaffold("app", csBclDir, "acme.cs-bcl", "cs", tempRoot, "full-bcl");
+                TemplateScaffolder.Scaffold("app", csBclDir, "acme.cs-bcl", "cs", tempRoot, "full-bcl", "0.1.2");
                 PackageManifestConfig csBclCfg = PackageManifestConfig.Load(Path.Combine(csBclDir, "basalt.pkg.json"));
+                string csBclProjXml = File.ReadAllText(Path.Combine(csBclDir, "Acme.CsBcl.csproj"));
                 Assert(csBclCfg.Profile == "full-bcl" && File.ReadAllText(Path.Combine(csBclDir, "Program.cs")).Contains("TryAttachCurrent", StringComparison.Ordinal), "Scaffolded Full-BCL C# app mismatch");
+                Assert(csBclProjXml.Contains("<PackageReference Include=\"Basalt.Sdk\" Version=\"0.1.2\" />", StringComparison.Ordinal), "Out-of-tree scaffold must emit NuGet PackageReference for Basalt.Sdk");
+                Assert(!csBclProjXml.Contains("Basalt.Sdk.props", StringComparison.Ordinal), "Out-of-tree scaffold must not hardcode in-tree Basalt.Sdk.props import");
+
+                string localBin = Path.Combine(tempRoot, "bin-check");
+                Directory.CreateDirectory(localBin);
+                string localAbi = Path.Combine(localBin, "Basalt.Sdk.Abi.dll");
+                string localSdk = Path.Combine(localBin, "Basalt.Sdk.dll");
+                string extraLib = Path.Combine(localBin, "Basalt.Desktop.Sdk.dll");
+                File.WriteAllBytes(localAbi, [1]);
+                File.WriteAllBytes(localSdk, [2]);
+                File.WriteAllBytes(extraLib, [3]);
+                var zeroGcLibs = NativeSipBuilder.CollectZeroGcLibraryDlls(localBin, "App.dll", "/fallback/Basalt.Sdk.Abi.dll", "/fallback/Basalt.Sdk.dll");
+                Assert(zeroGcLibs.Count == 3 && zeroGcLibs[0] == localAbi && zeroGcLibs[1] == localSdk && zeroGcLibs[2] == extraLib, "CollectZeroGcLibraryDlls must prefer NuGet appBin SDK DLLs and include extra libs");
 
                 bool rejectedZeroGcFs = false;
                 try

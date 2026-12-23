@@ -13,9 +13,28 @@
     <Deterministic>true</Deterministic>
     <Optimize>true</Optimize>
     <DebugType>none</DebugType>
+    <PackageId>Basalt.Sdk</PackageId>
+    <Version Condition="'$(Version)' == ''">0.1.0-dev</Version>
+    <Authors>Basalt OS</Authors>
+    <Description>Ring-3 application, service, and driver SDK for Basalt OS (bundles Basalt.Sdk, Basalt.Sdk.Abi, and Basalt.Sip.Heap).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/obselate/Basalt</RepositoryUrl>
+    <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);IncludeBasaltSdkBundledAssemblies</TargetsForTfmSpecificBuildOutput>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
-    <ProjectReference Include="..\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" PrivateAssets="all" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="..\Build\Basalt.Sdk.Package.props" Pack="true" PackagePath="build/Basalt.Sdk.props" />
+    <None Include="..\Build\Basalt.Sdk.Package.props" Pack="true" PackagePath="buildTransitive/Basalt.Sdk.props" />
+  </ItemGroup>
+  <Target Name="IncludeBasaltSdkBundledAssemblies">
+    <ItemGroup>
+      <BuildOutputInPackage Include="$(OutputPath)Basalt.Sdk.Abi.dll" />
+      <BuildOutputInPackage Include="$(OutputPath)Basalt.Sdk.Abi.xml" Condition="Exists('$(OutputPath)Basalt.Sdk.Abi.xml')" />
+      <BuildOutputInPackage Include="$(OutputPath)Basalt.Sip.Heap.dll" />
+      <BuildOutputInPackage Include="$(OutputPath)Basalt.Sip.Heap.xml" Condition="Exists('$(OutputPath)Basalt.Sip.Heap.xml')" />
+    </ItemGroup>
+  </Target>
 </Project>
