@@ -476,7 +476,7 @@ static partial class ReleaseScript
         sb.Append($"- **VirtualBox.** Create a 64-bit VM with EFI enabled and attach `{isoX64}`. Basalt runs from a RAM disk because the tested setup has no virtual IOMMU.\n");
         sb.Append($"- **VMware.** Not tested yet. Use [basalt-vmware-x64.vmx](https://github.com/obselate/Basalt/raw/{tag}/scripts/basalt-vmware-x64.vmx) as a starting profile, create an NVMe virtual disk named `basalt-x64.vmdk` next to it, and point the CD-ROM drive at `{isoX64}`.\n");
         sb.Append($"- **Secure Boot (optional).** Enroll the files in `{secBootZip}` only in VM firmware. Enrolling them on a physical machine can replace its Secure Boot keys.\n");
-        sb.Append($"- **SDK (optional).** Install `dotnet tool install -g Basalt.Sdk.Cli --version {version}` and reference `Basalt.Sdk` `{version}` for out-of-tree package builds.\n");
+        sb.Append($"- **SDK (optional).** Install `dotnet tool install -g Basalt.Sdk.Cli --version {version}` and reference `Basalt.Sdk` `{version}` for building Basalt packages.\n");
         File.WriteAllText(notesPath, sb.ToString(), new UTF8Encoding(false));
     }
 
