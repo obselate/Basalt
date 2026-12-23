@@ -44,7 +44,8 @@ dotnet run scripts/release-sdk.cs -- publish --version 0.1.2 --sdk-dir ../basalt
 ```
 
 - `release-sdk.cs pack` packs `Basalt.Sdk.<ver>.nupkg` and `Basalt.Sdk.Cli.<ver>.nupkg`, verifies all archive entries plus an isolated zero-`clang` dual-arch `/Brepro` and `W^X` build, and writes `SDK-SHA256SUMS`.
-- `release-sdk.cs publish` verifies checksums (`SDK-SHA256SUMS` or `SHA256SUMS`), optionally uploads the `.nupkg` assets to a GitHub Release (`--github-tag`), and pushes both packages to NuGet.org using `NUGET_API_KEY` (or `--nuget-api-key`).
-- Full Base OS releases (`dotnet run scripts/release.cs -- build`) delegate to `release-sdk.cs pack` so both `.nupkg` files are staged, checksummed in `SHA256SUMS`, and uploaded with the OS release. Publish those exact `.nupkg` files to NuGet.org afterward with `release-sdk.cs publish --version <ver> --sdk-dir <release-dir>`.
+- `release-sdk.cs publish` verifies checksums (`SDK-SHA256SUMS` or `SHA256SUMS`), optionally uploads the `.nupkg` assets to a GitHub Release (`--github-tag`), and pushes both packages to NuGet.org using `NUGET_API_KEY` (or `--nuget-api-key`). Pass `--skip-nuget` when delegating the NuGet.org push to Trusted Publishing.
+- Full Base OS releases (`dotnet run scripts/release.cs -- build`) delegate to `release-sdk.cs pack` so both `.nupkg` files are staged, checksummed in `SHA256SUMS`, and uploaded with the OS release.
+- Keyless NuGet.org publishing runs through the push-only workflow [publish-nuget.yml](../.github/workflows/publish-nuget.yml) (no CI build or pack step). It downloads the verified `.nupkg` files from the GitHub Release, checks `SDK-SHA256SUMS` or `SHA256SUMS`, authenticates via `NuGet/login@v1` (`vars.NUGET_USER`), and pushes those exact archives to NuGet.org.
 
 See [build requirements](verification.md) and the [SDK source](../user/Sdk/).

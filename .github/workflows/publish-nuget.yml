@@ -1,0 +1,126 @@
+name: Publish Basalt SDK to NuGet.org
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: GitHub Release tag holding verified SDK .nupkg assets (for example v0.1.1 or sdk-v0.1.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-nuget-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-nuget:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          RAW="${TAG#sdk-}"
+          VERSION="${RAW#v}"
+          VERSION="${VERSION#V}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver derived from tag '$TAG': '$VERSION'" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG version=$VERSION"
+
+      - name: Download and verify SDK packages from GitHub Release
+        id: download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          SDK_PKG="Basalt.Sdk.${VERSION}.nupkg"
+          CLI_PKG="Basalt.Sdk.Cli.${VERSION}.nupkg"
+          OUT_DIR="/tmp/basalt-sdk-push"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          ASSETS="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          if ! printf '%s\n' "$ASSETS" | grep -Fxq "$SDK_PKG" || ! printf '%s\n' "$ASSETS" | grep -Fxq "$CLI_PKG"; then
+            if [ "$EVENT_NAME" = "release" ]; then
+              echo "Release $TAG does not contain both $SDK_PKG and $CLI_PKG; skipping NuGet push."
+              echo "has_packages=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Release $TAG is missing $SDK_PKG or $CLI_PKG" >&2
+            exit 1
+          fi
+
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$SDK_PKG" -p "$CLI_PKG" -D "$OUT_DIR"
+
+          SUMS_FILE=""
+          if printf '%s\n' "$ASSETS" | grep -Fxq "SDK-SHA256SUMS"; then
+            SUMS_FILE="SDK-SHA256SUMS"
+          elif printf '%s\n' "$ASSETS" | grep -Fxq "SHA256SUMS"; then
+            SUMS_FILE="SHA256SUMS"
+          else
+            echo "Release $TAG is missing SDK-SHA256SUMS and SHA256SUMS" >&2
+            exit 1
+          fi
+
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$SUMS_FILE" -D "$OUT_DIR"
+          (
+            cd "$OUT_DIR"
+            awk -v a="$SDK_PKG" -v b="$CLI_PKG" '$2 == a || $2 == b' "$SUMS_FILE" > VERIFY.sha256
+            if [ "$(wc -l < VERIFY.sha256)" -ne 2 ]; then
+              echo "$SUMS_FILE does not cover both $SDK_PKG and $CLI_PKG" >&2
+              exit 1
+            fi
+            sha256sum -c VERIFY.sha256
+          )
+          echo "has_packages=true" >> "$GITHUB_OUTPUT"
+
+      - name: NuGet Login (Trusted Publishing)
+        id: nuget_login
+        if: steps.download.outputs.has_packages == 'true' && vars.NUGET_USER != ''
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push verified packages to NuGet.org
+        if: steps.download.outputs.has_packages == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          OIDC_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+          SECRET_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          API_KEY="${OIDC_KEY:-$SECRET_KEY}"
+          if [ -z "$API_KEY" ]; then
+            echo "Missing NuGet auth: set repository variable NUGET_USER (NuGet Trusted Publishing) or secret NUGET_API_KEY." >&2
+            exit 1
+          fi
+          dotnet nuget push "/tmp/basalt-sdk-push/Basalt.Sdk.${VERSION}.nupkg" \
+            --api-key "$API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+          dotnet nuget push "/tmp/basalt-sdk-push/Basalt.Sdk.Cli.${VERSION}.nupkg" \
+            --api-key "$API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
