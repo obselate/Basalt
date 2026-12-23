@@ -450,6 +450,104 @@ namespace Basalt.Kernel.Tests
                 string resigned = Path.Combine(tempRoot, "resigned.bpkg");
                 int len3 = BundlePackerAndRunner.ResignBundle(bpkg1, resigned, keyPath);
                 Assert(len3 == len1 && File.ReadAllBytes(bpkg1).AsSpan().SequenceEqual(File.ReadAllBytes(resigned)), "CLI resign must match original deterministic bundle");
+
+                string relKeysDir = Path.Combine(Path.GetTempPath(), "basalt-sdk-relkeys-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    ReleaseTrustAnchorGenerator.GenerateReleaseKeySet(relKeysDir, appDir);
+                    string t1Out = Path.Combine(tempRoot, "tier1-release.bpkg");
+                    int t1Len = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, t1Out, releaseKeysDir: relKeysDir);
+                    Assert(t1Len > 15000, "Tier-1 release-keys-dir pack failed");
+
+                    byte[] t1Bytes = File.ReadAllBytes(t1Out);
+                    uint t1Count = BitConverter.ToUInt32(t1Bytes, 12);
+                    byte[] t1Sig = null;
+                    for (int i = 0; i < (int)t1Count; i++)
+                    {
+                        int dirOff = (int)BpkgBundleBuilder.HeaderBytes + (i * 128);
+                        ulong dataOff = BitConverter.ToUInt64(t1Bytes, dirOff);
+                        ulong dataLen = BitConverter.ToUInt64(t1Bytes, dirOff + 8);
+                        ushort pathLen = BitConverter.ToUInt16(t1Bytes, dirOff + 0x30);
+                        string p = Encoding.UTF8.GetString(t1Bytes, dirOff + 0x40, pathLen);
+                        if (p == "signature.sig")
+                        {
+                            t1Sig = new byte[dataLen];
+                            Buffer.BlockCopy(t1Bytes, (int)dataOff, t1Sig, 0, (int)dataLen);
+                            break;
+                        }
+                    }
+                    Assert(t1Sig != null && t1Sig.Length == BpkgBundleBuilder.SignatureFileBytes, "Tier-1 bundle missing signature.sig");
+                    Assert(BitConverter.ToUInt32(t1Sig, 8) == BpkgBundleBuilder.TierOfficialRelease, "Tier-1 release-keys-dir must emit TierOfficialRelease");
+                    Assert(BitConverter.ToUInt64(t1Sig, 16) == ReleaseStamp.FromVersion(appCfg.Version, allowPrerelease: true), "Tier-1 release-keys-dir timestamp mismatch");
+                    byte[] certPub = new byte[BpkgBundleBuilder.HybridPubKeyBytes];
+                    Buffer.BlockCopy(t1Sig, BpkgBundleBuilder.SigOffCertEdPub, certPub, 0, BpkgBundleBuilder.Ed448KeyBytes);
+                    Buffer.BlockCopy(t1Sig, BpkgBundleBuilder.SigOffCertMlDsaPub, certPub, BpkgBundleBuilder.Ed448KeyBytes, MlDsa87Signer.PublicKeyBytes);
+                    byte[] actualAnchor = MlDsa87Signer.Shake256(certPub, 64);
+                    byte[] expectedAnchor = File.ReadAllBytes(Path.Combine(relKeysDir, "public-anchors", "tier1-root.anchor.bin"));
+                    Assert(actualAnchor.AsSpan().SequenceEqual(expectedAnchor), "Tier-1 bundle cert anchor must match generated offline root anchor");
+
+                    string t1Resigned = Path.Combine(tempRoot, "tier1-resigned.bpkg");
+                    int t1ResignLen = BundlePackerAndRunner.ResignBundle(bpkg1, t1Resigned, releaseKeysDir: relKeysDir);
+                    Assert(t1ResignLen == t1Len && File.ReadAllBytes(t1Resigned).AsSpan().SequenceEqual(t1Bytes), "Tier-1 resign with release-keys-dir must match deterministic pack output");
+
+                    bool rejectedConflict = false;
+                    try
+                    {
+                        _ = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, t1Out, keyPath, 0UL, false, relKeysDir);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        rejectedConflict = true;
+                    }
+                    Assert(rejectedConflict, "PackBundle must reject combining --key and --release-keys-dir");
+
+                    bool rejectedInsideProject = false;
+                    string insideDir = Path.Combine(appDir, "leaked-keys");
+                    Directory.CreateDirectory(insideDir);
+                    try
+                    {
+                        _ = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, t1Out, releaseKeysDir: insideDir);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        rejectedInsideProject = true;
+                    }
+                    Assert(rejectedInsideProject, "PackBundle must reject --release-keys-dir inside project directory");
+
+                    string devKeysDir = Path.Combine(Path.GetTempPath(), "basalt-sdk-devkeys-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(devKeysDir);
+                    try
+                    {
+                        File.WriteAllBytes(Path.Combine(devKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
+                        File.WriteAllBytes(Path.Combine(devKeysDir, "tier1-root.mldsa87.seed"), BpkgBundleBuilder.DevTier1RootMlSeed);
+                        File.WriteAllBytes(Path.Combine(devKeysDir, "tier1-rel.ed448.seed"), BpkgBundleBuilder.DevTier1RelEdSeed);
+                        File.WriteAllBytes(Path.Combine(devKeysDir, "tier1-rel.mldsa87.seed"), BpkgBundleBuilder.DevTier1RelMlSeed);
+                        bool rejectedDevSeeds = false;
+                        try
+                        {
+                            _ = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, t1Out, releaseKeysDir: devKeysDir);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            rejectedDevSeeds = true;
+                        }
+                        Assert(rejectedDevSeeds, "PackBundle must reject development Tier-1 seeds under --release-keys-dir");
+                    }
+                    finally
+                    {
+                        if (Directory.Exists(devKeysDir))
+                        {
+                            Directory.Delete(devKeysDir, recursive: true);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (Directory.Exists(relKeysDir))
+                    {
+                        Directory.Delete(relKeysDir, recursive: true);
+                    }
+                }
             }
             finally
             {

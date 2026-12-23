@@ -19,9 +19,9 @@ Replace `--help` with a command and its arguments. For `build`, `pack` and `run`
 | --- | --- |
 | `new` | Creates an app, service, driver or bundle. Specify the template, destination directory and `--id`. Use `--lang` to select C# (`cs`), F# (`fs`) or [G#](https://github.com/davidobando/gsharp) (`gs`). C# apps and F# default to `full-bcl`, while services, drivers and G# default to `zero-gc`. Outside a Base OS checkout, generated projects use `PackageReference` for `Basalt.Sdk` (override with `--sdk-version`). |
 | `build` | Compiles for `x64` by default. Use `--arch arm64` or `--arch both` to change the target. Uses the bundled Ring-3 substrate when installed as a tool and auto-restores pinned NativeAOT 11.0.0 packs on first run. Output goes to `dist` unless you specify `--out`. Optional manifest keys `image_base`, `extra_asm_x64` and `extra_asm_arm64` configure the link base address and extra assembly inputs. |
-| `pack` | Packages files from `dist` or `--stage` into a signed `.bpkg`. Without `--key`, the tool uses a development key. Use `--alias <name.bpkg>` to write an identical release alias (for example `<repo>.bpkg` for `pkg install gh:owner/repo`). |
+| `pack` | Packages files from `dist` or `--stage` into a signed `.bpkg`. Without a signing flag, the tool uses a development Tier-2 key. Pass `--key <file>` for a Tier-2 publisher key, `--release-keys-dir <dir>` for an offline Tier-1 release key directory (`tier1-{root,rel}.{ed448,mldsa87}.seed`, strictly outside the repo), or `--official-test-key` for local QEMU Tier-1 testing. Optional `--timestamp <sec>` overrides the signature stamp and `--alias <name.bpkg>` writes an identical release alias (for example `<repo>.bpkg` for `pkg install gh:owner/repo`). |
 | `keygen` | Writes a publisher key to the specified file. Keep it outside the repository. The `--seed-label` option generates deterministic test keys. |
-| `sign` | Signs an existing package with `--key`. Use `--out` to preserve the original file. |
+| `sign` | Re-signs an existing `.bpkg` using `--key <file>`, `--release-keys-dir <dir>` or `--official-test-key`, with optional `--timestamp <sec>` and `--out <out.bpkg>`. |
 | `run` | Starts the x64 Base OS in QEMU. The current launcher does not load the selected package into the guest. |
 | `--version` | Prints the installed `basalt-sdk` semantic version. |
 

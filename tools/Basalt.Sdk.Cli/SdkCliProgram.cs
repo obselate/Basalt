@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 
 namespace Basalt.Sdk.Cli
@@ -99,7 +100,7 @@ namespace Basalt.Sdk.Cli
             return 0;
         }
 
-        /// <summary>Handles `basalt-sdk pack [&lt;dir&gt;] [--stage &lt;dir&gt;] [--out &lt;file.bpkg&gt;] [--alias &lt;alias.bpkg&gt;] [--key &lt;file&gt;]`.</summary>
+        /// <summary>Handles `basalt-sdk pack [&lt;dir&gt;] [--stage &lt;dir&gt;] [--out &lt;file.bpkg&gt;] [--alias &lt;alias.bpkg&gt;] [--key &lt;file&gt; | --release-keys-dir &lt;dir&gt; | --official-test-key] [--timestamp &lt;sec&gt;]`.</summary>
         /// <param name="args">CLI arguments.</param>
         /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
         /// <returns>Exit code `0` on success.</returns>
@@ -113,8 +114,10 @@ namespace Basalt.Sdk.Cli
             string outFile = Path.GetFullPath(ReadFlag(args, "--out", defaultValue: defaultOut));
             string aliasFlag = ReadFlag(args, "--alias", defaultValue: string.Empty);
             string keyFile = ReadFlag(args, "--key", defaultValue: string.Empty);
+            string releaseKeysDir = ReadFlag(args, "--release-keys-dir", defaultValue: string.Empty);
             bool officialTestKey = HasFlag(args, "--official-test-key");
-            int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile, 1800000100UL, officialTestKey);
+            ulong timestampSec = ReadOptionalTimestamp(args);
+            int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile, timestampSec, officialTestKey, releaseKeysDir);
             Console.WriteLine($"[BASALT-SDK] Packed signed .bpkg '{outFile}' ({bytes} bytes)");
             if (!string.IsNullOrWhiteSpace(aliasFlag))
             {
@@ -134,23 +137,22 @@ namespace Basalt.Sdk.Cli
             return 0;
         }
 
-        /// <summary>Handles `basalt-sdk sign &lt;in.bpkg&gt; --key &lt;file&gt; [--out &lt;out.bpkg&gt;]`.</summary>
+        /// <summary>Handles `basalt-sdk sign &lt;in.bpkg&gt; (--key &lt;file&gt; | --release-keys-dir &lt;dir&gt; | --official-test-key) [--timestamp &lt;sec&gt;] [--out &lt;out.bpkg&gt;]`.</summary>
         /// <param name="args">CLI arguments.</param>
         /// <returns>Exit code `0` on success.</returns>
         private static int HandleSign(string[] args)
         {
             if (args.Length < 2)
             {
-                throw new InvalidOperationException("Usage: basalt-sdk sign <in.bpkg> --key <keyfile> [--out <out.bpkg>]");
+                throw new InvalidOperationException("Usage: basalt-sdk sign <in.bpkg> (--key <keyfile> | --release-keys-dir <dir> | --official-test-key) [--timestamp <sec>] [--out <out.bpkg>]");
             }
             string inPath = Path.GetFullPath(args[1]);
             string keyFile = ReadFlag(args, "--key", defaultValue: string.Empty);
-            if (string.IsNullOrEmpty(keyFile))
-            {
-                throw new InvalidOperationException("basalt-sdk sign requires --key <keyfile>");
-            }
+            string releaseKeysDir = ReadFlag(args, "--release-keys-dir", defaultValue: string.Empty);
+            bool officialTestKey = HasFlag(args, "--official-test-key");
+            ulong timestampSec = ReadOptionalTimestamp(args);
             string outPath = Path.GetFullPath(ReadFlag(args, "--out", defaultValue: inPath));
-            int bytes = BundlePackerAndRunner.ResignBundle(inPath, outPath, keyFile);
+            int bytes = BundlePackerAndRunner.ResignBundle(inPath, outPath, keyFile, timestampSec, releaseKeysDir, officialTestKey);
             Console.WriteLine($"[BASALT-SDK] Signed .bpkg '{outPath}' ({bytes} bytes)");
             return 0;
         }
@@ -262,14 +264,31 @@ namespace Basalt.Sdk.Cli
             return false;
         }
 
+        /// <summary>Parses an optional `--timestamp &lt;uint64&gt;` CLI override, returning `0` when omitted.</summary>
+        /// <param name="args">CLI arguments.</param>
+        /// <returns>Parsed unsigned 64-bit timestamp or `0` when absent.</returns>
+        private static ulong ReadOptionalTimestamp(string[] args)
+        {
+            string raw = ReadFlag(args, "--timestamp", defaultValue: string.Empty);
+            if (string.IsNullOrEmpty(raw))
+            {
+                return 0UL;
+            }
+            if (!ulong.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsed) || parsed == 0UL)
+            {
+                throw new InvalidOperationException($"Invalid --timestamp value '{raw}' (expected positive unsigned 64-bit integer)");
+            }
+            return parsed;
+        }
+
         /// <summary>Prints concise CLI usage summary to standard output.</summary>
         private static void PrintUsage()
         {
             Console.WriteLine($"Basalt SDK CLI (basalt-sdk {NativeSipBuilder.GetToolVersion()})");
             Console.WriteLine("  basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl] [--sdk-version <ver>]");
             Console.WriteLine("  basalt-sdk build [<dir>] [--arch x64|arm64|both] [--out <dir>]");
-            Console.WriteLine("  basalt-sdk pack [<dir>] [--stage <dir>] [--out <file.bpkg>] [--alias <alias.bpkg>] [--key <keyfile>]");
-            Console.WriteLine("  basalt-sdk sign <in.bpkg> --key <keyfile> [--out <out.bpkg>]");
+            Console.WriteLine("  basalt-sdk pack [<dir>] [--stage <dir>] [--out <file.bpkg>] [--alias <alias.bpkg>] [--key <keyfile> | --release-keys-dir <dir> | --official-test-key] [--timestamp <sec>]");
+            Console.WriteLine("  basalt-sdk sign <in.bpkg> (--key <keyfile> | --release-keys-dir <dir> | --official-test-key) [--timestamp <sec>] [--out <out.bpkg>]");
             Console.WriteLine("  basalt-sdk keygen <out.key> [--seed-label <label>]");
             Console.WriteLine("  basalt-sdk run [<dir>]");
             Console.WriteLine("  basalt-sdk --version");
