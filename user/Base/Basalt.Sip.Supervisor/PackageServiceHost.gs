@@ -252,6 +252,12 @@ public shared class PackageServiceHost {
     /// Per-dynamic-service consecutive fault count before healthy ready.
     private var _svcConsecFaults[]uint32 = [8]uint32{}
 
+    /// Non-zero when a dynamic service has leased the UEFI GOP framebuffer via `DirOpAcquireGopFramebuffer`.
+    private var _svcAcquiredGop[]uint8 = [8]uint8{}
+
+    /// Non-zero when a dynamic service has connected to a GOP-holding display service via `DirOpConnectService`.
+    private var _svcConnectedGop[]uint8 = [8]uint8{}
+
     /// Per-dynamic-service task capability handle.
     private var _svcTask[]uint64 = [8]uint64{}
 
@@ -296,18 +302,20 @@ public shared class PackageServiceHost {
         _prewarmed = true
     }
 
-    /// Detects the active host PE machine architecture, connects Supervisor's FS.ROOT session, seeds `/system/keys/`, and auto-starts verified installed services.
+    /// Detects the active host PE machine architecture, connects Supervisor's FS.ROOT session, seeds `/system/keys/`, verifies installed grants, and optionally auto-starts verified services.
     /// @param fsImgVmo Staged read-only VMO handle for FS.EXE used to read host PE machine architecture.
     /// @param fsCtrlEp Supervisor control endpoint connected to FS.EXE.
     /// @param fsCtrlRingBase Mapped virtual base address of FS.EXE's control ring.
     /// @param faultEp Supervisor fault channel endpoint handle.
     /// @param seed Deterministic boot seed.
+    /// @param startAutoStart True to launch verified auto-start services immediately, or false to defer until CONSOLE.EXE finishes initial boot setup.
     public func OnFsServiceReady(
         fsImgVmo uint64,
         fsCtrlEp uint64,
         fsCtrlRingBase uint64,
         faultEp uint64,
-        seed uint64
+        seed uint64,
+        startAutoStart bool
     ) void {
         Prewarm()
         _faultEp = faultEp
@@ -325,7 +333,107 @@ public shared class PackageServiceHost {
             return
         }
         EnsureSystemKeysOnFs()
-        DiscoverInstalledPackagesOnFs()
+        DiscoverInstalledPackagesOnFs(startAutoStart)
+    }
+
+    /// Launches all verified installed auto-start service and bundle packages in topological `requires[]` dependency order after Base OS boot initialization completes.
+    public func StartAutoStartServices() void {
+        if _pkgCap <= 0 {
+            return
+        }
+        let attempted = [_pkgCap]uint8{}
+        var pass int32 = 0
+        while pass < _pkgCap {
+            var progressed = false
+            var p int32 = 0
+            while p < _pkgCap {
+                if attempted[p] == 0U &&
+                    _pkgActive[p] != 0U &&
+                    (_pkgKinds[p] == BpkgProtocol.KindService || _pkgKinds[p] == BpkgProtocol.KindBundle) &&
+                    _pkgAutoStart[p] != 0U {
+                    if IsPackageReferencedByActiveService(p) {
+                        attempted[p] = 1U
+                    } else if AreAutoStartDependenciesReady(p) {
+                        attempted[p] = 1U
+                        let _ = StartDynamicServicesForPkg(p)
+                        progressed = true
+                    }
+                }
+                p = p + 1
+            }
+            if !progressed {
+                break
+            }
+            pass = pass + 1
+        }
+
+        var rem int32 = 0
+        while rem < _pkgCap {
+            if attempted[rem] == 0U &&
+                _pkgActive[rem] != 0U &&
+                (_pkgKinds[rem] == BpkgProtocol.KindService || _pkgKinds[rem] == BpkgProtocol.KindBundle) &&
+                _pkgAutoStart[rem] != 0U &&
+                !IsPackageReferencedByActiveService(rem) {
+                attempted[rem] = 1U
+                let _ = StartDynamicServicesForPkg(rem)
+            }
+            rem = rem + 1
+        }
+        SipHeap.Release(attempted)
+    }
+
+    /// Reports whether every auto-start service or bundle dependency declared in <paramref name="pkgSlot"/>'s `requires[]` is already running.
+    /// @param pkgSlot Installed package table index.
+    /// @returns True when all required auto-start service dependencies are active.
+    private func AreAutoStartDependenciesReady(pkgSlot int32) bool {
+        if !LoadInstalledBundleManifest(pkgSlot) {
+            return true
+        }
+        var r int32 = 0
+        while r < _bundleParsed.RequiresCount {
+            let depLen = _bundleParsed.RequiresLens[r]
+            if depLen > 0 && depLen <= 48 {
+                let baseOff = r * 48
+                var k int32 = 0
+                while k < depLen {
+                    _depIdTmp[k] = _bundleParsed.RequiresIds[baseOff + k]
+                    k = k + 1
+                }
+                let depSlot = FindInstalledPackageSlot(_depIdTmp, depLen)
+                if depSlot >= 0 &&
+                    depSlot != pkgSlot &&
+                    (_pkgKinds[depSlot] == BpkgProtocol.KindService || _pkgKinds[depSlot] == BpkgProtocol.KindBundle) &&
+                    _pkgAutoStart[depSlot] != 0U &&
+                    !IsPackageReferencedByActiveService(depSlot) {
+                    return false
+                }
+            }
+            r = r + 1
+        }
+        return true
+    }
+
+    /// Recomputes whether an active graphical display stack owns UEFI GOP and updates Supervisor's console yield flag.
+    private func UpdateConsoleGopYielded() void {
+        var hasGopHolder = false
+        var directInteractiveGop = false
+        var hasGopClient = false
+        var s int32 = 0
+        while s < _svcCap {
+            if _svcActive[s] != 0U {
+                if _svcAcquiredGop[s] != 0U {
+                    hasGopHolder = true
+                    if (_svcCaps[s] & BpkgProtocol.CapUsbHid) != 0U {
+                        directInteractiveGop = true
+                    }
+                }
+                if _svcConnectedGop[s] != 0U {
+                    hasGopClient = true
+                }
+            }
+            s = s + 1
+        }
+        ServiceBus.SetConsoleGopYielded(directInteractiveGop || (hasGopHolder && hasGopClient))
     }
 
     /// Shuts down all running dynamic packaged services, detached apps, releases tracked VMOs, and closes Supervisor's FS.ROOT client session before FS.EXE stops.
@@ -351,6 +459,7 @@ public shared class PackageServiceHost {
         }
         _localDevReady = false
         _localDevError = 0
+        ServiceBus.SetConsoleGopYielded(false)
     }
 
     /// Copies <paramref name="byteLen"/> bytes from untrusted caller VMO <paramref name="callerVmo"/> into a private Supervisor-owned read-only VMO mapped at <paramref name="dstMapBase"/>, closing <paramref name="callerVmo"/> immediately to eliminate TOCTOU double-fetch races.
@@ -1839,6 +1948,13 @@ public shared class PackageServiceHost {
                     )
                 } else {
                     let st = ServiceBus.ForwardBrokeredClient(arg0, srvEp, srvRing, uint64(caps))
+                    if st == SipServiceProtocol.RpcOk {
+                        let targetSlot = FindDynamicServiceByTag(arg0)
+                        if targetSlot >= 0 && _svcAcquiredGop[targetSlot] != 0U {
+                            _svcConnectedGop[slot] = 1U
+                            UpdateConsoleGopYielded()
+                        }
+                    }
                     let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
                 }
             } else if opCode == BpkgProtocol.DirOpOpenPkgRoot {
@@ -1876,6 +1992,10 @@ public shared class PackageServiceHost {
                 var r2 uint64 = 0UL
                 var r3 uint64 = 0UL
                 let st = HandleAcquireGopFramebuffer(dirEp, caps, out r0, out r1, out r2, out r3)
+                if st == SipServiceProtocol.RpcOk {
+                    _svcAcquiredGop[slot] = 1U
+                    UpdateConsoleGopYielded()
+                }
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
             } else if opCode == BpkgProtocol.DirOpAttachNetLink {
                 let st = HandleDynamicAttachNetLink(slot, dirEp, caps, arg0, arg1)
@@ -2939,6 +3059,8 @@ public shared class PackageServiceHost {
         _svcHealthy[slot] = 0U
         _svcRestarts[slot] = initialRestarts
         _svcSessions[slot] = 0U
+        _svcAcquiredGop[slot] = 0U
+        _svcConnectedGop[slot] = 0U
         _svcTask[slot] = taskCap
         _svcThread[slot] = threadCap
         _svcCtrlEp[slot] = ctrlEp
@@ -3042,6 +3164,9 @@ public shared class PackageServiceHost {
         }
         _svcHealthy[slot] = 0U
         _svcActive[slot] = 0U
+        _svcAcquiredGop[slot] = 0U
+        _svcConnectedGop[slot] = 0U
+        UpdateConsoleGopYielded()
         if _svcThread[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_svcThread[slot], 0UL)
             _svcThread[slot] = 0UL
@@ -3208,8 +3333,9 @@ public shared class PackageServiceHost {
         return true
     }
 
-    /// Scans `/system/services/*.grant` on cold boot, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and auto-starts verified services.
-    private func DiscoverInstalledPackagesOnFs() void {
+    /// Scans `/system/services/*.grant` on cold boot, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and optionally launches verified auto-start services in dependency order.
+    /// @param startAutoStart True to launch auto-start services immediately after discovery.
+    private func DiscoverInstalledPackagesOnFs(startAutoStart bool) void {
         RecoverPendingPackageTransactionOnFs()
         var p int32 = 0
         while p < _pkgCap {
@@ -3299,9 +3425,12 @@ public shared class PackageServiceHost {
             g = g + 1
         }
         SipHeap.Release(grantInodes)
+        if startAutoStart {
+            StartAutoStartServices()
+        }
     }
 
-    /// Reads one persisted `/system/services/<id>.grant`, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, registers the package, and launches if `auto_start` is set.
+    /// Reads one persisted `/system/services/<id>.grant`, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and registers the package in memory without launching services prematurely.
     /// @param grantInode BasaltFS file inode of the 256-byte `.grant` record.
     private func TryLoadVerifiedGrantAtBoot(grantInode uint32) void {
         var readLen int32 = 0
@@ -3320,11 +3449,6 @@ public shared class PackageServiceHost {
         if !VerifyInstalledPackageSignatureOnFs(slot) {
             _pkgActive[slot] = 0U
             return
-        }
-
-        if (_pkgKinds[slot] == BpkgProtocol.KindService || _pkgKinds[slot] == BpkgProtocol.KindBundle) &&
-            _pkgAutoStart[slot] != 0U {
-            let _ = StartDynamicServicesForPkg(slot)
         }
     }
 
@@ -5912,6 +6036,8 @@ public shared class PackageServiceHost {
         _svcRestarts = GrowU32Array(_svcRestarts, oldCap, newCap)
         _svcSessions = GrowU32Array(_svcSessions, oldCap, newCap)
         _svcConsecFaults = GrowU32Array(_svcConsecFaults, oldCap, newCap)
+        _svcAcquiredGop = GrowU8Array(_svcAcquiredGop, oldCap, newCap)
+        _svcConnectedGop = GrowU8Array(_svcConnectedGop, oldCap, newCap)
         _svcTask = GrowU64Array(_svcTask, oldCap, newCap)
         _svcThread = GrowU64Array(_svcThread, oldCap, newCap)
         _svcCtrlEp = GrowU64Array(_svcCtrlEp, oldCap, newCap)

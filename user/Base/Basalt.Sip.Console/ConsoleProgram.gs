@@ -12,6 +12,9 @@ public shared class ConsoleProgram {
     /// Virtual base address for the 4 KB console handoff result VMO.
     private const ResultBase uint64 = 0x0000008004010000UL
 
+    /// Byte offset inside <see cref="ResultBase"/> carrying Supervisor's live graphical display GOP-ownership flag (`1`=yielded, `0`=console owns GOP).
+    private const ResultOffGopYielded uint64 = 0x1B0UL
+
     /// Virtual base address for the client-owned 4 KB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000008004020000UL
 
@@ -244,14 +247,6 @@ public shared class ConsoleProgram {
             )
         }
 
-        if _hasGop {
-            RenderAndBlit(exec, log)
-        }
-
-        SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
-        SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(childBootEp)
-
         if bootInfoBase != 0UL {
             let bFlags = SipAbi.ReadU8(bootInfoBase + 0x1FUL)
             if (bFlags & 0x40U) != 0U && (bFlags & 0x20U) == 0U && !exec.IsHeldUnrecognizedVolume {
@@ -260,9 +255,6 @@ public shared class ConsoleProgram {
                     log.PushLiteral(confirmMsg, 0xFF34D399U)
                 } else {
                     log.PushLiteral(confirmMsg, 0xFFF87171U)
-                }
-                if _hasGop {
-                    RenderAndBlit(exec, log)
                 }
             }
         }
@@ -283,17 +275,11 @@ public shared class ConsoleProgram {
                 0xFFFBBF24U
             )
             hasNoticeLine = true
-            if _hasGop {
-                RenderAndBlit(exec, log)
-            }
         } else if !iommuDisabled {
             var blankHint = ""
             if InstallCommandHandler.TryDetectBlankInstallTarget(exec, out blankHint) {
                 log.PushLiteral(blankHint, 0xFF38BDF8U)
                 hasNoticeLine = true
-                if _hasGop {
-                    RenderAndBlit(exec, log)
-                }
             }
         }
 
@@ -304,6 +290,16 @@ public shared class ConsoleProgram {
         } else {
             log.TotalLines
         }
+
+        var prevGopYielded = IsGopYielded()
+        if _hasGop && !prevGopYielded {
+            RenderAndBlit(exec, log)
+        }
+
+        SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(childBootEp)
+
         let pollTicks = if tscHz >= 1000UL {
             tscHz / 100UL
         } else {
@@ -313,6 +309,11 @@ public shared class ConsoleProgram {
 
         while true {
             var dirty = false
+            let gopYielded = IsGopYielded()
+            if prevGopYielded && !gopYielded {
+                dirty = true
+            }
+            prevGopYielded = gopYielded
             let uartGot = PollUartSerialInput(ctx, tscHz, exec, log, parsed, cmdResult, ref dirty)
 
             if hidEp == 0UL {
@@ -332,7 +333,7 @@ public shared class ConsoleProgram {
                     }
                 }
                 if dirty {
-                    if _hasGop {
+                    if _hasGop && !gopYielded {
                         RenderAndBlit(exec, log)
                     }
                     if _uartEchoActive {
@@ -381,7 +382,7 @@ public shared class ConsoleProgram {
                 }
             }
             if dirty {
-                if _hasGop {
+                if _hasGop && !gopYielded {
                     RenderAndBlit(exec, log)
                 }
                 if _uartEchoActive {
@@ -393,6 +394,13 @@ public shared class ConsoleProgram {
                 let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, pollTicks, out wIdx)
             }
         }
+    }
+
+    /// Returns true when Supervisor reports that an active graphical display stack owns the UEFI GOP framebuffer.
+    /// @returns True while Base Console must yield UEFI GOP rendering to the active display stack.
+    private func IsGopYielded() bool {
+        SipAbi.MemoryFence()
+        return SipAbi.ReadU64(ResultBase + ResultOffGopYielded) != 0UL
     }
 
     /// Drains non-blocking serial UART RX bytes through Supervisor's privileged `DirOpConsoleSerialIo` RPC and dispatches decoded VT100/ANSI key events.

@@ -247,6 +247,12 @@ public shared class ServiceBus {
     /// Supervisor-owned 4 KB result VMO shared with resident SHELL.EXE.
     private var _shellResVmo uint64 = 0UL
 
+    /// Byte offset inside `ShellResultBase` holding Supervisor's atomic display-ownership handoff flag (`1`=graphical display service owns GOP, `0`=Base Console owns GOP).
+    public const ShellGopYieldedOffset uint64 = 0x1B0UL
+
+    /// True once CONSOLE.EXE has completed its initial boot setup and GOP render, gating auto-start dynamic services on cold boot.
+    private var _consoleBootReady bool = false
+
     /// Kernel host service endpoint used for live Ring-0 audit, reboot, and halt commands.
     private var _sysServiceEp uint64 = 0UL
 
@@ -293,6 +299,7 @@ public shared class ServiceBus {
         _fsPreferredBackend = 0UL
         _fsSessions = 0U
         _fsHealthy = 0U
+        _consoleBootReady = false
         _sysServiceEp = serviceEp
         _sysResultVaddr = resultVaddr
         InitializePlatformEntropyAndClock(bootInfoVaddr)
@@ -479,6 +486,7 @@ public shared class ServiceBus {
         SipAbi.WriteU64(ShellResultBase + 0x78UL, SipAbi.ReadU64(bootInfoVaddr + 0x10UL))
         SipAbi.WriteU64(ShellResultBase + 0x1A0UL, 1UL)
         SipAbi.WriteU64(ShellResultBase + 0x1A8UL, bootInfoAlignedBytes)
+        SipAbi.WriteU64(ShellResultBase + ShellGopYieldedOffset, 0UL)
         SipAbi.MemoryFence()
 
         if !Ring3PeChildLauncher.LaunchPeChildAtBase(
@@ -540,6 +548,8 @@ public shared class ServiceBus {
             SipAbi.MemoryFence()
             let shellStatus = SipAbi.ReadU64(ShellResultBase + 0x00UL)
             if shellStatus == 1UL {
+                _consoleBootReady = true
+                PackageServiceHost.StartAutoStartServices()
                 return true
             }
             if shellStatus > 1UL && (shellStatus & 0xFFFF0000UL) != 0xB0070000UL {
@@ -566,6 +576,23 @@ public shared class ServiceBus {
             }
         }
         return false
+    }
+
+    /// Publishes whether an active graphical display service currently owns the UEFI GOP framebuffer so Base Console yields and reclaims GOP cleanly without overwriting desktop frames.
+    /// @param yielded True when a graphical display service owns UEFI GOP, false to return GOP rendering to Base Console.
+    public func SetConsoleGopYielded(yielded bool) void {
+        if _shellResVmo == 0UL {
+            return
+        }
+        SipAbi.WriteU64(
+            ShellResultBase + ShellGopYieldedOffset,
+            if yielded {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        SipAbi.MemoryFence()
     }
 
     /// Runs the permanent tickless interactive supervisor service bus, brokering SUP.DIR connections, service lifecycle controls, Ring-0 system controls, and automatic fault respawns.
@@ -885,6 +912,7 @@ public shared class ServiceBus {
             _trackedVmo = 0UL
         }
         _initialized = 0UL
+        _consoleBootReady = false
     }
 
     /// Ensures the persistent 64 MB supervisor-owned RAM-disk fallback VMO is allocated.
@@ -1128,7 +1156,14 @@ public shared class ServiceBus {
                 FsCtrlRingBase + 0x20UL
             ) == 1UL {
                 _fsHealthy = 1U
-                PackageServiceHost.OnFsServiceReady(_fsImgVmo, _fsCtrlEp, FsCtrlRingBase, _faultEp, _seed)
+                PackageServiceHost.OnFsServiceReady(
+                    _fsImgVmo,
+                    _fsCtrlEp,
+                    FsCtrlRingBase,
+                    _faultEp,
+                    _seed,
+                    _consoleBootReady
+                )
                 return true
             }
             if SipAbi.ReadU64(FsCtrlRingBase + 0x20UL) > 1UL {
