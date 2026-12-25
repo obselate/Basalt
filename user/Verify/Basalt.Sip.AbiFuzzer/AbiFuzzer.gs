@@ -962,6 +962,7 @@ public shared class AbiFuzzerProgram {
             i = i + 1UL
         }
         SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
 
         var rxGrant uint64 = 0UL
         var mappedChild uint64 = 0UL
@@ -1010,7 +1011,6 @@ public shared class AbiFuzzerProgram {
         if closeFirst != 0L || closeRepeat != -2L {
             verified = false
         }
-        let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(codeVmo, 1UL)
         return verified
     }
