@@ -169,6 +169,7 @@ public shared class SystemPerfBenchRunner {
         }
         SipHeap.Release(cmdTable)
         SipHeap.Release(parsed)
+        exec.Release()
         SipHeap.Release(exec)
         CleanupSetup(samplesVmo, loadSharedVmo, loadCodeVmo, ioBufVmo)
 

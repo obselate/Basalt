@@ -3544,6 +3544,7 @@ public shared class FsScalabilityRunner {
         SipHeap.Release(cmdBuf)
         SipHeap.Release(tbl)
         SipHeap.Release(parsed)
+        exec.Release()
         SipHeap.Release(exec)
         if !listCliOk {
             let _ = UnmountLiteral(ctx, "usb")

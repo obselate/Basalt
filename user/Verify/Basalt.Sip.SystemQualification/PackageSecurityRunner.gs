@@ -1284,6 +1284,7 @@ public shared class PackageSecurityRunner {
         let openOk = tbl.Kind == ConsoleTable.KindKeyValue && tbl.RowCount >= 6
         SipHeap.Release(tbl)
         SipHeap.Release(parsedCmd)
+        exec.Release()
         SipHeap.Release(exec)
 
         if SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, mediaBuf, 0, fileName.Length) {
@@ -2330,6 +2331,7 @@ public shared class PackageSecurityRunner {
         SipHeap.Release(cmdBuf)
         SipHeap.Release(tbl)
         SipHeap.Release(parsedCmd)
+        exec.Release()
         SipHeap.Release(exec)
         SipHeap.Release(outBuf)
 

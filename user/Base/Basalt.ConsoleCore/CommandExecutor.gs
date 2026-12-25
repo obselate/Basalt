@@ -7,6 +7,12 @@ public class CommandExecutor {
     /// Temporary 256 KB scratch mapping base for FS reads, RPC list VMOs, and binary header checks.
     private const ScratchBase uint64 = 0x0000008010100000UL
 
+    /// Dedicated virtual mapping base for the persistent 16 KB reusable RPC scratch VMO.
+    private const PersistentScratchBase uint64 = 0x0000008010200000UL
+
+    /// Byte length of the persistent reusable RPC scratch VMO (16 KB).
+    private const PersistentScratchBytes uint64 = 16384UL
+
     /// Maximum user-created VMO capabilities tracked by the `cap` noun.
     private const MaxCaps int32 = 16
 
@@ -84,6 +90,15 @@ public class CommandExecutor {
 
     /// Last cached Ring-0 total memory page count (4 KB frames) for top-bar telemetry.
     public var CachedTotalFrames uint64 = 0UL
+
+    /// Last cached UTC Unix seconds returned by fast status telemetry.
+    public var CachedStatusUtc uint64 = 0UL
+
+    /// Last cached platform entropy source bitmask returned by fast status telemetry.
+    public var CachedEntropyFlags uint32 = 0U
+
+    /// Lazily allocated persistent 16 KB scratch VMO mapped at <see cref="PersistentScratchBase"/>.
+    private var _scratchVmo uint64 = 0UL
 
     /// Last cached volume backend identifier (1=NVMe, 2=USB-GPT, 3=RAMDisk, 4=SATA-AHCI).
     public var CachedVolumeKind uint32 = 0U
@@ -176,6 +191,42 @@ public class CommandExecutor {
         RefreshStatusTelemetry()
     }
 
+    /// Lazily creates and maps the persistent 16 KB scratch VMO at <see cref="PersistentScratchBase"/>.
+    /// @returns True when the persistent scratch VMO is mapped and ready.
+    private func EnsureScratchVmo() bool {
+        if _scratchVmo != 0UL {
+            return true
+        }
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(PersistentScratchBytes, out vmo) != 0L {
+            return false
+        }
+        if SipAbi.VmoMap(
+            0UL,
+            vmo,
+            PersistentScratchBase,
+            0UL,
+            PersistentScratchBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return false
+        }
+        _scratchVmo = vmo
+        return true
+    }
+
+    /// Unmaps and revokes the persistent scratch VMO owned by this executor.
+    public func Release() void {
+        if _scratchVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _scratchVmo, PersistentScratchBase, 0UL, PersistentScratchBytes)
+            let _ = SipAbi.CapRevoke(_scratchVmo, 1UL)
+            _scratchVmo = 0UL
+        }
+    }
+
     /// Refreshes cached Ring-0 memory and mounted volume telemetry for the desktop top bar.
     public func RefreshStatusTelemetry() void {
         var r0 uint64 = 0UL
@@ -188,7 +239,7 @@ public class CommandExecutor {
             SipServiceProtocol.DirOpSystemControl,
             0U,
             Ctx.AllocReqId(),
-            1UL,
+            10UL,
             0UL,
             0UL,
             0UL,
@@ -202,6 +253,8 @@ public class CommandExecutor {
         if st == SipServiceProtocol.RpcOk {
             CachedTotalFrames = r0
             CachedFreeFrames = r1
+            CachedStatusUtc = r2
+            CachedEntropyFlags = uint32(r3 & 0xFFFFFFFFUL)
         }
 
         var v0 uint64 = 0UL
@@ -349,18 +402,14 @@ public class CommandExecutor {
         let _ = result.AddColumn("sessions", true)
         let _ = result.AddColumn("launch", false)
 
-        var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
-            if outVmo != 0UL {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            }
+        if !EnsureScratchVmo() || SipAbi.VmoGrant(_scratchVmo, rwGrant, out outGrant) != 0L {
             result.SetError("Failed to allocate service list VMO")
             return
         }
         if !SipServiceProtocol.SendHandleBlocking(Ctx.DirEp, outGrant) {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outGrant, 1UL)
             result.SetError("SUP.DIR handle transfer failed")
             return
         }
@@ -386,17 +435,7 @@ public class CommandExecutor {
             out r2,
             out r3
         )
-        var mapped uint64 = 0UL
-        if st != SipServiceProtocol.RpcOk || SipAbi.VmoMap(
-            0UL,
-            outVmo,
-            ScratchBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtRead,
-            out mapped
-        ) != 0L {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        if st != SipServiceProtocol.RpcOk {
             result.SetError("SUP.DIR service enumeration failed")
             return
         }
@@ -404,7 +443,7 @@ public class CommandExecutor {
         let tmp = [32]uint8{}
         var i uint64 = 0UL
         while i < r0 && i < 32UL {
-            let rec = ScratchBase + (i * 32UL)
+            let rec = PersistentScratchBase + (i * 32UL)
             let tag = SipAbi.ReadU64(rec + 0x00UL)
             let launchTag = SipAbi.ReadU64(rec + 0x08UL)
             let restarts = SipAbi.ReadU32(rec + 0x10UL)
@@ -434,9 +473,6 @@ public class CommandExecutor {
             }
             i = i + 1UL
         }
-
-        let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
     /// Populates a structured `file list` table for directory <paramref name="dirInode"/>.
@@ -450,19 +486,15 @@ public class CommandExecutor {
         let _ = result.AddColumn("size", true)
         let _ = result.AddColumn("hash", false)
 
-        let listBytes uint64 = 16384UL
-        var outVmo uint64 = 0UL
+        let listBytes uint64 = PersistentScratchBytes
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
-            if outVmo != 0UL {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            }
+        if !EnsureScratchVmo() || SipAbi.VmoGrant(_scratchVmo, rwGrant, out outGrant) != 0L {
             result.SetError("Failed to allocate directory list VMO")
             return
         }
         if !SipServiceProtocol.SendHandleBlocking(Ctx.FsEp, outGrant) {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outGrant, 1UL)
             result.SetError("FS.ROOT handle transfer failed")
             return
         }
@@ -488,17 +520,7 @@ public class CommandExecutor {
             out r2,
             out r3
         )
-        var mapped uint64 = 0UL
-        if st != SipServiceProtocol.RpcOk || SipAbi.VmoMap(
-            0UL,
-            outVmo,
-            ScratchBase,
-            0UL,
-            listBytes,
-            SipAbi.ProtRead,
-            out mapped
-        ) != 0L {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        if st != SipServiceProtocol.RpcOk {
             result.SetError("Directory listing failed")
             return
         }
@@ -507,7 +529,7 @@ public class CommandExecutor {
         var off uint64 = 0UL
         var i uint64 = 0UL
         while i < r0 && off < listBytes {
-            let rec = ScratchBase + off
+            let rec = PersistentScratchBase + off
             let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
             if recLen < 32UL || (off + recLen) > listBytes {
                 break
@@ -549,9 +571,6 @@ public class CommandExecutor {
             off = off + recLen
             i = i + 1UL
         }
-
-        let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, listBytes)
-        let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
     /// Populates a structured `device list` table from the mapped read-only BasaltBootInfo PCIe inventory.
@@ -786,31 +805,36 @@ public class CommandExecutor {
                 result.SetCellLiteral(uRow, 0, "account", 0UL)
                 result.SetCellSlice(uRow, 1, CurrentUser, 0, CurrentUserLen, 0UL)
             }
-            var t0 uint64 = 0UL
-            var t1 uint64 = 0UL
-            var t2 uint64 = 0UL
-            var t3 uint64 = 0UL
-            let clkSt = SipServiceProtocol.CallSessionBlocking(
-                Ctx.DirEp,
-                Ctx.DirRingVaddr,
-                SipServiceProtocol.DirOpSystemControl,
-                0U,
-                Ctx.AllocReqId(),
-                8UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                0UL,
-                out t0,
-                out t1,
-                out t2,
-                out t3
-            )
-            if clkSt == SipServiceProtocol.RpcOk {
-                AddKvUtcTimestamp(result, "utc_time", t0)
-                let entFlags = uint32(t1 & 0xFFFFFFFFUL)
-                AddKvLiteral(result, "entropy_sources", FormatEntropySources(entFlags))
+            if CachedStatusUtc != 0UL {
+                AddKvUtcTimestamp(result, "utc_time", CachedStatusUtc)
+                AddKvLiteral(result, "entropy_sources", FormatEntropySources(CachedEntropyFlags))
+            } else {
+                var t0 uint64 = 0UL
+                var t1 uint64 = 0UL
+                var t2 uint64 = 0UL
+                var t3 uint64 = 0UL
+                let clkSt = SipServiceProtocol.CallSessionBlocking(
+                    Ctx.DirEp,
+                    Ctx.DirRingVaddr,
+                    SipServiceProtocol.DirOpSystemControl,
+                    0U,
+                    Ctx.AllocReqId(),
+                    8UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out t0,
+                    out t1,
+                    out t2,
+                    out t3
+                )
+                if clkSt == SipServiceProtocol.RpcOk {
+                    AddKvUtcTimestamp(result, "utc_time", t0)
+                    let entFlags = uint32(t1 & 0xFFFFFFFFUL)
+                    AddKvLiteral(result, "entropy_sources", FormatEntropySources(entFlags))
+                }
             }
             return
         }
@@ -827,18 +851,14 @@ public class CommandExecutor {
         }
 
         if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "audit") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "memory") {
-            var outVmo uint64 = 0UL
             var outGrant uint64 = 0UL
             let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-            if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
-                if outVmo != 0UL {
-                    let _ = SipAbi.CapRevoke(outVmo, 1UL)
-                }
+            if !EnsureScratchVmo() || SipAbi.VmoGrant(_scratchVmo, rwGrant, out outGrant) != 0L {
                 result.SetError("Failed to allocate audit output VMO")
                 return
             }
             if !SipServiceProtocol.SendHandleBlocking(Ctx.DirEp, outGrant) {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
                 result.SetError("SUP.DIR audit transfer failed")
                 return
             }
@@ -863,30 +883,18 @@ public class CommandExecutor {
                 out r2,
                 out r3
             )
-            var mapped uint64 = 0UL
-            if stRpc != SipServiceProtocol.RpcOk || SipAbi.VmoMap(
-                0UL,
-                outVmo,
-                ScratchBase,
-                0UL,
-                4096UL,
-                SipAbi.ProtRead,
-                out mapped
-            ) != 0L {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            if stRpc != SipServiceProtocol.RpcOk {
                 result.SetError("Ring-0 audit query failed")
                 return
             }
-            let totalF = SipAbi.ReadU64(ScratchBase + 0x00UL)
-            let freeRep = SipAbi.ReadU64(ScratchBase + 0x08UL)
-            let freeWalk = SipAbi.ReadU64(ScratchBase + 0x10UL)
-            let kernF = SipAbi.ReadU64(ScratchBase + 0x18UL)
-            let vmoF = SipAbi.ReadU64(ScratchBase + 0x20UL)
-            let iommuF = SipAbi.ReadU64(ScratchBase + 0x28UL)
-            let delta = SipAbi.ReadU64(ScratchBase + 0x30UL)
-            let flags = SipAbi.ReadU64(ScratchBase + 0x38UL)
-            let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            let totalF = SipAbi.ReadU64(PersistentScratchBase + 0x00UL)
+            let freeRep = SipAbi.ReadU64(PersistentScratchBase + 0x08UL)
+            let freeWalk = SipAbi.ReadU64(PersistentScratchBase + 0x10UL)
+            let kernF = SipAbi.ReadU64(PersistentScratchBase + 0x18UL)
+            let vmoF = SipAbi.ReadU64(PersistentScratchBase + 0x20UL)
+            let iommuF = SipAbi.ReadU64(PersistentScratchBase + 0x28UL)
+            let delta = SipAbi.ReadU64(PersistentScratchBase + 0x30UL)
+            let flags = SipAbi.ReadU64(PersistentScratchBase + 0x38UL)
 
             CachedTotalFrames = totalF
             CachedFreeFrames = freeRep
@@ -2887,6 +2895,16 @@ public class CommandExecutor {
         } else {
             mapBytes
         }
+        if allocBytes <= PersistentScratchBytes && EnsureScratchVmo() {
+            var i int32 = 0
+            while i < len {
+                SipAbi.WriteU8(PersistentScratchBase + uint64(i), data[off + i])
+                i = i + 1
+            }
+            SipAbi.MemoryFence()
+            var outIno uint32 = 0U
+            return FsRootClient.FsWriteFromExistingVmo(Ctx, dirInode, n0, n1, _scratchVmo, uint64(len), out outIno)
+        }
         var vmo uint64 = 0UL
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(allocBytes, out vmo) != 0L || SipAbi.VmoMap(
@@ -3112,6 +3130,15 @@ public class CommandExecutor {
             4096UL
         } else {
             mapBytes
+        }
+        if allocBytes <= PersistentScratchBytes && EnsureScratchVmo() {
+            var i int32 = 0
+            while i < len {
+                SipAbi.WriteU8(PersistentScratchBase + uint64(i), data[off + i])
+                i = i + 1
+            }
+            SipAbi.MemoryFence()
+            return WriteExistingVmoUtf8(dirInode, nameBuf, nameOff, nameLen, _scratchVmo, uint64(len))
         }
         var vmo uint64 = 0UL
         var mapped uint64 = 0UL

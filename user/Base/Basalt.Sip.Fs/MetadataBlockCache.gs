@@ -56,6 +56,12 @@ public class MetadataBlockCache {
     /// Allocated capacity of <see cref="_evictedCow"/> (0 until a CoW block is evicted).
     private var _evictedCowCap int32
 
+    /// Reusable sorted disk block array for coalescing dirty metadata writes.
+    private let _flushBlks[]uint64
+
+    /// Reusable cache slot array paired with <see cref="_flushBlks"/> for coalesced metadata flushes.
+    private let _flushSlots[]int32
+
     /// Monotonic access clock counter.
     private var _clock uint64
 
@@ -77,6 +83,8 @@ public class MetadataBlockCache {
         _evictedCow = [1]uint64{}
         _evictedCowCount = 0
         _evictedCowCap = 0
+        _flushBlks = [382]uint64{}
+        _flushSlots = [382]int32{}
         _clock = 1UL
         DirtyCount = 0
     }
@@ -275,25 +283,87 @@ public class MetadataBlockCache {
         if DirtyCount <= 0 {
             return true
         }
-        let maxWrites = if tearHalfway {
-            (DirtyCount + 1) >> 1
-        } else {
-            SlotCapacity
+        if tearHalfway {
+            let maxWrites = (DirtyCount + 1) >> 1
+            var written int32 = 0
+            var i int32 = 0
+            while i < SlotCapacity {
+                if _slotDiskBlk[i] != 0UL && _slotDirty[i] != 0U {
+                    SipAbi.MemoryFence()
+                    if !_volume.WriteBlocks4K(SlotStagingPage(i), _slotDiskBlk[i], 1U) {
+                        return false
+                    }
+                    written = written + 1
+                    if written >= maxWrites {
+                        return true
+                    }
+                }
+                i = i + 1
+            }
+            return true
         }
-        var written int32 = 0
+
+        var count int32 = 0
         var i int32 = 0
         while i < SlotCapacity {
             if _slotDiskBlk[i] != 0UL && _slotDirty[i] != 0U {
-                SipAbi.MemoryFence()
-                if !_volume.WriteBlocks4K(SlotStagingPage(i), _slotDiskBlk[i], 1U) {
-                    return false
-                }
-                written = written + 1
-                if tearHalfway && written >= maxWrites {
-                    return true
-                }
+                _flushBlks[count] = _slotDiskBlk[i]
+                _flushSlots[count] = i
+                count = count + 1
             }
             i = i + 1
+        }
+        if count <= 0 {
+            return true
+        }
+
+        var a int32 = 1
+        while a < count {
+            let blk = _flushBlks[a]
+            let sl = _flushSlots[a]
+            var b = a - 1
+            while b >= 0 && _flushBlks[b] > blk {
+                _flushBlks[b + 1] = _flushBlks[b]
+                _flushSlots[b + 1] = _flushSlots[b]
+                b = b - 1
+            }
+            _flushBlks[b + 1] = blk
+            _flushSlots[b + 1] = sl
+            a = a + 1
+        }
+
+        SipAbi.MemoryFence()
+        var pos int32 = 0
+        while pos < count {
+            let runStart = _flushBlks[pos]
+            var runLen int32 = 1
+            var slotsContig = (_flushSlots[pos] >= 0)
+            while (pos + runLen) < count && runLen < 128 && _flushBlks[pos + runLen] == (runStart + uint64(runLen)) {
+                if _flushSlots[pos + runLen] != (_flushSlots[pos] + runLen) {
+                    slotsContig = false
+                }
+                runLen = runLen + 1
+            }
+            if runLen == 1 {
+                if !_volume.WriteBlocks4K(SlotStagingPage(_flushSlots[pos]), runStart, 1U) {
+                    return false
+                }
+            } else if slotsContig {
+                if !_volume.WriteBlocks4K(SlotStagingPage(_flushSlots[pos]), runStart, uint32(runLen)) {
+                    return false
+                }
+            } else {
+                var j int32 = 0
+                while j < runLen {
+                    SipAbi.MemCopy(_dmaBase + ((2UL + uint64(j)) * 4096UL), SlotVaddr(_flushSlots[pos + j]), 4096UL)
+                    j = j + 1
+                }
+                SipAbi.MemoryFence()
+                if !_volume.WriteBlocks4K(2UL, runStart, uint32(runLen)) {
+                    return false
+                }
+            }
+            pos = pos + runLen
         }
         return true
     }
@@ -319,6 +389,8 @@ public class MetadataBlockCache {
         SipHeap.Release(_slotLastTick)
         SipHeap.Release(_hashBuckets)
         SipHeap.Release(_evictedCow)
+        SipHeap.Release(_flushBlks)
+        SipHeap.Release(_flushSlots)
     }
 
     /// Looks up the resident slot index for <paramref name="diskBlk"/> in O(1) expected time.

@@ -161,6 +161,15 @@ public class BasaltFsVolume {
     /// Next circular FIFO eviction cursor inside <see cref="_cacheInode"/>.
     private var _cacheFifoNext int32
 
+    /// Reusable 128-byte inode record scratch buffer 0 eliminating per-RPC heap churn.
+    private let _scratchRec0[]uint64
+
+    /// Reusable 128-byte inode record scratch buffer 1 eliminating per-RPC heap churn.
+    private let _scratchRec1[]uint64
+
+    /// Reusable 128-byte inode record scratch buffer 2 eliminating per-RPC heap churn.
+    private let _scratchRec2[]uint64
+
     /// Initializes a new unmounted root BasaltFS volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
@@ -201,6 +210,9 @@ public class BasaltFsVolume {
         _cacheVmo = [128]uint64{}
         _cacheHash = [256]int32{}
         _cacheFifoNext = 0
+        _scratchRec0 = [16]uint64{}
+        _scratchRec1 = [16]uint64{}
+        _scratchRec2 = [16]uint64{}
     }
 
     /// Initializes a secondary mounted BasaltFS volume manager isolated at slot offset <paramref name="slotIndex"/> (`1..4`).
@@ -256,6 +268,9 @@ public class BasaltFsVolume {
         _cacheVmo = [128]uint64{}
         _cacheHash = [256]int32{}
         _cacheFifoNext = 0
+        _scratchRec0 = [16]uint64{}
+        _scratchRec1 = [16]uint64{}
+        _scratchRec2 = [16]uint64{}
     }
 
     /// Allocates internal VMOs, connects to the authorized block driver, and mounts BasaltFS, auto-formatting only if blocks 0 and 1 are entirely zero or falling back to temporary RAM storage without modifying an unrecognized physical partition.
@@ -819,9 +834,13 @@ public class BasaltFsVolume {
             return SipServiceProtocol.RpcErrInvalid
         }
 
-        let parentRec = [16]uint64{}
+        let parentRec = _scratchRec0
+        var rIdx int32 = 0
+        while rIdx < 16 {
+            parentRec[rIdx] = 0UL
+            rIdx = rIdx + 1
+        }
         if !_inodes.CopyInodeOut(parentInodeId, parentRec) {
-            SipHeap.Release(parentRec)
             let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
             return SipServiceProtocol.RpcErrNotFound
         }
@@ -830,16 +849,18 @@ public class BasaltFsVolume {
         let exists = _dirs.FindChild(parentRec[5], PathScratchBase, nameLen, out existingId, out existingKind)
         if exists {
             if existingKind != InodeTree.KindFile || (flags & SipServiceProtocol.FsFlagCreateExclusive) != 0U {
-                SipHeap.Release(parentRec)
                 let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
                 return SipServiceProtocol.RpcErrExists
             }
-            let protCheck = [16]uint64{}
+            let protCheck = _scratchRec2
+            rIdx = 0
+            while rIdx < 16 {
+                protCheck[rIdx] = 0UL
+                rIdx = rIdx + 1
+            }
             let isProtected = _inodes.CopyInodeOut(existingId, protCheck) &&
                 (uint32(protCheck[1] >> 32) & InodeTree.FlagSystemProtected) != 0U
-            SipHeap.Release(protCheck)
             if isProtected {
-                SipHeap.Release(parentRec)
                 let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
                 return SipServiceProtocol.RpcErrDenied
             }
@@ -857,13 +878,17 @@ public class BasaltFsVolume {
         }
         var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, srcVmoGrant, ClientScratchBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
-            SipHeap.Release(parentRec)
             let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
 
         let contentHash = SipServiceProtocol.ComputeFnv1a64(ClientScratchBase, byteLen)
-        let newRec = [16]uint64{}
+        let newRec = _scratchRec1
+        rIdx = 0
+        while rIdx < 16 {
+            newRec[rIdx] = 0UL
+            rIdx = rIdx + 1
+        }
         var doneBlocks uint64 = 0UL
         var writeOk = true
         while doneBlocks < blocksNeeded {
@@ -896,8 +921,6 @@ public class BasaltFsVolume {
 
         if !writeOk {
             ExtentMap.DeferFreeAll(_metaCache, _alloc, newRec)
-            SipHeap.Release(newRec)
-            SipHeap.Release(parentRec)
             let _ = FinishMutationCommit(0U)
             return SipServiceProtocol.RpcErrNoSpace
         }
@@ -906,18 +929,20 @@ public class BasaltFsVolume {
         var prevCreatedUtc uint64 = 0UL
         if exists {
             InvalidateCachedInode(existingId)
-            let oldRec = [16]uint64{}
+            let oldRec = _scratchRec2
+            rIdx = 0
+            while rIdx < 16 {
+                oldRec[rIdx] = 0UL
+                rIdx = rIdx + 1
+            }
             if _inodes.CopyInodeOut(existingId, oldRec) {
                 prevCreatedUtc = _inodes.GetCreatedUtc(oldRec)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, oldRec)
             }
-            SipHeap.Release(oldRec)
         } else {
             targetId = _inodes.AllocateInodeId()
             if targetId == 0U {
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, newRec)
-                SipHeap.Release(newRec)
-                SipHeap.Release(parentRec)
                 return SipServiceProtocol.RpcErrNoSpace
             }
         }
@@ -937,8 +962,6 @@ public class BasaltFsVolume {
 
         if !_inodes.WriteInodeCow(targetId, newRec) {
             ExtentMap.DeferFreeAll(_metaCache, _alloc, newRec)
-            SipHeap.Release(newRec)
-            SipHeap.Release(parentRec)
             let _ = RemountFromDisk()
             return SipServiceProtocol.RpcErrIo
         }
@@ -946,8 +969,6 @@ public class BasaltFsVolume {
         if !exists {
             var dirRoot = parentRec[5]
             if !_dirs.InsertChild(ref dirRoot, PathScratchBase, nameLen, targetId, InodeTree.KindFile) {
-                SipHeap.Release(newRec)
-                SipHeap.Release(parentRec)
                 let _ = RemountFromDisk()
                 return SipServiceProtocol.RpcErrIo
             }
@@ -955,15 +976,10 @@ public class BasaltFsVolume {
             parentRec[5] = dirRoot
             _inodes.SetModifiedUtc(parentRec, nowUtc)
             if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
-                SipHeap.Release(newRec)
-                SipHeap.Release(parentRec)
                 let _ = RemountFromDisk()
                 return SipServiceProtocol.RpcErrIo
             }
         }
-
-        SipHeap.Release(newRec)
-        SipHeap.Release(parentRec)
 
         if !FinishMutationCommit(flags) {
             let _ = RemountFromDisk()
@@ -2128,6 +2144,9 @@ public class BasaltFsVolume {
         SipHeap.Release(_cacheInode)
         SipHeap.Release(_cacheVmo)
         SipHeap.Release(_cacheHash)
+        SipHeap.Release(_scratchRec0)
+        SipHeap.Release(_scratchRec1)
+        SipHeap.Release(_scratchRec2)
     }
 
     /// Reads Superblocks A and B, mounts the highest valid BasaltFS generation, formats only according to <paramref name="formatMode"/>, or enters temporary RAM storage without writing to an unrecognized physical disk.

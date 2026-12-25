@@ -2251,6 +2251,24 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcOk
         }
 
+        if cmd == 10UL {
+            if _sysServiceEp != 0UL {
+                SipAbi.WriteU64(_sysResultVaddr + 0x180UL, 9UL)
+                SipAbi.MemoryFence()
+                while SipAbi.ReadU64(_sysResultVaddr + 0x180UL) != 0UL {
+                    var wIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _sysServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                    SipAbi.MemoryFence()
+                }
+            }
+            SipAbi.MemoryFence()
+            outR0 = SipAbi.ReadU64(_sysResultVaddr + 0x188UL)
+            outR1 = SipAbi.ReadU64(_sysResultVaddr + 0x190UL)
+            outR2 = UtcWallClock.NowUnixSeconds()
+            outR3 = uint64(HardwareCsprng.EntropyFlags) | (uint64(UtcWallClock.SourceFlags) << 32)
+            return SipServiceProtocol.RpcOk
+        }
+
         return SipServiceProtocol.RpcErrInvalid
     }
 
