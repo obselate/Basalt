@@ -665,25 +665,62 @@ namespace Basalt.Kernel.Arch
             {
                 CpuNative.FxsaveWithXmm(area, savedVolatileSimd);
             }
-            thread->UserFsBase = CpuIdFloor.HasFsgsbase
+            ulong fsBase = CpuIdFloor.HasFsgsbase
                 ? CpuNative.ReadFsBase()
                 : CpuNative.ReadMsr(CpuLocal.MsrFsBase);
-            thread->UserGsBase = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+            ulong gsBase = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+            thread->UserFsBase = fsBase;
+            thread->UserGsBase = gsBase;
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocalData* cpu = CpuLocal.Current();
+                cpu->CachedUserFsBase = fsBase;
+                cpu->CachedUserGsBase = gsBase;
+                cpu->UserTlsCacheValid = 1;
+            }
         }
 
         /// <summary>Restores x87/SSE/AVX and FS/GS bases from <paramref name="thread"/>.</summary>
         /// <param name="thread">Target thread control block.</param>
         internal static void RestoreThreadExtendedState(ThreadControlBlock* thread)
         {
-            if (CpuIdFloor.HasFsgsbase)
+            ulong wantFs = thread->UserFsBase;
+            ulong wantGs = thread->UserGsBase;
+            if (CpuLocal.IsInitialized)
             {
-                CpuNative.WriteFsBase(thread->UserFsBase);
+                CpuLocalData* cpu = CpuLocal.Current();
+                bool valid = cpu->UserTlsCacheValid != 0;
+                if (!valid || cpu->CachedUserFsBase != wantFs)
+                {
+                    if (CpuIdFloor.HasFsgsbase)
+                    {
+                        CpuNative.WriteFsBase(wantFs);
+                    }
+                    else
+                    {
+                        CpuNative.WriteMsr(CpuLocal.MsrFsBase, wantFs);
+                    }
+                    cpu->CachedUserFsBase = wantFs;
+                }
+                if (!valid || cpu->CachedUserGsBase != wantGs)
+                {
+                    CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, wantGs);
+                    cpu->CachedUserGsBase = wantGs;
+                }
+                cpu->UserTlsCacheValid = 1;
             }
             else
             {
-                CpuNative.WriteMsr(CpuLocal.MsrFsBase, thread->UserFsBase);
+                if (CpuIdFloor.HasFsgsbase)
+                {
+                    CpuNative.WriteFsBase(wantFs);
+                }
+                else
+                {
+                    CpuNative.WriteMsr(CpuLocal.MsrFsBase, wantFs);
+                }
+                CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, wantGs);
             }
-            CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, thread->UserGsBase);
             void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
             if (CpuIdFloor.HasXsave)
             {
@@ -794,11 +831,19 @@ namespace Basalt.Kernel.Arch
             {
                 CpuNative.WriteMsr(CpuLocal.MsrFsBase, writeVal);
                 thread->UserFsBase = writeVal;
+                if (CpuLocal.IsInitialized)
+                {
+                    CpuLocal.Current()->CachedUserFsBase = writeVal;
+                }
             }
             else
             {
                 CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, writeVal);
                 thread->UserGsBase = writeVal;
+                if (CpuLocal.IsInitialized)
+                {
+                    CpuLocal.Current()->CachedUserGsBase = writeVal;
+                }
             }
             frame->Rip = rip + instrLen;
             return true;

@@ -100,6 +100,22 @@ namespace Basalt.Kernel.Arch
         /// <summary>Reserved alignment padding.</summary>
         [FieldOffset(0x94)]
         internal uint KptiPad;
+
+        /// <summary>Cached absolute TSC deadline currently armed in hardware, or 0 when disarmed.</summary>
+        [FieldOffset(0x98)]
+        internal ulong ArmedTimerDeadline;
+
+        /// <summary>Cached Ring-3 FS base last observed or written on this logical processor.</summary>
+        [FieldOffset(0xA0)]
+        internal ulong CachedUserFsBase;
+
+        /// <summary>Cached Ring-3 IA32_KERNEL_GS_BASE last observed or written on this logical processor.</summary>
+        [FieldOffset(0xA8)]
+        internal ulong CachedUserGsBase;
+
+        /// <summary>Non-zero while <see cref="CachedUserFsBase"/> and <see cref="CachedUserGsBase"/> match live hardware MSRs.</summary>
+        [FieldOffset(0xB0)]
+        internal byte UserTlsCacheValid;
     }
 
     /// <summary>Fixed 24-slot early boot ledger holding BSP boot, descriptor, and kernel stack frame physical addresses prior to SMP discovery.</summary>

@@ -194,7 +194,7 @@ namespace Basalt.Kernel.Arch.Arm64
             {
                 return false;
             }
-            DisarmTimer();
+            ForceDisarmTimer();
             return true;
         }
 
@@ -238,7 +238,7 @@ namespace Basalt.Kernel.Arch.Arm64
             }
 
             CpuNative.InitGicV3CpuInterface();
-            DisarmTimer();
+            ForceDisarmTimer();
         }
 
         /// <summary>Routes and enables a shared peripheral interrupt (SPI 32..1019) to CPU 0 with edge-triggered or level-sensitive configuration.</summary>
@@ -692,13 +692,36 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <param name="deadlineTicks">Absolute CNTPCT_EL0 counter deadline.</param>
         internal static void ArmOneShotDeadline(ulong deadlineTicks)
         {
-            CpuNative.WriteCntpTimer(deadlineTicks, 1UL);
+            ulong target = deadlineTicks == 0UL ? 1UL : deadlineTicks;
+            if (CpuLocal.IsInitialized && CpuLocal.Current()->ArmedTimerDeadline == target)
+            {
+                return;
+            }
+            CpuNative.WriteCntpTimer(target, 1UL);
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocal.Current()->ArmedTimerDeadline = target;
+            }
         }
 
-        /// <summary>Disarms and masks the local ARM Generic Timer comparator.</summary>
-        internal static void DisarmTimer()
+        /// <summary>Unconditionally masks and clears the local ARM Generic Timer comparator and cached deadline.</summary>
+        internal static void ForceDisarmTimer()
         {
             CpuNative.WriteCntpTimer(0xFFFF_FFFF_FFFF_FFFFUL, 2UL);
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocal.Current()->ArmedTimerDeadline = 0UL;
+            }
+        }
+
+        /// <summary>Disarms and masks the local ARM Generic Timer comparator when currently armed.</summary>
+        internal static void DisarmTimer()
+        {
+            if (CpuLocal.IsInitialized && CpuLocal.Current()->ArmedTimerDeadline == 0UL)
+            {
+                return;
+            }
+            ForceDisarmTimer();
         }
 
         /// <summary>Spins using CNTPCT_EL0 for approximately <paramref name="microseconds"/>.</summary>

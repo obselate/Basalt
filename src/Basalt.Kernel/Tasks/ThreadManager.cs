@@ -522,6 +522,7 @@ namespace Basalt.Kernel.Tasks
             {
                 return;
             }
+            DeferredVmoRelease deferred = default;
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
@@ -541,7 +542,7 @@ namespace Basalt.Kernel.Tasks
                     thread->State = ThreadState.Exited;
                     if (thread->XsaveAreaPhys != 0)
                     {
-                        PhysicalAllocator.FreeFrame4K(thread->XsaveAreaPhys);
+                        VmoStore.EnqueueDeferredFrame(ref deferred, thread->XsaveAreaPhys);
                         thread->XsaveAreaPhys = 0;
                         TaskQuotaStore.RefundFramesLocked(thread->ChargedQuotaGroupId, 1UL);
                     }
@@ -549,7 +550,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         uint vmoId = thread->StackVmoId;
                         thread->StackVmoId = NoStackVmo;
-                        VmoStore.DestroyVmoByIdLocked(vmoId);
+                        VmoStore.DestroyVmoByIdLocked(vmoId, &deferred);
                     }
                     ReleaseStackSlotLocked(thread);
                     ChannelStore.CancelThreadWaitLocked(tid);
@@ -568,6 +569,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 IrqSpinLock.Release(tlk, tTok);
             }
+            VmoStore.ExecuteDeferredRelease(ref deferred);
         }
 
         /// <summary>Decrements a thread's handle reference count when a Thread capability handle is closed, reaping exited slots immediately.</summary>
@@ -885,13 +887,15 @@ namespace Basalt.Kernel.Tasks
         /// <param name="deferActiveCpuClear">True to leave <see cref="TaskControlBlock.ActiveCpuMask"/> set on return so the scheduler can close enqueue TOCTOU windows.</param>
         /// <param name="executedGeneration">Receives the thread's <see cref="ThreadControlBlock.ObjectGeneration"/> captured under TaskLock.</param>
         /// <param name="activeTask">Receives the owning <see cref="TaskControlBlock"/> when <paramref name="deferActiveCpuClear"/> leaves ActiveCpuMask set, or null otherwise.</param>
+        /// <param name="previousActiveTask">Optional previous task whose ActiveCpuMask bit is still held on this core during direct handoff.</param>
         /// <returns>A <see cref="ThreadRunOutcome"/> describing why execution returned to the kernel scheduler.</returns>
         internal static ThreadRunOutcome RunThread(
             ThreadControlBlock* thread,
             uint expectedGeneration,
             bool deferActiveCpuClear,
             out uint executedGeneration,
-            out TaskControlBlock* activeTask)
+            out TaskControlBlock* activeTask,
+            TaskControlBlock* previousActiveTask = null)
         {
             executedGeneration = 0u;
             activeTask = null;
@@ -910,12 +914,20 @@ namespace Basalt.Kernel.Tasks
                 if (thread == null || thread->State != ThreadState.Ready ||
                     (expectedGeneration != 0u && thread->ObjectGeneration != expectedGeneration))
                 {
+                    if (previousActiveTask != null)
+                    {
+                        ReleaseTaskActiveCpuWhileTaskLocked(previousActiveTask, cpuId, activeCpuWords);
+                    }
                     IrqSpinLock.Release(tlk, tok);
                     return ThreadRunOutcome.Skipped;
                 }
                 task = TaskManager.GetTaskById(thread->OwnerTaskId);
                 if (task == null || (task->State != TaskState.Ready && task->State != TaskState.Running))
                 {
+                    if (previousActiveTask != null)
+                    {
+                        ReleaseTaskActiveCpuWhileTaskLocked(previousActiveTask, cpuId, activeCpuWords);
+                    }
                     ThreadRunOutcome rejected = task != null && task->State == TaskState.Frozen
                         ? ThreadRunOutcome.FrozenOnFault
                         : ThreadRunOutcome.KilledOnFault;
@@ -923,8 +935,16 @@ namespace Basalt.Kernel.Tasks
                     return rejected;
                 }
 
+                if (previousActiveTask != null && previousActiveTask != task)
+                {
+                    ReleaseTaskActiveCpuWhileTaskLocked(previousActiveTask, cpuId, activeCpuWords);
+                }
+
                 executedGeneration = thread->ObjectGeneration;
-                CpuMask.AtomicSet(&task->ActiveCpuMask, cpuId);
+                if (previousActiveTask != task)
+                {
+                    CpuMask.AtomicSet(&task->ActiveCpuMask, cpuId);
+                }
                 CpuMask.AtomicSet(&task->EverLoadedCpuMask, cpuId);
                 task->State = TaskState.Running;
                 thread->State = ThreadState.Running;
@@ -951,7 +971,12 @@ namespace Basalt.Kernel.Tasks
 
             if (!TicklessPolicy.ShouldTouchThreadAfterDispatch(cpu->CurrentThread, cpu->CurrentTask))
             {
+                cpu->UserTlsCacheValid = 0;
                 return (ThreadRunOutcome)outcome;
+            }
+            if (outcome == (int)ThreadRunOutcome.Exited || outcome == (int)ThreadRunOutcome.KilledOnFault)
+            {
+                cpu->UserTlsCacheValid = 0;
             }
 
             thread->LastDispatchTsc = 0UL;
@@ -987,6 +1012,63 @@ namespace Basalt.Kernel.Tasks
             }
 
             return (ThreadRunOutcome)outcome;
+        }
+
+        /// <summary>Clears <paramref name="cpuId"/> from <paramref name="task"/> ActiveCpuMask and transitions Running to Ready when empty while TaskLock is already held.</summary>
+        /// <param name="task">Task whose ActiveCpuMask entry is released.</param>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <param name="activeCpuWords">Active CPU mask word count.</param>
+        private static void ReleaseTaskActiveCpuWhileTaskLocked(TaskControlBlock* task, uint cpuId, int activeCpuWords)
+        {
+            if (task == null)
+            {
+                return;
+            }
+            CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
+            if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
+            {
+                task->State = TaskState.Ready;
+            }
+        }
+
+        /// <summary>Re-enqueues a yielded or preempted thread and releases <paramref name="activeTask"/>'s ActiveCpuMask bit under a single TaskLock acquisition.</summary>
+        /// <param name="thread">Thread control block returning from dispatch.</param>
+        /// <param name="activeTask">Task whose ActiveCpuMask entry is released.</param>
+        /// <param name="outcome">Completed <see cref="ThreadRunOutcome"/>.</param>
+        /// <param name="executedGeneration">Non-zero object generation captured before dispatching <paramref name="thread"/>.</param>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <param name="activeCpuWords">Active CPU mask word count.</param>
+        internal static void RequeueAndReleaseActiveCpu(
+            ThreadControlBlock* thread,
+            TaskControlBlock* activeTask,
+            ThreadRunOutcome outcome,
+            uint executedGeneration,
+            uint cpuId,
+            int activeCpuWords)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (thread != null && executedGeneration != 0u)
+                {
+                    TaskControlBlock* owner = thread->OwnerTaskId != 0u ? TaskManager.GetTaskById(thread->OwnerTaskId) : null;
+                    if (thread->ThreadId != 0u &&
+                        TicklessPolicy.ShouldRequeueAfterDispatch(
+                            (int)outcome,
+                            (uint)thread->State,
+                            thread->ObjectGeneration,
+                            executedGeneration,
+                            TaskManager.IsTaskAliveLocked(owner)))
+                    {
+                        TicklessPolicy.Enqueue(cpuId, thread->ThreadId);
+                    }
+                }
+                if (activeTask != null)
+                {
+                    ReleaseTaskActiveCpuWhileTaskLocked(activeTask, cpuId, activeCpuWords);
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
         }
 
         /// <summary>Clears <paramref name="cpuId"/> from <paramref name="task"/> ActiveCpuMask and transitions Running to Ready when empty.</summary>

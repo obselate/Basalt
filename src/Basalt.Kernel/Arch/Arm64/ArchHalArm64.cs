@@ -450,16 +450,46 @@ namespace Basalt.Kernel.Arch
             {
                 CpuNative.SaveFpSimd(area);
             }
-            thread->UserFsBase = CpuNative.ReadTpidrEl0();
-            thread->UserGsBase = CpuNative.ReadTpidrRoEl0();
+            ulong fsBase = CpuNative.ReadTpidrEl0();
+            ulong gsBase = CpuNative.ReadTpidrRoEl0();
+            thread->UserFsBase = fsBase;
+            thread->UserGsBase = gsBase;
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocalData* cpu = CpuLocal.Current();
+                cpu->CachedUserFsBase = fsBase;
+                cpu->CachedUserGsBase = gsBase;
+                cpu->UserTlsCacheValid = 1;
+            }
         }
 
         /// <summary>Restores ARM64 FP/SIMD registers Q0..Q31, FPCR, FPSR, TPIDR_EL0, and TPIDRRO_EL0 from <paramref name="thread"/>.</summary>
         /// <param name="thread">Target thread control block.</param>
         internal static void RestoreThreadExtendedState(ThreadControlBlock* thread)
         {
-            CpuNative.WriteTpidrEl0(thread->UserFsBase);
-            CpuNative.WriteTpidrRoEl0(thread->UserGsBase);
+            ulong wantFs = thread->UserFsBase;
+            ulong wantGs = thread->UserGsBase;
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocalData* cpu = CpuLocal.Current();
+                bool valid = cpu->UserTlsCacheValid != 0;
+                if (!valid || cpu->CachedUserFsBase != wantFs)
+                {
+                    CpuNative.WriteTpidrEl0(wantFs);
+                    cpu->CachedUserFsBase = wantFs;
+                }
+                if (!valid || cpu->CachedUserGsBase != wantGs)
+                {
+                    CpuNative.WriteTpidrRoEl0(wantGs);
+                    cpu->CachedUserGsBase = wantGs;
+                }
+                cpu->UserTlsCacheValid = 1;
+            }
+            else
+            {
+                CpuNative.WriteTpidrEl0(wantFs);
+                CpuNative.WriteTpidrRoEl0(wantGs);
+            }
             void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
             CpuNative.RestoreFpSimd(area);
         }

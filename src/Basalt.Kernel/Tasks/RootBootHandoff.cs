@@ -362,6 +362,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 if (HasPendingSystemCommand())
                 {
+                    ArchHal.DisarmTimer();
                     ArchHal.EnableIrqs();
                     continue;
                 }
@@ -540,6 +541,14 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 47, foundVirtio);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
+            if (cmd == 9UL)
+            {
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 49, PhysicalAllocator.TotalFrameCount);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 50, PhysicalAllocator.FreeFrameCount);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
                 ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
                 return;

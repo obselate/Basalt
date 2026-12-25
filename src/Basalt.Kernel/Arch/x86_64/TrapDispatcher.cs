@@ -37,6 +37,10 @@ namespace Basalt.Kernel.Arch.X86_64
 
             if (frame->Vector == LocalApic.VectorTimer)
             {
+                if (CpuLocal.IsInitialized)
+                {
+                    CpuLocal.Current()->ArmedTimerDeadline = 0UL;
+                }
                 bool fromRing3 = (frame->Cs & 3UL) == 3UL;
                 Scheduler.OnTimerInterrupt(fromRing3);
                 LocalApic.SendEoi();

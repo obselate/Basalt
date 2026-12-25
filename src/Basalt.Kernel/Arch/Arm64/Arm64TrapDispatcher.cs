@@ -67,7 +67,7 @@ namespace Basalt.Kernel.Arch.Arm64
 
             if (intId == Arm64Acpi.El1PhysTimerGsiv)
             {
-                GicV3.DisarmTimer();
+                GicV3.ForceDisarmTimer();
                 Scheduler.OnTimerInterrupt(fromEl0);
                 CpuNative.WriteIccEoir1(intId);
                 if (fromEl0)

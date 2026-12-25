@@ -367,7 +367,12 @@ namespace Basalt.Kernel.Sched
                 coreWaitDeadline,
                 out ulong deadlineTsc))
             {
-                ArchHal.ArmOneShotDeadline(deadlineTsc);
+                ulong curArmed = CpuLocal.Current()->ArmedTimerDeadline;
+                ulong reuseSlack = QuantumTscTicks >> 4;
+                if (!(curArmed != 0UL && curArmed > now && curArmed <= deadlineTsc && (deadlineTsc - curArmed) <= reuseSlack))
+                {
+                    ArchHal.ArmOneShotDeadline(deadlineTsc);
+                }
             }
             else
             {
@@ -382,7 +387,6 @@ namespace Basalt.Kernel.Sched
                 deferActiveCpuClear: true,
                 out uint executedGen,
                 out TaskControlBlock* activeTask);
-            ArchHal.DisarmTimer();
 
             while (outcome == ThreadRunOutcome.Blocked)
             {
@@ -397,6 +401,17 @@ namespace Basalt.Kernel.Sched
                     break;
                 }
                 ulong handoffNow = ArchHal.ReadCycleCounter();
+                if (handoffHops == 0u &&
+                    remainingLocal == 0u &&
+                    thread->SleepCredit > 0u &&
+                    !HasAnyQueuedRunnableThreads())
+                {
+                    chainDeadlineTsc = handoffNow + QuantumTscTicks;
+                    if (chainDeadlineTsc < handoffNow)
+                    {
+                        chainDeadlineTsc = TicklessPolicy.NoDeadline - 1UL;
+                    }
+                }
                 if (!TicklessPolicy.CanContinueDirectHandoff(handoffHops, handoffNow, chainDeadlineTsc, QuantumTscTicks))
                 {
                     break;
@@ -440,43 +455,54 @@ namespace Basalt.Kernel.Sched
                 }
                 if (HasAnyQueuedRunnableThreads() || handoffWaitDeadline != TicklessPolicy.NoDeadline)
                 {
-                    ArchHal.ArmOneShotDeadline(targetDeadline);
+                    ulong curArmed = CpuLocal.Current()->ArmedTimerDeadline;
+                    ulong reuseSlack = QuantumTscTicks >> 4;
+                    if (!(curArmed != 0UL && curArmed > handoffNow && curArmed <= targetDeadline && (targetDeadline - curArmed) <= reuseSlack))
+                    {
+                        ArchHal.ArmOneShotDeadline(targetDeadline);
+                    }
                 }
                 else
                 {
                     ArchHal.DisarmTimer();
                 }
 
-                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
+                TaskControlBlock* prevTask = activeTask;
                 thread = nextThread;
                 outcome = ThreadManager.RunThread(
                     thread,
                     expectedGeneration: nextGen,
                     deferActiveCpuClear: true,
                     out executedGen,
-                    out activeTask);
-                ArchHal.DisarmTimer();
+                    out activeTask,
+                    previousActiveTask: prevTask);
             }
             TicklessPolicy.ClearDirectHandoffHint(cpuId);
 
             if (outcome == ThreadRunOutcome.Exited && executedGen != 0u)
             {
                 ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
+                fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
+                {
+                    CpuMask.AtomicClear(activePtr, cpuId);
+                }
                 ThreadManager.FinalizeExitedThread(thread, executedGen);
-            }
-            else if (outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded)
-            {
-                ThreadManager.RequeueIfStillReady(thread, outcome, executedGen, cpuId);
-                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
             }
             else
             {
-                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
-            }
+                if (outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded)
+                {
+                    ThreadManager.RequeueAndReleaseActiveCpu(thread, activeTask, outcome, executedGen, cpuId, activeCpuWords);
+                }
+                else
+                {
+                    ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
+                }
 
-            fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
-            {
-                CpuMask.AtomicClear(activePtr, cpuId);
+                fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
+                {
+                    CpuMask.AtomicClear(activePtr, cpuId);
+                }
             }
 
             CpuNative.RestoreIrqs(savedIrqs);

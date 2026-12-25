@@ -5,8 +5,8 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Holds per-processor kernel state addressed directly through TPIDR_EL1 on ARM64 (128 bytes).</summary>
-    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    /// <summary>Holds per-processor kernel state addressed directly through TPIDR_EL1 on ARM64 (192 bytes).</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
     internal struct CpuLocalData
     {
         /// <summary>Self-referential higher-half pointer stored in TPIDR_EL1.</summary>
@@ -80,14 +80,30 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical base address of this processor's GICv3 Redistributor (GICR) frame.</summary>
         [FieldOffset(0x78)]
         internal ulong GicrBasePhys;
+
+        /// <summary>Cached absolute CNTPCT_EL0 deadline currently armed in hardware, or 0 when disarmed.</summary>
+        [FieldOffset(0x80)]
+        internal ulong ArmedTimerDeadline;
+
+        /// <summary>Cached EL0 TPIDR_EL0 base last observed or written on this logical processor.</summary>
+        [FieldOffset(0x88)]
+        internal ulong CachedUserFsBase;
+
+        /// <summary>Cached EL0 TPIDRRO_EL0 base last observed or written on this logical processor.</summary>
+        [FieldOffset(0x90)]
+        internal ulong CachedUserGsBase;
+
+        /// <summary>Non-zero while <see cref="CachedUserFsBase"/> and <see cref="CachedUserGsBase"/> match live hardware TLS registers.</summary>
+        [FieldOffset(0x98)]
+        internal byte UserTlsCacheValid;
     }
 
-    /// <summary>Fixed 192-byte storage providing a 64-byte cache-line-aligned 128-byte BSP <see cref="CpuLocalData"/> slot.</summary>
+    /// <summary>Fixed 256-byte storage providing a 64-byte cache-line-aligned 192-byte BSP <see cref="CpuLocalData"/> slot.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct BspCpuAlignedStorage
     {
-        /// <summary>Raw byte backing store guaranteeing a 64-byte-aligned 128-byte window.</summary>
-        internal fixed byte Bytes[192];
+        /// <summary>Raw byte backing store guaranteeing a 64-byte-aligned 192-byte window.</summary>
+        internal fixed byte Bytes[256];
     }
 
     /// <summary>Fixed 24-slot early boot ledger holding BSP boot and kernel stack frame physical addresses prior to SMP discovery.</summary>

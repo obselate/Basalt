@@ -225,6 +225,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 WriteReg(MsrX2ApicLvtTimer, 0x320u, LvtMasked | VectorTimer);
                 WriteReg(MsrX2ApicTimerInit, 0x380u, 0u);
             }
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocal.Current()->ArmedTimerDeadline = 0UL;
+            }
 
             SendEoi();
         }
@@ -434,24 +438,40 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="deadlineTsc">Absolute 64-bit TSC deadline at which to raise <see cref="VectorTimer"/>.</param>
         internal static void ArmOneShotTscDeadline(ulong deadlineTsc)
         {
+            ulong target = deadlineTsc == 0 ? 1UL : deadlineTsc;
+            if (CpuLocal.IsInitialized && CpuLocal.Current()->ArmedTimerDeadline == target)
+            {
+                return;
+            }
             if (UseTscDeadline)
             {
-                ulong target = deadlineTsc == 0 ? 1UL : deadlineTsc;
                 CpuNative.WriteMsr(MsrTscDeadline, target);
+                if (CpuLocal.IsInitialized)
+                {
+                    CpuLocal.Current()->ArmedTimerDeadline = target;
+                }
                 return;
             }
 
             ulong now = CpuNative.Rdtsc();
-            ulong deltaTsc = deadlineTsc > now ? (deadlineTsc - now) : 1000UL;
+            ulong deltaTsc = target > now ? (target - now) : 1000UL;
             uint apicCount = ComputeFallbackApicCount(deltaTsc, TscHz, ApicTimerDiv16Hz);
 
             WriteReg(MsrX2ApicLvtTimer, 0x320u, VectorTimer);
             WriteReg(MsrX2ApicTimerInit, 0x380u, apicCount);
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocal.Current()->ArmedTimerDeadline = target;
+            }
         }
 
         /// <summary>Disarms the Local APIC one-shot timer so idle or uncontended cores incur zero periodic interrupts.</summary>
         internal static void DisarmTimer()
         {
+            if (CpuLocal.IsInitialized && CpuLocal.Current()->ArmedTimerDeadline == 0UL)
+            {
+                return;
+            }
             if (UseTscDeadline)
             {
                 CpuNative.WriteMsr(MsrTscDeadline, 0UL);
@@ -460,6 +480,10 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 WriteReg(MsrX2ApicLvtTimer, 0x320u, LvtMasked | VectorTimer);
                 WriteReg(MsrX2ApicTimerInit, 0x380u, 0u);
+            }
+            if (CpuLocal.IsInitialized)
+            {
+                CpuLocal.Current()->ArmedTimerDeadline = 0UL;
             }
         }
 
