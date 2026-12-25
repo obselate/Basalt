@@ -50,7 +50,10 @@ namespace Basalt.Kernel.Tasks
         Blocked = 4,
 
         /// <summary>Thread exited cleanly via Call 8 with <see cref="ThreadManager.ThreadExitMagic"/>.</summary>
-        Exited = 5
+        Exited = 5,
+
+        /// <summary>Thread was no longer Ready when inspected under TaskLock and was not dispatched.</summary>
+        Skipped = 6
     }
 
     /// <summary>Stores full preemptive TrapFrame, XSAVEOPT buffer address, TLS bases, and guard-paged stack metadata for one thread.</summary>
@@ -512,10 +515,10 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Marks <paramref name="thread"/> Exited, frees XSAVE and stack VMO frames, wakes thread waiters, and reaps immediately when unreferenced.</summary>
         /// <param name="thread">Thread that just unwound cleanly from <see cref="RunThread(ThreadControlBlock*, out uint)"/>.</param>
-        /// <param name="expectedGeneration">Captured object generation preventing ABA corruption if destroyed concurrently.</param>
+        /// <param name="expectedGeneration">Captured non-zero object generation preventing ABA corruption if destroyed or reused concurrently.</param>
         internal static void FinalizeExitedThread(ThreadControlBlock* thread, uint expectedGeneration)
         {
-            if (thread == null)
+            if (thread == null || expectedGeneration == 0u)
             {
                 return;
             }
@@ -526,8 +529,12 @@ namespace Basalt.Kernel.Tasks
                 bool didExit = false;
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
-                if (thread->State != ThreadState.Free &&
-                    (expectedGeneration == 0u || thread->ObjectGeneration == expectedGeneration))
+                TaskControlBlock* owner = thread->OwnerTaskId != 0u ? TaskManager.GetTaskById(thread->OwnerTaskId) : null;
+                if (TicklessPolicy.ShouldFinalizeExitedThread(
+                    (uint)thread->State,
+                    thread->ObjectGeneration,
+                    expectedGeneration,
+                    TaskManager.IsTaskAliveLocked(owner)))
                 {
                     uint tid = thread->ThreadId;
                     uint thGen = thread->ObjectGeneration;
@@ -884,7 +891,7 @@ namespace Basalt.Kernel.Tasks
                 if (thread == null || thread->State != ThreadState.Ready)
                 {
                     IrqSpinLock.Release(tlk, tok);
-                    return ThreadRunOutcome.Exited;
+                    return ThreadRunOutcome.Skipped;
                 }
                 task = TaskManager.GetTaskById(thread->OwnerTaskId);
                 if (task == null || (task->State != TaskState.Ready && task->State != TaskState.Running))
@@ -920,17 +927,26 @@ namespace Basalt.Kernel.Tasks
             thread->LastDispatchTsc = dispatchStartTsc;
             int outcome = CpuNative.DispatchThread(&thread->Context, dispatchCr3);
             ulong dispatchEndTsc = ArchHal.ReadCycleCounter();
-            thread->LastDispatchTsc = 0UL;
             cpu->ReschedPending = 0;
 
-            ulong elapsedCycles = dispatchEndTsc >= dispatchStartTsc ? (dispatchEndTsc - dispatchStartTsc) : 0UL;
-            uint credit = thread->SleepCredit;
-            ulong consumed = thread->ConsumedSliceCycles;
-            ulong accumSleep = thread->AccumulatedSleepCycles;
-            TicklessPolicy.AccountCpuBurst(elapsedCycles, Scheduler.QuantumTscTicks, ref credit, ref consumed, ref accumSleep);
-            thread->SleepCredit = (ushort)credit;
-            thread->ConsumedSliceCycles = consumed;
-            thread->AccumulatedSleepCycles = accumSleep;
+            if (!TicklessPolicy.ShouldTouchThreadAfterDispatch(cpu->CurrentThread, cpu->CurrentTask))
+            {
+                return (ThreadRunOutcome)outcome;
+            }
+
+            thread->LastDispatchTsc = 0UL;
+            bool accountBurst = TicklessPolicy.ShouldAccountBurstAfterDispatch(outcome);
+            if (accountBurst)
+            {
+                ulong elapsedCycles = dispatchEndTsc >= dispatchStartTsc ? (dispatchEndTsc - dispatchStartTsc) : 0UL;
+                uint credit = thread->SleepCredit;
+                ulong consumed = thread->ConsumedSliceCycles;
+                ulong accumSleep = thread->AccumulatedSleepCycles;
+                TicklessPolicy.AccountCpuBurst(elapsedCycles, Scheduler.QuantumTscTicks, ref credit, ref consumed, ref accumSleep);
+                thread->SleepCredit = (ushort)credit;
+                thread->ConsumedSliceCycles = consumed;
+                thread->AccumulatedSleepCycles = accumSleep;
+            }
 
             ArchHal.ClearTaskDispatchCr3(cpu);
             cpu->CurrentThread = 0;
@@ -938,12 +954,14 @@ namespace Basalt.Kernel.Tasks
             cpu->ActiveCr3 = PageTables.Pml4Physical;
             CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
 
-            if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
+            if (accountBurst && task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
             {
                 fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
                 {
                     SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                    if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
+                    if (task->ObjectGeneration == taskGen &&
+                        task->State == TaskState.Running &&
+                        CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
                     {
                         task->State = TaskState.Ready;
                     }
@@ -952,6 +970,35 @@ namespace Basalt.Kernel.Tasks
             }
 
             return (ThreadRunOutcome)outcome;
+        }
+
+        /// <summary>Re-enqueues a yielded or preempted thread onto <paramref name="cpuId"/> atomically under TaskLock only when its generation and live task state still match.</summary>
+        /// <param name="thread">Thread control block that just returned from <see cref="RunThread(ThreadControlBlock*, out uint)"/>.</param>
+        /// <param name="outcome">Completed <see cref="ThreadRunOutcome"/>.</param>
+        /// <param name="executedGeneration">Non-zero object generation captured before dispatching <paramref name="thread"/>.</param>
+        /// <param name="cpuId">Destination logical processor runqueue index.</param>
+        internal static void RequeueIfStillReady(ThreadControlBlock* thread, ThreadRunOutcome outcome, uint executedGeneration, uint cpuId)
+        {
+            if (thread == null || executedGeneration == 0u)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                TaskControlBlock* owner = thread->OwnerTaskId != 0u ? TaskManager.GetTaskById(thread->OwnerTaskId) : null;
+                if (thread->ThreadId != 0u &&
+                    TicklessPolicy.ShouldRequeueAfterDispatch(
+                        (int)outcome,
+                        (uint)thread->State,
+                        thread->ObjectGeneration,
+                        executedGeneration,
+                        TaskManager.IsTaskAliveLocked(owner)))
+                {
+                    TicklessPolicy.Enqueue(cpuId, thread->ThreadId);
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
         }
 
         /// <summary>Preempts the currently running Ring-3 thread from a Local APIC timer or reschedule ISR, preserving XSAVEOPT, FS/GS, and TrapFrame state.</summary>

@@ -446,14 +446,13 @@ namespace Basalt.Kernel.Sched
             }
             TicklessPolicy.ClearDirectHandoffHint(cpuId);
 
-            if (outcome == ThreadRunOutcome.Exited)
+            if (outcome == ThreadRunOutcome.Exited && executedGen != 0u)
             {
                 ThreadManager.FinalizeExitedThread(thread, executedGen);
             }
-            else if ((outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded) &&
-                thread->State == ThreadState.Ready)
+            else if (outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded)
             {
-                TicklessPolicy.Enqueue(cpuId, thread->ThreadId);
+                ThreadManager.RequeueIfStillReady(thread, outcome, executedGen, cpuId);
             }
 
             fixed (CpuMask* activePtr = &ActiveRunningCpuMask)

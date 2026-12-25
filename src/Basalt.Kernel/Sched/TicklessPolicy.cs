@@ -862,5 +862,85 @@ namespace Basalt.Kernel.Sched
             IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
             return false;
         }
+
+        /// <summary>Raw <c>ThreadState.Free</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const uint ThreadStateFree = 0u;
+
+        /// <summary>Raw <c>ThreadState.Ready</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const uint ThreadStateReady = 1u;
+
+        /// <summary>Raw <c>ThreadState.Running</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const uint ThreadStateRunning = 2u;
+
+        /// <summary>Raw <c>ThreadState.Frozen</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const uint ThreadStateFrozen = 3u;
+
+        /// <summary>Raw <c>ThreadRunOutcome.Yielded</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const int RunOutcomeYielded = 0;
+
+        /// <summary>Raw <c>ThreadRunOutcome.KilledOnFault</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const int RunOutcomeKilledOnFault = 1;
+
+        /// <summary>Raw <c>ThreadRunOutcome.FrozenOnFault</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const int RunOutcomeFrozenOnFault = 2;
+
+        /// <summary>Raw <c>ThreadRunOutcome.Preempted</c> numeric value mirrored for dual-target lifecycle guards.</summary>
+        internal const int RunOutcomePreempted = 3;
+
+        /// <summary>Reports whether <c>FinalizeExitedThread</c> may tear down a thread slot that just unwound from <c>Call 8 (ThreadExitMagic)</c>.</summary>
+        /// <param name="currentState">Current <c>ThreadState</c> value observed under TaskLock.</param>
+        /// <param name="currentGeneration">Current <c>ThreadControlBlock.ObjectGeneration</c> observed under TaskLock.</param>
+        /// <param name="expectedGeneration">Non-zero object generation captured when the thread actually ran.</param>
+        /// <param name="ownerTaskAlive">True when the owning task is still in Ready or Running state.</param>
+        /// <returns>True only when <paramref name="expectedGeneration"/> is non-zero, matches <paramref name="currentGeneration"/>, the thread is still in Running state awaiting exit transition, and its owning task is alive.</returns>
+        internal static bool ShouldFinalizeExitedThread(
+            uint currentState,
+            uint currentGeneration,
+            uint expectedGeneration,
+            bool ownerTaskAlive)
+        {
+            return expectedGeneration != 0u &&
+                   currentGeneration == expectedGeneration &&
+                   currentState == ThreadStateRunning &&
+                   ownerTaskAlive;
+        }
+
+        /// <summary>Reports whether a yielded or preempted thread slot may be re-enqueued after returning from <c>RunThread</c>.</summary>
+        /// <param name="runOutcome">Completed <c>ThreadRunOutcome</c> numeric value.</param>
+        /// <param name="currentState">Current <c>ThreadState</c> value observed under TaskLock.</param>
+        /// <param name="currentGeneration">Current <c>ThreadControlBlock.ObjectGeneration</c> observed under TaskLock.</param>
+        /// <param name="executedGeneration">Non-zero object generation captured before dispatching the thread.</param>
+        /// <param name="ownerTaskAlive">True when the owning task is still in Ready or Running state.</param>
+        /// <returns>True only when the outcome is Yielded or Preempted, the generation still matches, the thread is Ready, and its task is alive.</returns>
+        internal static bool ShouldRequeueAfterDispatch(
+            int runOutcome,
+            uint currentState,
+            uint currentGeneration,
+            uint executedGeneration,
+            bool ownerTaskAlive)
+        {
+            return (runOutcome == RunOutcomeYielded || runOutcome == RunOutcomePreempted) &&
+                   executedGeneration != 0u &&
+                   currentGeneration == executedGeneration &&
+                   currentState == ThreadStateReady &&
+                   ownerTaskAlive;
+        }
+
+        /// <summary>Reports whether <c>RunThread</c> may still access the thread and task pointers after <c>DispatchThread</c> returns.</summary>
+        /// <param name="currentThreadPtr">Executing core's <c>CpuLocalData.CurrentThread</c> value.</param>
+        /// <param name="currentTaskPtr">Executing core's <c>CpuLocalData.CurrentTask</c> value.</param>
+        /// <returns>True when the CPU is still attached to the task and thread, or false when <c>HandleRing3Exception</c> already detached and tore down or froze the task.</returns>
+        internal static bool ShouldTouchThreadAfterDispatch(ulong currentThreadPtr, ulong currentTaskPtr)
+        {
+            return currentThreadPtr != 0UL && currentTaskPtr != 0UL;
+        }
+
+        /// <summary>Reports whether <c>RunThread</c> should record CPU burst accounting and transition an idle task from Running back to Ready.</summary>
+        /// <param name="runOutcome">Completed <c>ThreadRunOutcome</c> numeric value.</param>
+        /// <returns>True for normal outcomes, or false for fault kill or freeze unwinds.</returns>
+        internal static bool ShouldAccountBurstAfterDispatch(int runOutcome)
+        {
+            return runOutcome != RunOutcomeKilledOnFault && runOutcome != RunOutcomeFrozenOnFault;
+        }
     }
 }

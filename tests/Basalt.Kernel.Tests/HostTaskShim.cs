@@ -799,6 +799,66 @@ namespace Basalt.Kernel.Tasks
             return allSynced;
         }
 
+        /// <summary>Completes, finalizes, and iteratively drains any overflow host close registrations owned by <paramref name="caller"/>.</summary>
+        /// <param name="caller">Supervisor task executing CapRevoke.</param>
+        /// <param name="regIndices">Initial stack worklist buffer populated under <see cref="TaskLock"/>.</param>
+        /// <param name="regCount">Initial count of entries in <paramref name="regIndices"/>.</param>
+        /// <param name="batchCapacity">Capacity of <paramref name="regIndices"/> governing overflow refill iterations.</param>
+        /// <returns>True when all completed registrations across all batches succeeded, or false if any experienced a hardware timeout.</returns>
+        internal static bool DrainCallerCloseBatch(TaskControlBlock* caller, uint* regIndices, int regCount, int batchCapacity = MaxWorklistRegs)
+        {
+            if (regCount <= 0 || regIndices == null || batchCapacity <= 0)
+            {
+                return true;
+            }
+            bool allSynced = true;
+            while (regCount > 0)
+            {
+                for (int i = 0; i < regCount; i++)
+                {
+                    if (caller != null && caller->State == TaskState.Stopping)
+                    {
+                        return allSynced;
+                    }
+                    if (!CompleteRegisteredTaskClose(regIndices[i], caller, leaveCompletedForBatch: true))
+                    {
+                        allSynced = false;
+                    }
+                }
+                if (!FinalizeCallerCloseBatch(caller, regIndices, regCount))
+                {
+                    allSynced = false;
+                }
+                if (caller == null || caller->State == TaskState.Stopping || regCount < batchCapacity)
+                {
+                    break;
+                }
+                regCount = 0;
+                fixed (TicketSpinLock* tlk = &TaskLock)
+                {
+                    SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    if (caller->State != TaskState.Stopping && _activeCloseRegCount > 0u)
+                    {
+                        uint ownerId = caller->TaskId;
+                        uint ownerGen = caller->ObjectGeneration;
+                        for (int r = 0; r < MaxCloseRegistrations && regCount < batchCapacity; r++)
+                        {
+                            CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                            if (reg->Active != 0 &&
+                                reg->Completed == 0 &&
+                                reg->OwnerTaskId == ownerId &&
+                                reg->OwnerGeneration == ownerGen)
+                            {
+                                regIndices[regCount++] = (uint)r;
+                            }
+                        }
+                    }
+                    IrqSpinLock.Release(tlk, tok);
+                }
+            }
+            return allSynced;
+        }
+
         /// <summary>Finalizes a <see cref="TaskState.Killed"/> tombstone slot back to <see cref="TaskState.Free"/> once its owner Manage handle closes.</summary>
         /// <param name="task">Task control block in <see cref="TaskState.Killed"/> state.</param>
         /// <param name="expectedGeneration">Expected object generation, or 0 to match any live generation.</param>
@@ -830,7 +890,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="regIndices">Buffer receiving allocated close registration indices.</param>
         /// <param name="regCount">Running count of queued close registrations.</param>
         /// <param name="maxRegs">Capacity of <paramref name="regIndices"/>.</param>
-        internal static void QueueManagedTaskCloseLocked(
+        /// <returns>True when the target required no registration, reused an existing registration owned by <paramref name="ownerTask"/>, or allocated a new registration, or false when the close registration table is exhausted.</returns>
+        internal static bool QueueManagedTaskCloseLocked(
             uint childId,
             uint childGen,
             TaskControlBlock* ownerTask,
@@ -841,11 +902,11 @@ namespace Basalt.Kernel.Tasks
             TaskControlBlock* child = GetTaskById(childId);
             if (child == null || child->State == TaskState.Free)
             {
-                return;
+                return true;
             }
             if (childGen != 0u && child->ObjectGeneration != childGen)
             {
-                return;
+                return true;
             }
             uint liveGen = child->ObjectGeneration;
             if (child->State == TaskState.Killed && (child->TeardownFlags & FlagTeardownInProgress) == 0u)
@@ -854,24 +915,107 @@ namespace Basalt.Kernel.Tasks
                 {
                     ReleaseKilledTombstoneLocked(child, liveGen);
                 }
-                return;
+                return true;
             }
             if (regIndices == null)
             {
-                return;
+                return false;
             }
             for (int d = 0; d < regCount; d++)
             {
                 CloseRegistration* existing = GetCloseRegistrationPtr((int)regIndices[d]);
                 if (existing->Active != 0 && existing->TargetTaskId == childId && existing->TargetGeneration == liveGen)
                 {
-                    return;
+                    return true;
                 }
+            }
+            uint expectedOwnerId = ownerTask != null ? ownerTask->TaskId : 0u;
+            uint expectedOwnerGen = ownerTask != null ? ownerTask->ObjectGeneration : 0u;
+            if (_activeCloseRegCount > 0u)
+            {
+                uint seen = 0u;
+                for (int r = 0; r < MaxCloseRegistrations && seen < _activeCloseRegCount; r++)
+                {
+                    CloseRegistration* existing = GetCloseRegistrationPtr(r);
+                    if (existing->Active == 0)
+                    {
+                        continue;
+                    }
+                    seen++;
+                    if (existing->Completed == 0 &&
+                        existing->TargetTaskId == childId &&
+                        existing->TargetGeneration == liveGen &&
+                        existing->OwnerTaskId == expectedOwnerId &&
+                        existing->OwnerGeneration == expectedOwnerGen)
+                    {
+                        if (regCount < maxRegs)
+                        {
+                            regIndices[regCount++] = (uint)r;
+                        }
+                        return true;
+                    }
+                }
+            }
+            int rIdx = AllocateCloseRegistrationLocked(childId, liveGen, ownerTask);
+            if (rIdx < 0)
+            {
+                return false;
             }
             if (regCount < maxRegs)
             {
-                int rIdx = AllocateCloseRegistrationLocked(childId, liveGen, ownerTask);
                 regIndices[regCount++] = (uint)rIdx;
+            }
+            return true;
+        }
+
+        /// <summary>Temporarily reserves dummy close registration slots in host tests to verify full-table handling deterministically.</summary>
+        /// <param name="targetTaskId">Synthetic target task identifier to pin into free slots.</param>
+        /// <param name="ownerTask">Owner task recorded on reserved slots.</param>
+        /// <param name="leaveFreeSlots">Number of free close registration slots to leave unallocated.</param>
+        /// <returns>Count of synthetic registrations reserved.</returns>
+        internal static int ReserveDummyCloseRegistrationsForHostTest(uint targetTaskId, TaskControlBlock* ownerTask, int leaveFreeSlots)
+        {
+            int reserved = 0;
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                int freeCount = 0;
+                for (int r = 0; r < MaxCloseRegistrations; r++)
+                {
+                    if (GetCloseRegistrationPtr(r)->Active == 0)
+                    {
+                        freeCount++;
+                    }
+                }
+                int toReserve = freeCount - leaveFreeSlots;
+                for (int i = 0; i < toReserve; i++)
+                {
+                    if (AllocateCloseRegistrationLocked(targetTaskId, 1u, ownerTask) >= 0)
+                    {
+                        reserved++;
+                    }
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+            return reserved;
+        }
+
+        /// <summary>Releases all synthetic host-test close registrations matching <paramref name="targetTaskId"/>.</summary>
+        /// <param name="targetTaskId">Synthetic target task identifier previously reserved.</param>
+        internal static void ReleaseDummyCloseRegistrationsForHostTest(uint targetTaskId)
+        {
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                for (int r = 0; r < MaxCloseRegistrations; r++)
+                {
+                    CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                    if (reg->Active != 0 && reg->TargetTaskId == targetTaskId)
+                    {
+                        ReleaseCloseRegistrationLocked(reg);
+                    }
+                }
+                IrqSpinLock.Release(tlk, tok);
             }
         }
 

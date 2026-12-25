@@ -2241,6 +2241,11 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.AccessDenied;
             }
+            if ((wantWrite || wantExec) &&
+                HasConflictingWxAliasLocked(vmo, startPage, pageCount, wantWrite, wantExec, targetTask->TaskId, vaddrHint, reqEnd))
+            {
+                return KernelStatus.WxViolation;
+            }
             ulong preOpEpoch = targetTask->Pml4MutationEpoch;
             for (uint p = 0; p < pageCount; p++)
             {
@@ -2421,6 +2426,12 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
+            if ((wantWrite || wantExec) &&
+                HasConflictingWxAliasLocked(vmo, startPage, pageCount, wantWrite, wantExec, skipTaskId: 0u, skipVirtStart: 0UL, skipVirtEnd: 0UL))
+            {
+                return KernelStatus.WxViolation;
+            }
+
             VmoMappingEntry* newSlot = null;
             VmoMappingBlock* newSlotBlock = null;
             if (leftEntry == null && rightEntry == null)
@@ -2498,6 +2509,116 @@ namespace Basalt.Kernel.Memory
 
             outMappedVaddr = vaddrHint;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Checks whether any existing active mapping of <paramref name="vmo"/> overlaps [<paramref name="startPage"/>, <paramref name="startPage"/> + <paramref name="pageCount"/>) with a conflicting W^X permission.</summary>
+        /// <param name="vmo">Target active VMO descriptor.</param>
+        /// <param name="startPage">Zero-based starting backing page index.</param>
+        /// <param name="pageCount">Number of contiguous backing pages requested.</param>
+        /// <param name="wantWrite">True when the requested mapping or reprotect grants write permission.</param>
+        /// <param name="wantExec">True when the requested mapping or reprotect grants execute permission.</param>
+        /// <param name="skipTaskId">Task identifier of an in-place reprotect window to exclude, or 0 for a new mapping.</param>
+        /// <param name="skipVirtStart">Inclusive virtual start of the excluded in-place reprotect window.</param>
+        /// <param name="skipVirtEnd">Exclusive virtual end of the excluded in-place reprotect window.</param>
+        /// <returns>True when any overlapping backing page already has a writable mapping while requesting execute, or an executable mapping while requesting write.</returns>
+        private static bool HasConflictingWxAliasLocked(
+            VmoObject* vmo,
+            uint startPage,
+            uint pageCount,
+            bool wantWrite,
+            bool wantExec,
+            uint skipTaskId,
+            ulong skipVirtStart,
+            ulong skipVirtEnd)
+        {
+            if (vmo->ActiveMappingCount == 0u || pageCount == 0u || (!wantWrite && !wantExec))
+            {
+                return false;
+            }
+            uint reqEndPage = startPage + pageCount;
+            VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
+            for (int i = 0; i < InlineMappingCount; i++)
+            {
+                if (EntryHasConflictingWxAliasLocked(inlineMaps + i, startPage, reqEndPage, wantWrite, wantExec, skipTaskId, skipVirtStart, skipVirtEnd))
+                {
+                    return true;
+                }
+            }
+            ulong blkPhys = vmo->MappingOverflowHeadPhys;
+            while (blkPhys != 0UL)
+            {
+                VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
+                VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
+                for (int i = 0; i < MappingsPerOverflowBlock; i++)
+                {
+                    if (EntryHasConflictingWxAliasLocked(entries + i, startPage, reqEndPage, wantWrite, wantExec, skipTaskId, skipVirtStart, skipVirtEnd))
+                    {
+                        return true;
+                    }
+                }
+                blkPhys = blk->NextBlockPhys;
+            }
+            return false;
+        }
+
+        /// <summary>Inspects one active mapping record for backing-page overlap with conflicting W^X leaf PTE permissions.</summary>
+        /// <param name="entry">Candidate mapping record on the VMO.</param>
+        /// <param name="reqStartPage">Inclusive requested starting backing page index.</param>
+        /// <param name="reqEndPage">Exclusive requested ending backing page index.</param>
+        /// <param name="wantWrite">True when requesting writable permission.</param>
+        /// <param name="wantExec">True when requesting executable permission.</param>
+        /// <param name="skipTaskId">Excluded in-place reprotect task identifier, or 0.</param>
+        /// <param name="skipVirtStart">Inclusive excluded virtual start address.</param>
+        /// <param name="skipVirtEnd">Exclusive excluded virtual end address.</param>
+        /// <returns>True when any overlapping leaf PTE conflicts with W^X.</returns>
+        private static bool EntryHasConflictingWxAliasLocked(
+            VmoMappingEntry* entry,
+            uint reqStartPage,
+            uint reqEndPage,
+            bool wantWrite,
+            bool wantExec,
+            uint skipTaskId,
+            ulong skipVirtStart,
+            ulong skipVirtEnd)
+        {
+            if (entry->Active == 0 || entry->PageCount == 0u)
+            {
+                return false;
+            }
+            uint mStart = entry->StartPage;
+            uint mEnd = mStart + entry->PageCount;
+            uint ovStart = mStart > reqStartPage ? mStart : reqStartPage;
+            uint ovEnd = mEnd < reqEndPage ? mEnd : reqEndPage;
+            if (ovStart >= ovEnd)
+            {
+                return false;
+            }
+            TaskControlBlock* mappedTask = TaskManager.GetTaskById(entry->TaskId);
+            if (mappedTask == null || mappedTask->Pml4Physical == 0UL)
+            {
+                return false;
+            }
+            for (uint p = ovStart; p < ovEnd; p++)
+            {
+                ulong existingVirt = entry->UserVirt + ((ulong)(p - mStart) * Page4K);
+                if (skipTaskId != 0u &&
+                    entry->TaskId == skipTaskId &&
+                    existingVirt >= skipVirtStart &&
+                    existingVirt < skipVirtEnd)
+                {
+                    continue;
+                }
+                if (!PageTables.TryLookupUserPte(mappedTask->Pml4Physical, existingVirt, out ulong existingPte))
+                {
+                    continue;
+                }
+                if ((wantExec && PageTables.IsLeafUserWritableData(existingPte)) ||
+                    (wantWrite && PageTables.IsLeafUserExecutable(existingPte)))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>Derives a monotonically attenuated VMO handle with a subset of source handle rights under TaskLock and VmoLock.</summary>

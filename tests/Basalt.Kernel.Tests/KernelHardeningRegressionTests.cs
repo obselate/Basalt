@@ -7,6 +7,8 @@ using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
@@ -24,6 +26,9 @@ namespace Basalt.Kernel.Tests
             TestChannelStoreTaskManageCycleRejection(resetKernelWorld);
             TestMadtOfflineCoreSentinelAndFadtReset(resetKernelWorld);
             TestAmdViFaultSourceBdfAndAutoRebootBootOption(resetKernelWorld);
+            TestThreadLifecycleAndDispatchGuards();
+            TestVmoWxDualMappingAliasRejection(resetKernelWorld);
+            TestCloseRegistrationOverflowAndFullTableSafety(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -364,6 +369,128 @@ namespace Basalt.Kernel.Tests
             }
             Assert(BootOptions.ParseAscii(ascii, text.Length, BootConfigSource.BootCfgFile, ref cfg), "ParseAscii auto_halt=2 failed");
             Assert(cfg.AutoHalt == 2, $"Expected AutoHalt == 2, got {cfg.AutoHalt}");
+        }
+
+        /// <summary>Verifies Ring-0 thread finalization, generation-checked requeue, and post-fault RunThread detach guards.</summary>
+        private static void TestThreadLifecycleAndDispatchGuards()
+        {
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateRunning, 5u, 0u, ownerTaskAlive: true), "Wildcard generation 0 must never finalize a running thread");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateFrozen, 5u, 0u, ownerTaskAlive: true), "Wildcard generation 0 must never finalize a frozen thread");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateFrozen, 5u, 5u, ownerTaskAlive: true), "Matching generation must never finalize a frozen thread");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateFree, 5u, 5u, ownerTaskAlive: true), "Free thread slot must not finalize");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateReady, 5u, 5u, ownerTaskAlive: true), "Ready thread slot must not finalize");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(4u, 5u, 5u, ownerTaskAlive: true), "Already exited thread slot must not double-finalize");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateRunning, 6u, 5u, ownerTaskAlive: true), "Stale generation must not finalize a recycled thread slot");
+            Assert(!TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateRunning, 5u, 5u, ownerTaskAlive: false), "Frozen or stopping owner task must not finalize exiting thread");
+            Assert(TicklessPolicy.ShouldFinalizeExitedThread(TicklessPolicy.ThreadStateRunning, 5u, 5u, ownerTaskAlive: true), "Matching non-zero generation on Call 8 exiting thread must finalize");
+
+            Assert(!TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomeYielded, TicklessPolicy.ThreadStateReady, 6u, 5u, ownerTaskAlive: true), "Recycled thread slot generation mismatch must not requeue");
+            Assert(!TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomePreempted, TicklessPolicy.ThreadStateReady, 5u, 0u, ownerTaskAlive: true), "Zero executed generation must not requeue");
+            Assert(!TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomePreempted, TicklessPolicy.ThreadStateReady, 5u, 5u, ownerTaskAlive: false), "Dead or frozen owner task must not requeue");
+            Assert(!TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomeKilledOnFault, TicklessPolicy.ThreadStateReady, 5u, 5u, ownerTaskAlive: true), "KilledOnFault outcome must not requeue");
+            Assert(TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomeYielded, TicklessPolicy.ThreadStateReady, 5u, 5u, ownerTaskAlive: true), "Matching Yielded Ready thread on live task must requeue");
+            Assert(TicklessPolicy.ShouldRequeueAfterDispatch(TicklessPolicy.RunOutcomePreempted, TicklessPolicy.ThreadStateReady, 5u, 5u, ownerTaskAlive: true), "Matching Preempted Ready thread on live task must requeue");
+
+            Assert(!TicklessPolicy.ShouldTouchThreadAfterDispatch(0UL, 0x1000UL), "Detached CurrentThread==0 after HandleRing3Exception must skip post-dispatch writes");
+            Assert(!TicklessPolicy.ShouldTouchThreadAfterDispatch(0x1000UL, 0UL), "Detached CurrentTask==0 after HandleRing3Exception must skip post-dispatch writes");
+            Assert(TicklessPolicy.ShouldTouchThreadAfterDispatch(0x1000UL, 0x2000UL), "Attached CPU pointers must allow normal post-dispatch cleanup");
+            Assert(!TicklessPolicy.ShouldAccountBurstAfterDispatch(TicklessPolicy.RunOutcomeKilledOnFault), "KilledOnFault must skip burst accounting");
+            Assert(!TicklessPolicy.ShouldAccountBurstAfterDispatch(TicklessPolicy.RunOutcomeFrozenOnFault), "FrozenOnFault must skip burst accounting");
+            Assert(TicklessPolicy.ShouldAccountBurstAfterDispatch(TicklessPolicy.RunOutcomeYielded), "Yielded must allow burst accounting");
+        }
+
+        /// <summary>Verifies VmoMap and MapProt.Replace reject same-task and cross-task concurrent RW and RX aliases of overlapping backing pages while allowing disjoint pages and in-place RW-to-RX transitions.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestVmoWxDualMappingAliasRejection(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "CreateHostTask failed");
+
+            const ulong Va0 = 0x0000_0080_0400_0000UL;
+            const ulong Va1 = 0x0000_0080_0410_0000UL;
+            const ulong Va2 = 0x0000_0080_0420_0000UL;
+
+            Assert(VmoStore.Create(taskA, 2UL * PageTables.Page4K, 0UL, out ulong vmo) == KernelStatus.Ok, "VmoCreate 2 pages failed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Page 0 RW map failed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va1, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.WxViolation, "Same-task RW+RX alias on page 0 must fail WxViolation");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va1, PageTables.Page4K, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Disjoint page 1 RX alongside page 0 RW must succeed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va2, PageTables.Page4K, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.WxViolation, "Same-task RX+RW alias on page 1 must fail WxViolation");
+
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va2, 0UL, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Page 0 RO alias alongside RW must succeed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va2, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute | MapProt.Replace, out _) == KernelStatus.WxViolation, "Replace upgrading RO alias to RX while RW alias exists must fail WxViolation");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va2, 0UL, PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "Unmap RO alias failed");
+
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute | MapProt.Replace, out _) == KernelStatus.Ok, "Sole in-place RW->RX Replace on page 0 must succeed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write | MapProt.Replace, out _) == KernelStatus.Ok, "Sole in-place RX->RW Replace on page 0 must succeed");
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0UL, out ulong ringVmo) == KernelStatus.Ok, "Ring VMO create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "Cross-task channel failed");
+            Assert(VmoStore.Grant(taskA, vmo, RightsMask.Read | RightsMask.Execute | RightsMask.Map | RightsMask.Transfer, out ulong rxGrant) == KernelStatus.Ok, "Grant RX VMO failed");
+            Assert(ChannelStore.TransferHandle(taskA, epA, rxGrant, 10UL, out _) == KernelStatus.Ok, "Transfer RX VMO failed");
+            Assert(ChannelStore.TransferHandle(taskB, epB, 0UL, 11UL, out ulong recvRx) == KernelStatus.Ok && recvRx != 0UL, "Recv RX VMO failed");
+
+            Assert(VmoStore.Map(taskB, 0UL, recvRx, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.WxViolation, "Cross-task RX alias against taskA RW mapping must fail WxViolation");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va0, 0UL, PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "Unmap taskA RW page 0 failed");
+            Assert(VmoStore.Map(taskB, 0UL, recvRx, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Cross-task RX map after RW unmap must succeed");
+            Assert(VmoStore.Map(taskA, 0UL, vmo, Va0, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.WxViolation, "Re-mapping RW in taskA while taskB holds RX mapping must fail WxViolation");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after W^X dual-mapping alias test");
+        }
+
+        /// <summary>Verifies CapRevoke preserves Task Manage handles when close registrations are full and drains overflow batches completely.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestCloseRegistrationOverflowAndFullTableSafety(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* parent = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(parent != null, "Create parent failed");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(parent, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong childHandle, out _) == KernelStatus.Ok, "TaskCreate child failed");
+            int reserved = TaskManager.ReserveDummyCloseRegistrationsForHostTest(9999u, parent, leaveFreeSlots: 0);
+            Assert(reserved > 0, "Expected dummy close registrations reserved");
+
+            KernelStatus fullSt = SyscallContractCore.DispatchDualTargetCall(parent, 3UL, childHandle, 0UL, 0UL, 0UL, 0UL, 0UL, 2UL, out _, out _);
+            Assert(fullSt == KernelStatus.OutOfMemory, $"CapRevoke(Task) with exhausted close registrations must return OutOfMemory, got {fullSt}");
+            Assert(TaskManager.TryResolveHandle(parent, childHandle, ObjectKind.Task, out _), "Failed CapRevoke(Task) must preserve parent Manage handle so child is never orphaned");
+
+            TaskManager.ReleaseDummyCloseRegistrationsForHostTest(9999u);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after full close-registration rejection");
+            Assert(SyscallContractCore.DispatchDualTargetCall(parent, 3UL, childHandle, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out _, out _) == KernelStatus.Ok, "CapRevoke(Task) must succeed once slots free");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after delayed child revoke");
+
+            const int ChildCount = 12;
+            const int SmallBatch = 4;
+            ulong* childHandles = stackalloc ulong[ChildCount];
+            for (int i = 0; i < ChildCount; i++)
+            {
+                Assert(SyscallContractCore.DispatchDualTargetCall(parent, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)(10 + i), out childHandles[i], out _) == KernelStatus.Ok, "TaskCreate overflow child failed");
+            }
+
+            uint* batchBuf = stackalloc uint[SmallBatch];
+            int batchCount = 0;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                for (int i = 0; i < ChildCount; i++)
+                {
+                    uint slotIdx = HandleCodec.GetSlotIndex(childHandles[i]);
+                    Assert(TaskManager.InvalidateHandleSlotLocked(parent, slotIdx, parent, batchBuf, ref batchCount, SmallBatch), "InvalidateHandleSlotLocked failed");
+                }
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(batchCount == SmallBatch, $"Expected saturated initial batch of {SmallBatch}, got {batchCount}");
+            Assert(TaskManager.DrainCallerCloseBatch(parent, batchBuf, batchCount, SmallBatch), "DrainCallerCloseBatch overflow drain failed");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after overflow close-registration drain (all 12 children must be reclaimed)");
+
+            TaskManager.DestroyHostTask(parent);
+            Assert(KernelAudit.VerifyAll().Passed, "Final audit failed after close-registration test");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

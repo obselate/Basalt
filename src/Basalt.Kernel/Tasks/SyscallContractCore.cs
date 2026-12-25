@@ -137,14 +137,30 @@ namespace Basalt.Kernel.Tasks
                                 status = KernelStatus.InvalidArgument;
                                 break;
                             }
-                            TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                            TaskManager.QueueManagedTaskCloseLocked(
+                            if (targetTask->State == TaskState.Killed &&
+                                (targetTask->TeardownFlags & TaskManager.FlagTeardownInProgress) == 0u)
+                            {
+                                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                                if (!TaskManager.HasLiveManageHandleLocked(targetTask->TaskId, expectedGen) &&
+                                    !TaskManager.HasUncompletedCloseRegistrationLocked(targetTask->TaskId, expectedGen))
+                                {
+                                    TaskManager.ReleaseKilledTombstoneLocked(targetTask, expectedGen);
+                                }
+                                status = KernelStatus.Ok;
+                                break;
+                            }
+                            if (!TaskManager.QueueManagedTaskCloseLocked(
                                 targetTask->TaskId,
                                 expectedGen,
                                 caller,
                                 closeRegIndices,
                                 ref closeRegCount,
-                                TaskManager.MaxWorklistRegs);
+                                TaskManager.MaxWorklistRegs))
+                            {
+                                status = KernelStatus.OutOfMemory;
+                                break;
+                            }
+                            TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                             status = KernelStatus.Ok;
                             break;
 
@@ -163,15 +179,7 @@ namespace Basalt.Kernel.Tasks
             }
             ShardedLockTable.ReleaseSubtreeRevokeBarrier();
 
-            for (int i = 0; i < closeRegCount; i++)
-            {
-                if (caller->State == TaskState.Stopping)
-                {
-                    break;
-                }
-                TaskManager.CompleteRegisteredTaskClose(closeRegIndices[i], caller, leaveCompletedForBatch: true);
-            }
-            bool tasksSynced = TaskManager.FinalizeCallerCloseBatch(caller, closeRegIndices, closeRegCount);
+            bool tasksSynced = TaskManager.DrainCallerCloseBatch(caller, closeRegIndices, closeRegCount);
             if (!tasksSynced && status == KernelStatus.Ok)
             {
                 status = KernelStatus.HardwareError;
