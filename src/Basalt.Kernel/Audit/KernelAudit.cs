@@ -135,24 +135,18 @@ namespace Basalt.Kernel.Audit
             int usedWords,
             ref ulong violations)
         {
-            if (phys == 0 || (phys & (PhysicalAllocator.Page4K - 1)) != 0)
+            if (!PhysicalAllocator.TryPhysToCompactBit(phys, out ulong bitIdx))
             {
                 violations++;
                 return;
             }
-            ulong frame = phys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
-            {
-                violations++;
-                return;
-            }
-            int wordIdx = (int)(frame >> 6);
+            int wordIdx = (int)(bitIdx >> 6);
             if (wordIdx >= usedWords)
             {
                 violations++;
                 return;
             }
-            ulong bit = 1UL << (int)(frame & 63UL);
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
             if ((freeWords[wordIdx] & bit) != 0 || (seenWords[wordIdx] & bit) != 0)
             {
                 violations++;
@@ -432,16 +426,16 @@ namespace Basalt.Kernel.Audit
                 report.HandleIntegrityViolations += ChannelStore.AuditEndpointsLocked();
 
                 ulong walkedIommu = 0;
-                for (uint f = 0; f < IommuDomainStore.PermanentHwFrameCount; f++)
-                {
-                    MarkUniqueOwnedFrame(
-                        IommuDomainStore.GetPermanentHwFramePhys(f),
-                        seenWords,
-                        freeWords,
-                        usedWords,
-                        ref report.HandleIntegrityViolations);
-                    walkedIommu++;
-                }
+                walkedIommu += IommuDomainStore.WalkPermanentUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
+                walkedIommu += IommuDomainStore.WalkBindingBlockUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
                 walkedIommu += IommuDomainStore.WalkQuarantinedUniqueFrames(
                     seenWords,
                     freeWords,

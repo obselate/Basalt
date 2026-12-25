@@ -15,6 +15,15 @@ namespace Basalt.Kernel.Uefi
         /// <summary>UEFI non-volatile boot-service and runtime variable attributes.</summary>
         private const uint EfiVarAttrNvBsRt = 0x00000007u;
 
+        /// <summary>UEFI memory type used for temporary pool allocations prior to ExitBootServices.</summary>
+        private const uint EfiLoaderData = 2u;
+
+        /// <summary>UEFI status code indicating a variable buffer was too small.</summary>
+        private const ulong EfiBufferTooSmall = 0x8000000000000005UL;
+
+        /// <summary>UEFI status code indicating a requested variable does not exist.</summary>
+        private const ulong EfiNotFound = 0x800000000000000EUL;
+
         /// <summary>Magic signature validating an 80-byte installer NVRAM.REQ payload ("BASALTNV").</summary>
         private const ulong NvramReqMagic = 0x564E_544C_4153_4142UL;
 
@@ -230,18 +239,11 @@ namespace Basalt.Kernel.Uefi
             byte* reqBuf = stackalloc byte[80];
             nuint reqLen = 80;
             ulong readSt = reqFile->Read(reqFile, &reqLen, reqBuf);
-            if (reqFile->Delete != null)
-            {
-                reqFile->Delete(reqFile);
-            }
-            else
-            {
-                reqFile->Close(reqFile);
-            }
-            rootDir->Close(rootDir);
+            reqFile->Close(reqFile);
 
             if (readSt != 0 || reqLen < 80 || *(ulong*)reqBuf != NvramReqMagic)
             {
+                rootDir->Close(rootDir);
                 return;
             }
 
@@ -253,6 +255,7 @@ namespace Basalt.Kernel.Uefi
             byte* pathAscii = reqBuf + 0x30;
             if (partNum == 0 || sizeLbas == 0)
             {
+                rootDir->Close(rootDir);
                 return;
             }
             if (bootNum == 0)
@@ -346,39 +349,84 @@ namespace Basalt.Kernel.Uefi
             EfiGuid globalGuid = EfiGuids.GlobalVariable;
             if (rt->SetVariable(bootVarName, &globalGuid, EfiVarAttrNvBsRt, (nuint)totalOptBytes, optBuf) != 0)
             {
+                rootDir->Close(rootDir);
                 return;
             }
 
-            ushort* curOrder = stackalloc ushort[64];
-            uint ordAttr = 0;
-            nuint ordBytes = 128;
-            int ordCount = 0;
+            EfiBootServices* bs = systemTable->BootServices;
             fixed (char* ordName = "BootOrder")
             {
-                if (rt->GetVariable(ordName, &globalGuid, &ordAttr, &ordBytes, curOrder) == 0 && (ordBytes & 1u) == 0)
+                uint ordAttr = 0;
+                nuint ordBytes = 0;
+                ulong probeSt = rt->GetVariable(ordName, &globalGuid, &ordAttr, &ordBytes, null);
+                if (probeSt == EfiNotFound)
                 {
-                    ordCount = (int)(ordBytes / 2u);
-                    if (ordCount > 62)
+                    ushort singleEntry = (ushort)bootNum;
+                    if (rt->SetVariable(ordName, &globalGuid, EfiVarAttrNvBsRt, 2, &singleEntry) == 0)
                     {
-                        ordCount = 62;
+                        NvramBootRegistered = 1;
                     }
                 }
-
-                ushort* newOrder = stackalloc ushort[64];
-                int newCount = 0;
-                newOrder[newCount++] = (ushort)bootNum;
-                for (int i = 0; i < ordCount; i++)
+                else if (probeSt == EfiBufferTooSmall && ordBytes > 0 && (ordBytes & 1u) == 0 && bs->AllocatePool != null && bs->FreePool != null)
                 {
-                    if (curOrder[i] != (ushort)bootNum)
+                    void* curPool = null;
+                    void* newPool = null;
+                    nuint newCapBytes = ordBytes + 2;
+                    if (newCapBytes > ordBytes &&
+                        bs->AllocatePool(EfiLoaderData, ordBytes, &curPool) == 0 && curPool != null &&
+                        bs->AllocatePool(EfiLoaderData, newCapBytes, &newPool) == 0 && newPool != null)
                     {
-                        newOrder[newCount++] = curOrder[i];
+                        nuint actualBytes = ordBytes;
+                        if (rt->GetVariable(ordName, &globalGuid, &ordAttr, &actualBytes, curPool) == 0 && (actualBytes & 1u) == 0)
+                        {
+                            ushort* curOrder = (ushort*)curPool;
+                            ushort* newOrder = (ushort*)newPool;
+                            nuint ordCount = actualBytes / 2u;
+                            nuint newCount = 0;
+                            newOrder[newCount++] = (ushort)bootNum;
+                            for (nuint i = 0; i < ordCount; i++)
+                            {
+                                if (curOrder[i] != (ushort)bootNum)
+                                {
+                                    newOrder[newCount++] = curOrder[i];
+                                }
+                            }
+                            if (rt->SetVariable(ordName, &globalGuid, EfiVarAttrNvBsRt, newCount * 2u, newOrder) == 0)
+                            {
+                                NvramBootRegistered = 1;
+                            }
+                        }
                     }
-                }
-                if (rt->SetVariable(ordName, &globalGuid, EfiVarAttrNvBsRt, (nuint)(newCount * 2), newOrder) == 0)
-                {
-                    NvramBootRegistered = 1;
+                    if (curPool != null)
+                    {
+                        bs->FreePool(curPool);
+                    }
+                    if (newPool != null)
+                    {
+                        bs->FreePool(newPool);
+                    }
                 }
             }
+
+            if (NvramBootRegistered != 0)
+            {
+                EfiFileProtocol* delFile = null;
+                fixed (char* reqPath = "\\EFI\\BASALT\\NVRAM.REQ")
+                {
+                    if (rootDir->Open(rootDir, &delFile, reqPath, EfiFileModeReadWrite, 0) == 0 && delFile != null)
+                    {
+                        if (delFile->Delete != null)
+                        {
+                            delFile->Delete(delFile);
+                        }
+                        else
+                        {
+                            delFile->Close(delFile);
+                        }
+                    }
+                }
+            }
+            rootDir->Close(rootDir);
         }
 
         /// <summary>Converts a 4-bit nibble into an uppercase hexadecimal UTF-16 character.</summary>

@@ -225,6 +225,28 @@ namespace Basalt.Kernel.Arch
             Split2MAndSet4K(Pml4Physical, HigherHalfBase + pagePhys, pagePhys, attrs);
         }
 
+        /// <summary>Unmaps a single 4 KB kernel higher-half page to serve as an unmapped stack guard page.</summary>
+        /// <param name="physAddr">4 KB-aligned physical address backing the higher-half guard slot.</param>
+        internal static void UnmapKernelGuardPage4K(ulong physAddr)
+        {
+            ulong pagePhys = physAddr & ~0xFFFUL;
+            ulong virt = HigherHalfBase + pagePhys;
+            ulong normalAttrs = AttrNormalWb | PteShInner | PteAf | PtePxn | PteUxn;
+            Split2MAndSet4K(Pml4Physical, virt, pagePhys, normalAttrs);
+
+            int l0Idx = (int)((virt >> 39) & 0x1FFUL);
+            int l1Idx = (int)((virt >> 30) & 0x1FFUL);
+            int l2Idx = (int)((virt >> 21) & 0x1FFUL);
+            int l3Idx = (int)((virt >> 12) & 0x1FFUL);
+
+            ulong* l0 = TableVirt(Pml4Physical);
+            ulong* l1 = TableVirt(l0[l0Idx] & AddrMask);
+            ulong* l2 = TableVirt(l1[l1Idx] & AddrMask);
+            ulong* l3 = TableVirt(l2[l2Idx] & AddrMask);
+            l3[l3Idx] = 0UL;
+            CpuNative.Invlpg(virt);
+        }
+
         /// <summary>Maps a 2 MB hardware MMIO region as Device-nGnRnE kernel RW+PXN+UXN inside the higher-half direct map.</summary>
         /// <param name="physAddr2M">2 MB-aligned physical base address.</param>
         internal static void MapKernelMmio2M(ulong physAddr2M)

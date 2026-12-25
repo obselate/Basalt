@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Audit
 {
@@ -99,12 +100,17 @@ namespace Basalt.Kernel.Audit
         /// <summary>Fixed 4 KB flight recorder storage in static kernel BSS (zero frame allocations).</summary>
         private static FlightRecorderPage _page;
 
+        /// <summary>Strict leaf FIFO ticket spinlock serializing flight recorder ring and summary mutations.</summary>
+        private static TicketSpinLock _lock;
+
         /// <summary>Resets the 4 KB flight recorder page for a fresh boot and initializes its BFLT0001 header.</summary>
         /// <param name="archMachine">COFF PE machine code (0x8664 or 0xAA64).</param>
         internal static void Reset(ushort archMachine)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
                 byte* raw = (byte*)p;
                 for (int i = 0; i < 4096; i++)
                 {
@@ -113,6 +119,7 @@ namespace Basalt.Kernel.Audit
                 p->Magic = FlightRecorderPage.ExpectedMagic;
                 p->ArchMachine = archMachine;
                 p->OnlineCpus = 1u;
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
             }
         }
 
@@ -137,8 +144,10 @@ namespace Basalt.Kernel.Audit
             byte iommuUnits,
             ushort pcieDevices)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
                 if (p->Magic != FlightRecorderPage.ExpectedMagic)
                 {
                     p->Magic = FlightRecorderPage.ExpectedMagic;
@@ -156,6 +165,7 @@ namespace Basalt.Kernel.Audit
                 p->IommuBackend = iommuBackend;
                 p->IommuUnits = iommuUnits;
                 p->PcieDeviceCount = pcieDevices;
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
             }
         }
 
@@ -167,24 +177,12 @@ namespace Basalt.Kernel.Audit
         /// <param name="value1">Secondary 64-bit diagnostic word.</param>
         internal static void Record(ulong cycleStamp, uint stageTag, uint gateTag, ulong value0, ulong value1)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
-                if (p->Magic != FlightRecorderPage.ExpectedMagic)
-                {
-                    p->Magic = FlightRecorderPage.ExpectedMagic;
-                }
-                uint seq = p->RecordWriteSeq;
-                uint slot = seq & 63u;
-                FlightRecorderEntry* entries = (FlightRecorderEntry*)p->RingBytes;
-                entries[slot].CycleStamp = cycleStamp;
-                entries[slot].StageTag = stageTag;
-                entries[slot].GateTag = gateTag;
-                entries[slot].Value0 = value0;
-                entries[slot].Value1 = value1;
-                p->RecordWriteSeq = seq + 1u;
-                p->LastStageCode = stageTag;
-                p->LastStatusWord = value0;
-                p->LastDetailWord = value1;
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
+                RecordLocked(p, cycleStamp, stageTag, gateTag, value0, value1);
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
             }
         }
 
@@ -196,11 +194,41 @@ namespace Basalt.Kernel.Audit
         /// <param name="faultRip">Faulting instruction pointer.</param>
         internal static void RecordFault(ulong cycleStamp, uint stageTag, ulong statusWord, ulong detailWord, ulong faultRip)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
                 p->FaultRip = faultRip;
+                RecordLocked(p, cycleStamp, stageTag, PackTag4('F', 'A', 'U', 'L'), statusWord, detailWord);
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
             }
-            Record(cycleStamp, stageTag, PackTag4('F', 'A', 'U', 'L'), statusWord, detailWord);
+        }
+
+        /// <summary>Appends one entry while <see cref="_lock"/> is held.</summary>
+        /// <param name="p">Flight recorder page pointer.</param>
+        /// <param name="cycleStamp">Monotonic cycle counter timestamp.</param>
+        /// <param name="stageTag">4-byte ASCII stage identifier tag.</param>
+        /// <param name="gateTag">4-byte ASCII gate identifier tag.</param>
+        /// <param name="value0">Primary 64-bit diagnostic word.</param>
+        /// <param name="value1">Secondary 64-bit diagnostic word.</param>
+        private static void RecordLocked(FlightRecorderPage* p, ulong cycleStamp, uint stageTag, uint gateTag, ulong value0, ulong value1)
+        {
+            if (p->Magic != FlightRecorderPage.ExpectedMagic)
+            {
+                p->Magic = FlightRecorderPage.ExpectedMagic;
+            }
+            uint seq = p->RecordWriteSeq;
+            uint slot = seq & 63u;
+            FlightRecorderEntry* entries = (FlightRecorderEntry*)p->RingBytes;
+            entries[slot].CycleStamp = cycleStamp;
+            entries[slot].StageTag = stageTag;
+            entries[slot].GateTag = gateTag;
+            entries[slot].Value0 = value0;
+            entries[slot].Value1 = value1;
+            p->RecordWriteSeq = seq + 1u;
+            p->LastStageCode = stageTag;
+            p->LastStatusWord = value0;
+            p->LastDetailWord = value1;
         }
 
         /// <summary>Packs four uppercase ASCII bytes into a little-endian 32-bit identifier tag.</summary>
@@ -223,39 +251,53 @@ namespace Basalt.Kernel.Audit
         /// <returns>Pointer to the finalized 4,096-byte <see cref="FlightRecorderPage"/>.</returns>
         internal static byte* FinalizeSnapshot(string stageLabel, ulong codeWord)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
-                byte* raw = (byte*)p;
-                for (int i = 0; i < FlightRecorderPage.SummaryByteCapacity; i++)
-                {
-                    p->SummaryAscii[i] = 0;
-                }
-
-                uint ringCrc = ComputeCrc32(raw + FlightRecorderPage.RingByteOffset, 2048);
-                int pos = 0;
-                int qrLen = FormatQrPayloadInto(p->SummaryAscii, FlightRecorderPage.SummaryByteCapacity, p, stageLabel, codeWord, ringCrc);
-                pos = qrLen;
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, "\r\nCPUS=");
-                AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->OnlineCpus);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " HZ=");
-                AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->CycleHz);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " IOMMU=");
-                AppendIommuName(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->IommuBackend);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " PCI=");
-                AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->PcieDeviceCount);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " SEQ=");
-                AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->RecordWriteSeq);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " SLOT=");
-                AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->BootSlot);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " FLAGS=0x");
-                AppendHex32(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->PlatformFlags);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " RIP=0x");
-                AppendHex64(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->FaultRip);
-                AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, "\r\n");
-
-                p->PayloadCrc32 = ComputeCrc32(raw + FlightRecorderPage.RingByteOffset, 4096 - FlightRecorderPage.RingByteOffset);
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
+                byte* raw = FinalizeSnapshotLocked(p, stageLabel, codeWord);
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
                 return raw;
             }
+        }
+
+        /// <summary>Finalizes the ASCII summary and CRC-32 while <see cref="_lock"/> is held.</summary>
+        /// <param name="p">Flight recorder page pointer.</param>
+        /// <param name="stageLabel">Short uppercase ASCII stage label for the QR diagnostic token.</param>
+        /// <param name="codeWord">Primary status word encoded into the QR diagnostic token.</param>
+        /// <returns>Pointer to the finalized 4,096-byte <see cref="FlightRecorderPage"/>.</returns>
+        private static byte* FinalizeSnapshotLocked(FlightRecorderPage* p, string stageLabel, ulong codeWord)
+        {
+            byte* raw = (byte*)p;
+            for (int i = 0; i < FlightRecorderPage.SummaryByteCapacity; i++)
+            {
+                p->SummaryAscii[i] = 0;
+            }
+
+            uint ringCrc = ComputeCrc32(raw + FlightRecorderPage.RingByteOffset, 2048);
+            int pos = 0;
+            int qrLen = FormatQrPayloadInto(p->SummaryAscii, FlightRecorderPage.SummaryByteCapacity, p, stageLabel, codeWord, ringCrc);
+            pos = qrLen;
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, "\r\nCPUS=");
+            AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->OnlineCpus);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " HZ=");
+            AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->CycleHz);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " IOMMU=");
+            AppendIommuName(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->IommuBackend);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " PCI=");
+            AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->PcieDeviceCount);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " SEQ=");
+            AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->RecordWriteSeq);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " SLOT=");
+            AppendDec(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->BootSlot);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " FLAGS=0x");
+            AppendHex32(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->PlatformFlags);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, " RIP=0x");
+            AppendHex64(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, p->FaultRip);
+            AppendAscii(p->SummaryAscii, ref pos, FlightRecorderPage.SummaryByteCapacity, "\r\n");
+
+            p->PayloadCrc32 = ComputeCrc32(raw + FlightRecorderPage.RingByteOffset, 4096 - FlightRecorderPage.RingByteOffset);
+            return raw;
         }
 
         /// <summary>Builds a compact ASCII diagnostic QR token (at most 78 bytes) in BASALT1|arch|stage|code|iommu|crc format.</summary>
@@ -266,12 +308,16 @@ namespace Basalt.Kernel.Audit
         /// <returns>Exact byte length written to <paramref name="dst"/> (0..78).</returns>
         internal static int BuildQrPayload(byte* dst, int dstCap, string stageLabel, ulong codeWord)
         {
+            fixed (TicketSpinLock* lk = &_lock)
             fixed (FlightRecorderPage* p = &_page)
             {
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
                 byte* raw = (byte*)p;
                 uint ringCrc = ComputeCrc32(raw + FlightRecorderPage.RingByteOffset, 2048);
                 int cap = dstCap < 78 ? dstCap : 78;
-                return FormatQrPayloadInto(dst, cap, p, stageLabel, codeWord, ringCrc);
+                int len = FormatQrPayloadInto(dst, cap, p, stageLabel, codeWord, ringCrc);
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
+                return len;
             }
         }
 
@@ -311,20 +357,37 @@ namespace Basalt.Kernel.Audit
             return ~crc;
         }
 
-        /// <summary>Copies a finalized 4,096-byte flight recorder snapshot into <paramref name="dst4K"/>.</summary>
+        /// <summary>Copies a finalized 4,096-byte flight recorder snapshot into <paramref name="dst4K"/> atomically under <see cref="_lock"/>.</summary>
         /// <param name="dst4K">Destination 4,096-byte buffer.</param>
         /// <param name="stageLabel">Stage label embedded into the QR token.</param>
         /// <param name="codeWord">Primary status word embedded into the QR token.</param>
         internal static void CopyFinalizedPage(byte* dst4K, string stageLabel, ulong codeWord)
         {
+            _ = CopyFinalizedSnapshot(dst4K, stageLabel, codeWord);
+        }
+
+        /// <summary>Finalizes and copies a tear-free 4,096-byte flight recorder snapshot into <paramref name="dst4K"/> under <see cref="_lock"/>.</summary>
+        /// <param name="dst4K">Destination 4,096-byte buffer.</param>
+        /// <param name="stageLabel">Stage label embedded into the QR token.</param>
+        /// <param name="codeWord">Primary status word embedded into the QR token.</param>
+        /// <returns>True when <paramref name="dst4K"/> was non-null and populated with a CRC-valid snapshot.</returns>
+        internal static bool CopyFinalizedSnapshot(byte* dst4K, string stageLabel, ulong codeWord)
+        {
             if (dst4K == null)
             {
-                return;
+                return false;
             }
-            byte* src = FinalizeSnapshot(stageLabel, codeWord);
-            for (int i = 0; i < 4096; i++)
+            fixed (TicketSpinLock* lk = &_lock)
+            fixed (FlightRecorderPage* p = &_page)
             {
-                dst4K[i] = src[i];
+                ulong savedFlags = IrqSpinLock.AcquireLeaf(lk);
+                byte* src = FinalizeSnapshotLocked(p, stageLabel, codeWord);
+                for (int i = 0; i < 4096; i++)
+                {
+                    dst4K[i] = src[i];
+                }
+                IrqSpinLock.ReleaseLeaf(lk, savedFlags);
+                return true;
             }
         }
 

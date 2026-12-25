@@ -131,7 +131,8 @@ namespace Basalt.Kernel.Uefi
             ulong magic = ReadU64Le(buf + 0x00);
             uint version = ReadU32Le(buf + 0x08);
             uint stateRaw = ReadU32Le(buf + 0x0C);
-            if (magic != ExpectedMagic || version != ExpectedVersion || stateRaw > (uint)BootSlotLifecycleState.Promoting)
+            uint reservedFlags = ReadU32Le(buf + 0x1C);
+            if (magic != ExpectedMagic || version != ExpectedVersion || stateRaw > (uint)BootSlotLifecycleState.Promoting || reservedFlags != 0u)
             {
                 return false;
             }
@@ -140,7 +141,7 @@ namespace Basalt.Kernel.Uefi
             record.State = (BootSlotLifecycleState)stateRaw;
             record.Sequence = ReadU64Le(buf + 0x10);
             record.AttemptsRemaining = ReadU32Le(buf + 0x18);
-            record.ReservedFlags = ReadU32Le(buf + 0x1C);
+            record.ReservedFlags = reservedFlags;
             record.PendingOtaStampSec = ReadU64Le(buf + 0x20);
             record.ConfirmedOtaStampSec = ReadU64Le(buf + 0x28);
             record.Crc32 = storedCrc;

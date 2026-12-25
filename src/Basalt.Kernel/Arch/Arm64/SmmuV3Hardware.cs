@@ -104,6 +104,9 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>SMMUv3 register offset for IDR0.</summary>
         private const ulong RegIdr0 = 0x0000UL;
 
+        /// <summary>SMMUv3 register offset for IDR1.</summary>
+        private const ulong RegIdr1 = 0x0004UL;
+
         /// <summary>SMMUv3 register offset for IDR5.</summary>
         private const ulong RegIdr5 = 0x0014UL;
 
@@ -118,6 +121,9 @@ namespace Basalt.Kernel.Arch.Arm64
 
         /// <summary>SMMUv3 register offset for CR2.</summary>
         private const ulong RegCr2 = 0x002CUL;
+
+        /// <summary>SMMUv3 register offset for GBPA (Global Bypass Attribute).</summary>
+        private const ulong RegGbpa = 0x0044UL;
 
         /// <summary>SMMUv3 register offset for IRQ_CTRL.</summary>
         private const ulong RegIrqCtrl = 0x0050UL;
@@ -157,6 +163,9 @@ namespace Basalt.Kernel.Arch.Arm64
 
         /// <summary>Cumulative count of hardware SMMUv3 translation faults captured across all units.</summary>
         internal static ulong TotalHardwareFaults;
+
+        /// <summary>Cumulative count of SMMUv3 faults dropped because the pending ISR-to-scheduler ring was full.</summary>
+        internal static ulong DroppedHardwareFaults;
 
         /// <summary>Number of active SMMUv3 hardware units initialized.</summary>
         internal static uint ActiveUnitCount;
@@ -206,6 +215,7 @@ namespace Basalt.Kernel.Arch.Arm64
         {
             IommuDomainStore.ResetAllForTests();
             TotalHardwareFaults = 0UL;
+            DroppedHardwareFaults = 0UL;
             ActiveUnitCount = 0u;
             PrimaryEventGsiv = 0u;
             _pendingHead = 0u;
@@ -314,10 +324,22 @@ namespace Basalt.Kernel.Arch.Arm64
                 KernelPlatform.FlushTlbGlobal();
 
                 uint idr0 = KernelPlatform.ReadMmioU32(acpiUnit->BasePhys + RegIdr0);
-                if ((idr0 & (1u << 1)) == 0u)
+                uint stLevel = (idr0 >> 27) & 0x3u;
+                bool hasS1P = (idr0 & (1u << 1)) != 0u;
+                bool hasAArch64Ttf = (idr0 & (1u << 3)) != 0u;
+                if (!hasS1P || !hasAArch64Ttf || stLevel != 1u)
                 {
                     continue;
                 }
+                uint idr1 = KernelPlatform.ReadMmioU32(acpiUnit->BasePhys + RegIdr1);
+                uint sidSize = idr1 & 0x3Fu;
+                uint cmdqs = (idr1 >> 21) & 0x1Fu;
+                uint evtqs = (idr1 >> 16) & 0x1Fu;
+                if (sidSize < 8u || cmdqs < 8u || evtqs < 7u)
+                {
+                    continue;
+                }
+                uint strtabLog2Size = sidSize < 16u ? sidSize : 16u;
                 uint idr5 = KernelPlatform.ReadMmioU32(acpiUnit->BasePhys + RegIdr5);
                 byte ipsCode = (byte)(idr5 & 0x7u);
                 if (ipsCode > 5)
@@ -339,11 +361,14 @@ namespace Basalt.Kernel.Arch.Arm64
                 {
                     return false;
                 }
-                IommuDomainStore.RegisterPermanentHardwareFrame(strtabL1Phys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(cmdqPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(evtqPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(cdPoolPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(dummyRootPhys);
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(strtabL1Phys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(cmdqPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(evtqPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(cdPoolPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(dummyRootPhys))
+                {
+                    return false;
+                }
 
                 SmmuV3UnitState* state = GetUnit(u);
                 *state = default;
@@ -364,11 +389,28 @@ namespace Basalt.Kernel.Arch.Arm64
                     continue;
                 }
 
+                KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegGbpa, (1u << 31) | (1u << 20));
+                bool gbpaOk = false;
+                for (int spin = 0; spin < 1_000_000; spin++)
+                {
+                    if ((KernelPlatform.ReadMmioU32(state->MmioBasePhys + RegGbpa) & (1u << 31)) == 0u)
+                    {
+                        gbpaOk = true;
+                        break;
+                    }
+                    CpuNative.SpinPause();
+                }
+                if (!gbpaOk)
+                {
+                    state->Active = 0u;
+                    continue;
+                }
+
                 uint cr1 = (1u << 10) | (1u << 8) | (3u << 6) | (1u << 4) | (1u << 2) | 3u;
                 KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegCr1, cr1);
                 KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegCr2, 0u);
 
-                ulong strtabCfg = (1UL << 16) | (8UL << 6) | 16UL;
+                ulong strtabCfg = (1UL << 16) | (8UL << 6) | (ulong)strtabLog2Size;
                 KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegStrtabBaseCfg, (uint)strtabCfg);
                 ulong strtabBase = (1UL << 62) | (strtabL1Phys & 0x000F_FFFF_FFFF_FFC0UL);
                 KernelPlatform.WriteMmioU64(state->MmioBasePhys + RegStrtabBase, strtabBase);
@@ -449,6 +491,8 @@ namespace Basalt.Kernel.Arch.Arm64
 
                 if (GicV3.ItsActive && GicV3.GitsBasePhys != 0UL)
                 {
+                    AcpiIommu.TryResolvePciToItsDeviceId(dev->Segment, dev->Bdf, out uint itsDevId);
+                    _ = GicV3.EnsureItsDeviceL2TableAllocated(itsDevId);
                     ulong gitsPage = (GicV3.GitsBasePhys + 0x10000UL) & ~0xFFFUL;
                     if (AcpiIommu.TryRegisterSyntheticRmrr(dev->Segment, dev->Bdf, gitsPage, gitsPage | 0xFFFUL))
                     {
@@ -642,6 +686,10 @@ namespace Basalt.Kernel.Arch.Arm64
                 return false;
             }
             AcpiIommu.TryResolvePciToItsDeviceId(0, bdf, out uint itsDevId);
+            if (enable && !GicV3.EnsureItsDeviceL2TableAllocated(itsDevId))
+            {
+                return false;
+            }
             fixed (TicketSpinLock* lk = &_hwLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
@@ -666,8 +714,17 @@ namespace Basalt.Kernel.Arch.Arm64
                     }
                     uint gerr = KernelPlatform.ReadMmioU32(state->MmioBasePhys + RegGerror);
                     uint gerrN = KernelPlatform.ReadMmioU32(state->MmioBasePhys + RegGerrorN);
-                    if (gerr != gerrN)
+                    uint activeErr = gerr ^ gerrN;
+                    if (activeErr != 0u)
                     {
+                        if ((activeErr & 1u) != 0u)
+                        {
+                            uint cmdCons = KernelPlatform.ReadMmioU32(state->MmioBasePhys + RegCmdqCons) & 0x1FFu;
+                            if (cmdCons != (state->CmdqProd & 0x1FFu))
+                            {
+                                KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegCmdqCons, (cmdCons + 1u) & 0x1FFu);
+                            }
+                        }
                         KernelPlatform.WriteMmioU32(state->MmioBasePhys + RegGerrorN, gerr);
                     }
 
@@ -709,15 +766,20 @@ namespace Basalt.Kernel.Arch.Arm64
                         uint nextTail = (_pendingTail + 1u) & (uint)(MaxPendingFaults - 1);
                         if (nextTail != _pendingHead)
                         {
+                            TryResolveStreamIdToBdf((byte)u, streamId, out ushort faultSeg, out ushort faultBdf);
                             PendingSmmuFault* rec = GetPendingFault(_pendingTail);
-                            rec->Segment = 0;
-                            rec->SourceBdf = (ushort)(streamId & 0xFFFFu);
+                            rec->Segment = faultSeg;
+                            rec->SourceBdf = faultBdf;
                             rec->FaultReason = code;
                             rec->IsRead = isWrite ? (byte)0 : (byte)1;
                             rec->FlushTimedOut = flushOk ? (byte)0 : (byte)1;
                             rec->Pad = 0;
                             rec->FaultIova = iova;
                             _pendingTail = nextTail;
+                        }
+                        else
+                        {
+                            DroppedHardwareFaults++;
                         }
 
                         cons = (cons + 1u) & 0xFFu;
@@ -794,6 +856,45 @@ namespace Basalt.Kernel.Arch.Arm64
             }
         }
 
+        /// <summary>Maps an SMMUv3 StreamID back to its ACPI IORT PCI segment and BDF requester ID.</summary>
+        /// <param name="unitIndex">Owning SMMUv3 unit index.</param>
+        /// <param name="streamId">Hardware StreamID reported by the SMMUv3 Event Queue.</param>
+        /// <param name="segment">Receives the resolved PCI segment group number.</param>
+        /// <param name="bdf">Receives the resolved 16-bit PCI Bus/Device/Function identifier.</param>
+        private static void TryResolveStreamIdToBdf(byte unitIndex, uint streamId, out ushort segment, out ushort bdf)
+        {
+            for (uint i = 0; i < AcpiIommu.IortPciMappingCount; i++)
+            {
+                IortPciMapping* map = AcpiIommu.GetIortPciMapping(i);
+                if (map->TargetKind != 1 || map->TargetIndex != unitIndex)
+                {
+                    continue;
+                }
+                if ((map->Flags & AcpiIommu.IortMapFlagSingle) != 0u)
+                {
+                    if (streamId == map->OutputBase)
+                    {
+                        segment = map->Segment;
+                        bdf = (ushort)(map->InputBase & 0xFFFFu);
+                        return;
+                    }
+                }
+                else
+                {
+                    ulong outEnd = (ulong)map->OutputBase + (ulong)map->IdCount;
+                    if (streamId >= map->OutputBase && streamId <= outEnd)
+                    {
+                        uint rid = map->InputBase + (streamId - map->OutputBase);
+                        segment = map->Segment;
+                        bdf = (ushort)(rid & 0xFFFFu);
+                        return;
+                    }
+                }
+            }
+            segment = 0;
+            bdf = (ushort)(streamId & 0xFFFFu);
+        }
+
         /// <summary>Allocates a permanent 16 KB (256-STE) L2 Stream Table for the bus containing <paramref name="streamId"/> if absent.</summary>
         /// <param name="state">Target SMMUv3 unit state.</param>
         /// <param name="streamId">16-bit StreamID.</param>
@@ -813,7 +914,10 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (uint p = 0; p < 4u; p++)
             {
-                IommuDomainStore.RegisterPermanentHardwareFrame(l2Phys + ((ulong)p * PageTables.Page4K));
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(l2Phys + ((ulong)p * PageTables.Page4K)))
+                {
+                    return false;
+                }
             }
             ulong* l2 = (ulong*)PhysicalAllocator.PhysToVirt(l2Phys);
             for (int i = 0; i < 256; i++)

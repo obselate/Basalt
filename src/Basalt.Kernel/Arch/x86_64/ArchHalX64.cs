@@ -38,11 +38,21 @@ namespace Basalt.Kernel.Arch
         /// <summary>Gets the cumulative count of VT-d or AMD-Vi hardware faults observed.</summary>
         internal static ulong TotalIommuHardwareFaults => IommuHardware.TotalHardwareFaults;
 
+        /// <summary>Gets whether hardware interrupt remapping is active.</summary>
+        internal static bool IsInterruptRemapActive => IommuDomainStore.IsHardwareActive;
+
         /// <summary>Gets whether COM1 serial output is present.</summary>
         internal static bool SerialIsPresent => SerialCom1.IsPresent;
 
         /// <summary>Initializes COM1 serial telemetry output.</summary>
         internal static void InitializeEarlySerial() => SerialCom1.Initialize();
+
+        /// <summary>No-op on x86_64 because early serial telemetry uses COM1 initialized at entry.</summary>
+        /// <param name="systemTable">Validated UEFI System Table pointer.</param>
+        internal static void InitializeEarlyAcpiConsole(EfiSystemTable* systemTable)
+        {
+            _ = systemTable;
+        }
 
         /// <summary>Returns a pointer to <see cref="SerialCom1.SerialLock"/>.</summary>
         /// <returns>Pointer to the COM1 serial ticket spinlock.</returns>

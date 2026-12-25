@@ -339,7 +339,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (tables[i].VendorGuid.EqualsGuid(in acpi20))
                 {
                     AcpiRsdp20* rsdp = (AcpiRsdp20*)tables[i].VendorTable;
-                    if (rsdp != null && rsdp->Signature == AcpiMadt.RsdpSignature && rsdp->Revision >= 2 && rsdp->XsdtAddress != 0UL)
+                    if (rsdp != null &&
+                        rsdp->Signature == AcpiMadt.RsdpSignature &&
+                        rsdp->Revision >= 2 &&
+                        rsdp->Length >= 36u &&
+                        rsdp->Length <= Basalt.Kernel.Platform.AcpiSdt.MaxRsdpLength &&
+                        rsdp->XsdtAddress != 0UL &&
+                        AcpiMadt.VerifyChecksum((byte*)rsdp, 20u) &&
+                        AcpiMadt.VerifyChecksum((byte*)rsdp, rsdp->Length))
                     {
                         RsdpPhysicalAddress = (ulong)rsdp;
                         Telemetry.Begin("early_boot", "acpi_rsdp", "pass");

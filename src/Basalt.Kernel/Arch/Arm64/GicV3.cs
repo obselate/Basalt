@@ -17,8 +17,11 @@ namespace Basalt.Kernel.Arch.Arm64
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ItsDeviceIttStorage
     {
-        /// <summary>Physical addresses of pre-allocated 4 KB ITT frames (indexed by device slot 0..63).</summary>
+        /// <summary>Physical addresses of pre-allocated ITT frames (indexed by device slot 0..63).</summary>
         internal fixed ulong IttPhys[64];
+
+        /// <summary>Page counts allocated for each pre-allocated ITT slot.</summary>
+        internal fixed uint IttPages[64];
 
         /// <summary>Registered ITS DeviceIDs mapped via MAPD, or 0xFFFFFFFF when unmapped.</summary>
         internal fixed uint MappedDeviceIds[64];
@@ -75,6 +78,30 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>Number of pre-allocated ITT slots available in <see cref="_itsDevices"/>.</summary>
         private static uint _itsPreallocSlots;
 
+        /// <summary>Total mapped span of the GICv3 Redistributor discovery window in bytes.</summary>
+        private static ulong _gicrMappedSpan;
+
+        /// <summary>Physical base address of the ITS Device Table (flat or L1 indirect).</summary>
+        private static ulong _itsDevTablePhys;
+
+        /// <summary>True when the ITS Device Table uses two-level indirect L1/L2 translation.</summary>
+        private static bool _itsDevTableIndirect;
+
+        /// <summary>Hardware ITS Device Table entry size in bytes.</summary>
+        private static uint _itsDevEntrySize;
+
+        /// <summary>Hardware ITS Device Table page size in bytes (4 KB, 16 KB, or 64 KB).</summary>
+        private static ulong _itsDevPageBytes;
+
+        /// <summary>Number of L1 entries in the indirect ITS Device Table.</summary>
+        private static uint _itsDevL1Entries;
+
+        /// <summary>Number of EventID bits configured per mapped ITS device (10 bits for 1,024 LPI slots).</summary>
+        private static uint _itsEventIdBits;
+
+        /// <summary>Hardware ITS ITT entry size in bytes from GITS_TYPER.ITT_entry_size.</summary>
+        private static uint _itsIttEntrySize;
+
         /// <summary>Maps GICD/GICR/GITS MMIO apertures, calibrates CNTFRQ_EL0, and enables GICv3 on the BSP.</summary>
         /// <returns>True when GICD and BSP GICR initialized cleanly.</returns>
         internal static bool InitializeBsp()
@@ -86,6 +113,14 @@ namespace Basalt.Kernel.Arch.Arm64
             _itsCmdQueuePhys = 0UL;
             _itsCmdWriteOffset = 0u;
             _itsPreallocSlots = 0u;
+            _gicrMappedSpan = 0UL;
+            _itsDevTablePhys = 0UL;
+            _itsDevTableIndirect = false;
+            _itsDevEntrySize = 0u;
+            _itsDevPageBytes = PageTables.Page4K;
+            _itsDevL1Entries = 0u;
+            _itsEventIdBits = 10u;
+            _itsIttEntrySize = 8u;
 
             ulong freq = CpuNative.ReadCntfrq();
             CounterHz = freq != 0UL ? freq : 62_500_000UL;
@@ -98,14 +133,25 @@ namespace Basalt.Kernel.Arch.Arm64
             MapMmioRange(GicdBasePhys, 0x10000UL);
             if (GicrBasePhys != 0UL)
             {
-                ulong gicrSpan = Arm64Acpi.GicrLengthBytes >= 0x20000u
-                    ? (ulong)Arm64Acpi.GicrLengthBytes
-                    : ((ulong)Arm64Acpi.DiscoveredCpuCount * 0x20000UL);
+                ulong gicrSpan;
+                if (Arm64Acpi.GicrLengthBytes >= 0x20000u)
+                {
+                    gicrSpan = (ulong)Arm64Acpi.GicrLengthBytes;
+                }
+                else
+                {
+                    MapMmioRange(GicrBasePhys, 0x20000UL);
+                    KernelPlatform.FlushTlbGlobal();
+                    ulong firstTyper = KernelPlatform.ReadMmioU64(GicrBasePhys + 0x0008UL);
+                    ulong perCpuStride = ((firstTyper >> 1) & 1UL) != 0UL ? 0x40000UL : 0x20000UL;
+                    gicrSpan = (ulong)Arm64Acpi.DiscoveredCpuCount * perCpuStride;
+                }
                 if (gicrSpan > 0x0800_0000UL)
                 {
                     gicrSpan = 0x0800_0000UL;
                 }
                 MapMmioRange(GicrBasePhys, gicrSpan);
+                _gicrMappedSpan = gicrSpan;
             }
             if (GitsBasePhys != 0UL)
             {
@@ -144,6 +190,10 @@ namespace Basalt.Kernel.Arch.Arm64
             WaitForGicdRwp();
 
             InitializeCurrentCpuRedistributor();
+            if (CpuLocal.IsInitialized && CpuLocal.Current()->GicrBasePhys == 0UL)
+            {
+                return false;
+            }
             DisarmTimer();
             return true;
         }
@@ -244,7 +294,10 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (uint p = 0; p < 2u; p++)
             {
-                IommuDomainStore.RegisterPermanentHardwareFrame(propPhys + ((ulong)p * PageTables.Page4K));
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(propPhys + ((ulong)p * PageTables.Page4K)))
+                {
+                    return false;
+                }
             }
             byte* propVirt = (byte*)PhysicalAllocator.PhysToVirt(propPhys);
             for (int i = 0; i < (int)MaxLpiSlots; i++)
@@ -260,7 +313,10 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (uint p = 0; p < 16u; p++)
             {
-                IommuDomainStore.RegisterPermanentHardwareFrame(pendPhys + ((ulong)p * PageTables.Page4K));
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(pendPhys + ((ulong)p * PageTables.Page4K)))
+                {
+                    return false;
+                }
             }
             FlushRangeToRam(PhysicalAllocator.PhysToVirt(pendPhys), 65536UL);
 
@@ -287,6 +343,10 @@ namespace Basalt.Kernel.Arch.Arm64
 
             ulong itsTyper = KernelPlatform.ReadMmioU64(GitsBasePhys + 0x0008UL);
             _itsUsesPhysicalTarget = ((itsTyper >> 19) & 1UL) != 0UL;
+            uint devBits = (uint)(((itsTyper >> 13) & 0x1FUL) + 1UL);
+            uint ittEntrySize = (uint)(((itsTyper >> 4) & 0xFUL) + 1UL);
+            _itsIttEntrySize = ittEntrySize;
+            _itsEventIdBits = 10u;
             if (_itsUsesPhysicalTarget)
             {
                 _bspItsTargetAddr = bspGicr;
@@ -308,36 +368,91 @@ namespace Basalt.Kernel.Arch.Arm64
                     continue;
                 }
                 uint pageSizeSel = (uint)((baser >> 8) & 0x3UL);
+                ulong pageBytes = pageSizeSel == 2u ? 65536UL : (pageSizeSel == 1u ? 16384UL : 4096UL);
+                uint pagesPerUnit = (uint)(pageBytes >> 12);
+                ulong maxUnits = (65UL / (ulong)pagesPerUnit) - 1UL;
+                if (maxUnits < 1UL)
+                {
+                    return false;
+                }
+                if (maxUnits > 256UL)
+                {
+                    maxUnits = 256UL;
+                }
+                uint entrySize = (uint)(((baser >> 48) & 0x1FUL) + 1UL);
+                bool useIndirect = false;
                 uint allocPages;
                 ulong sizeField;
                 if (bType == 1u)
                 {
-                    allocPages = 16u;
-                    sizeField = pageSizeSel == 2u ? 0UL : (pageSizeSel == 1u ? 3UL : 15UL);
+                    ulong devCount = devBits >= 32u ? (1UL << 32) : (1UL << (int)devBits);
+                    ulong flatBytes = devCount * (ulong)entrySize;
+                    ulong flatUnits = (flatBytes + pageBytes - 1UL) / pageBytes;
+                    if (flatUnits <= maxUnits)
+                    {
+                        allocPages = (uint)(flatUnits * pagesPerUnit);
+                        sizeField = flatUnits - 1UL;
+                    }
+                    else
+                    {
+                        ulong devsPerL2 = pageBytes / (ulong)entrySize;
+                        if (devsPerL2 == 0UL)
+                        {
+                            return false;
+                        }
+                        ulong l1Entries = (devCount + devsPerL2 - 1UL) / devsPerL2;
+                        ulong l1Bytes = l1Entries * 8UL;
+                        ulong l1Units = (l1Bytes + pageBytes - 1UL) / pageBytes;
+                        if (l1Units > maxUnits)
+                        {
+                            l1Units = maxUnits;
+                            l1Entries = (l1Units * pageBytes) / 8UL;
+                        }
+                        allocPages = (uint)(l1Units * pagesPerUnit);
+                        sizeField = l1Units - 1UL;
+                        useIndirect = true;
+                        _itsDevL1Entries = (uint)l1Entries;
+                    }
+                    _itsDevEntrySize = entrySize;
+                    _itsDevPageBytes = pageBytes;
+                    _itsDevTableIndirect = useIndirect;
                 }
                 else
                 {
-                    allocPages = pageSizeSel == 2u ? 16u : (pageSizeSel == 1u ? 4u : 1u);
+                    allocPages = pagesPerUnit;
                     sizeField = 0UL;
                 }
-                ulong tablePhys = AllocAlignedZeroContiguous4K(allocPages, allocPages);
+                ulong tablePhys = AllocAlignedZeroContiguous4K(allocPages, pagesPerUnit);
                 if (tablePhys == 0UL)
                 {
                     return false;
                 }
                 for (uint p = 0; p < allocPages; p++)
                 {
-                    IommuDomainStore.RegisterPermanentHardwareFrame(tablePhys + ((ulong)p * PageTables.Page4K));
+                    if (!IommuDomainStore.RegisterPermanentHardwareFrame(tablePhys + ((ulong)p * PageTables.Page4K)))
+                    {
+                        return false;
+                    }
                 }
                 FlushRangeToRam(PhysicalAllocator.PhysToVirt(tablePhys), (ulong)allocPages * PageTables.Page4K);
+                if (bType == 1u)
+                {
+                    _itsDevTablePhys = tablePhys;
+                }
 
                 ulong newBaser = (baser & 0x0300UL)
                     | (1UL << 63)
+                    | (useIndirect ? (1UL << 62) : 0UL)
                     | (1UL << 59)
                     | (1UL << 10)
                     | (tablePhys & 0x000F_FFFF_FFFF_F000UL)
-                    | sizeField;
+                    | (sizeField & 0xFFUL);
                 KernelPlatform.WriteMmioU64(GitsBasePhys + regOff, newBaser);
+                ulong rdBaser = KernelPlatform.ReadMmioU64(GitsBasePhys + regOff);
+                if ((rdBaser & (1UL << 63)) == 0UL || (useIndirect && (rdBaser & (1UL << 62)) == 0UL))
+                {
+                    return false;
+                }
             }
 
             ulong cmdqPhys = AllocAlignedZeroContiguous4K(16u, 16u);
@@ -347,7 +462,10 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (uint p = 0; p < 16u; p++)
             {
-                IommuDomainStore.RegisterPermanentHardwareFrame(cmdqPhys + ((ulong)p * PageTables.Page4K));
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(cmdqPhys + ((ulong)p * PageTables.Page4K)))
+                {
+                    return false;
+                }
             }
             FlushRangeToRam(PhysicalAllocator.PhysToVirt(cmdqPhys), 65536UL);
             _itsCmdQueuePhys = cmdqPhys;
@@ -367,22 +485,42 @@ namespace Basalt.Kernel.Arch.Arm64
             {
                 prealloc = 1u;
             }
+            uint ittBytes = (1u << (int)_itsEventIdBits) * _itsIttEntrySize;
+            uint ittPagesPerDev = (ittBytes + 4095u) >> 12;
+            if (ittPagesPerDev == 0u)
+            {
+                ittPagesPerDev = 1u;
+            }
             fixed (ItsDeviceIttStorage* store = &_itsDevices)
             {
                 for (int i = 0; i < 64; i++)
                 {
                     store->IttPhys[i] = 0UL;
+                    store->IttPages[i] = 0u;
                     store->MappedDeviceIds[i] = 0xFFFF_FFFFu;
                 }
                 for (uint i = 0; i < prealloc; i++)
                 {
-                    ulong ittPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    ulong ittPhys = PhysicalAllocator.AllocZeroContiguous4K(ittPagesPerDev);
                     if (ittPhys == 0UL)
                     {
                         break;
                     }
-                    IommuDomainStore.RegisterPermanentHardwareFrame(ittPhys);
+                    bool registeredAll = true;
+                    for (uint p = 0; p < ittPagesPerDev; p++)
+                    {
+                        if (!IommuDomainStore.RegisterPermanentHardwareFrame(ittPhys + ((ulong)p * PageTables.Page4K)))
+                        {
+                            registeredAll = false;
+                            break;
+                        }
+                    }
+                    if (!registeredAll)
+                    {
+                        break;
+                    }
                     store->IttPhys[i] = ittPhys;
+                    store->IttPages[i] = ittPagesPerDev;
                     _itsPreallocSlots++;
                 }
             }
@@ -427,7 +565,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 return false;
             }
 
-            uint eventId = irteIndex & 31u;
+            uint eventId = irteIndex;
             uint lpiIntId = LpiBaseIntId + irteIndex;
             bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
             ulong ecamFuncPhys = msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL;
@@ -443,13 +581,13 @@ namespace Basalt.Kernel.Arch.Arm64
                 {
                     KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                 }
-                SubmitItsCommand(0x0FUL | ((ulong)itsDeviceId << 32), eventId, 0UL, 0UL);
-                SubmitItsSync();
+                bool discardOk = SubmitItsCommand(0x0FUL | ((ulong)itsDeviceId << 32), eventId, 0UL, 0UL) &&
+                                 SubmitItsSync();
                 fixed (LpiVectorMapStorage* map = &_lpiToCpuVector)
                 {
                     map->Vectors[irteIndex] = 0;
                 }
-                return true;
+                return discardOk;
             }
 
             if (!EnsureItsDeviceMapped(itsDeviceId))
@@ -525,17 +663,16 @@ namespace Basalt.Kernel.Arch.Arm64
         internal static void SendSgi(ulong targetMpidr, uint sgiId)
         {
             ulong aff0 = targetMpidr & 0xFFUL;
-            if (aff0 >= 16UL)
-            {
-                return;
-            }
+            ulong rs = aff0 >> 4;
+            ulong targetBit = 1UL << (int)(aff0 & 0xFUL);
             ulong aff1 = (targetMpidr >> 8) & 0xFFUL;
             ulong aff2 = (targetMpidr >> 16) & 0xFFUL;
             ulong aff3 = (targetMpidr >> 32) & 0xFFUL;
-            ulong sgi = (1UL << (int)aff0)
+            ulong sgi = targetBit
                 | (aff1 << 16)
                 | (((ulong)(sgiId & 0xFu)) << 24)
                 | (aff2 << 32)
+                | (rs << 44)
                 | (aff3 << 48);
             CpuNative.WriteIccSgi1r(sgi);
         }
@@ -581,11 +718,80 @@ namespace Basalt.Kernel.Arch.Arm64
             }
         }
 
+        /// <summary>Ensures the indirect L2 ITS Device Table page covering <paramref name="itsDeviceId"/> is allocated and registered without holding IommuHardware lock.</summary>
+        /// <param name="itsDeviceId">Target ITS DeviceID.</param>
+        /// <returns>True when flat table mode is active or the covering L2 table page is valid.</returns>
+        internal static bool EnsureItsDeviceL2TableAllocated(uint itsDeviceId)
+        {
+            if (!_itsDevTableIndirect || _itsDevTablePhys == 0UL || _itsDevEntrySize == 0u)
+            {
+                return true;
+            }
+            ulong devsPerL2 = _itsDevPageBytes / (ulong)_itsDevEntrySize;
+            if (devsPerL2 == 0UL)
+            {
+                return false;
+            }
+            ulong l1Idx = (ulong)itsDeviceId / devsPerL2;
+            if (l1Idx >= _itsDevL1Entries)
+            {
+                return false;
+            }
+            ulong* l1 = (ulong*)PhysicalAllocator.PhysToVirt(_itsDevTablePhys);
+            if ((CpuNative.VolatileReadU64(l1 + l1Idx) & (1UL << 63)) != 0UL)
+            {
+                return true;
+            }
+            uint l2Pages = (uint)(_itsDevPageBytes >> 12);
+            ulong l2Phys = AllocAlignedZeroContiguous4K(l2Pages, l2Pages);
+            if (l2Phys == 0UL)
+            {
+                return false;
+            }
+            for (uint p = 0; p < l2Pages; p++)
+            {
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(l2Phys + ((ulong)p * PageTables.Page4K)))
+                {
+                    for (uint rem = p; rem < l2Pages; rem++)
+                    {
+                        PhysicalAllocator.FreeFrame4K(l2Phys + ((ulong)rem * PageTables.Page4K));
+                    }
+                    return false;
+                }
+            }
+            FlushRangeToRam(PhysicalAllocator.PhysToVirt(l2Phys), _itsDevPageBytes);
+            CpuNative.VolatileWriteU64(l1 + l1Idx, (1UL << 63) | (l2Phys & 0x000F_FFFF_FFFF_F000UL));
+            CpuNative.CleanInvalidateCacheLine((ulong)(l1 + l1Idx));
+            return true;
+        }
+
         /// <summary>Issues MAPD for <paramref name="itsDeviceId"/> using a pre-allocated ITT frame if not yet mapped.</summary>
         /// <param name="itsDeviceId">Target ITS DeviceID.</param>
         /// <returns>True when the device is mapped in the ITS.</returns>
         private static bool EnsureItsDeviceMapped(uint itsDeviceId)
         {
+            if (_itsDevTableIndirect)
+            {
+                if (_itsDevTablePhys == 0UL || _itsDevEntrySize == 0u)
+                {
+                    return false;
+                }
+                ulong devsPerL2 = _itsDevPageBytes / (ulong)_itsDevEntrySize;
+                if (devsPerL2 == 0UL)
+                {
+                    return false;
+                }
+                ulong l1Idx = (ulong)itsDeviceId / devsPerL2;
+                if (l1Idx >= _itsDevL1Entries)
+                {
+                    return false;
+                }
+                ulong* l1 = (ulong*)PhysicalAllocator.PhysToVirt(_itsDevTablePhys);
+                if ((CpuNative.VolatileReadU64(l1 + l1Idx) & (1UL << 63)) == 0UL)
+                {
+                    return false;
+                }
+            }
             fixed (ItsDeviceIttStorage* store = &_itsDevices)
             {
                 for (uint i = 0; i < _itsPreallocSlots; i++)
@@ -601,7 +807,7 @@ namespace Basalt.Kernel.Arch.Arm64
                     {
                         ulong ittPhys = store->IttPhys[i];
                         ulong dw0 = 0x08UL | ((ulong)itsDeviceId << 32);
-                        ulong dw1 = 4UL;
+                        ulong dw1 = (ulong)(_itsEventIdBits - 1u);
                         ulong dw2 = (1UL << 63) | (ittPhys & 0x000F_FFFF_FFFF_FF00UL);
                         if (!SubmitItsCommand(dw0, dw1, dw2, 0UL) || !SubmitItsSync())
                         {
@@ -627,19 +833,39 @@ namespace Basalt.Kernel.Arch.Arm64
             {
                 return false;
             }
+            uint nextWrite = (_itsCmdWriteOffset + 32u) & 0xFFFFu;
+            bool hasSpace = false;
+            for (int spin = 0; spin < 200_000; spin++)
+            {
+                ulong readrRaw = KernelPlatform.ReadMmioU64(GitsBasePhys + 0x0090UL);
+                if ((readrRaw & 1UL) != 0UL)
+                {
+                    return false;
+                }
+                if ((readrRaw & 0xFFE0UL) != nextWrite)
+                {
+                    hasSpace = true;
+                    break;
+                }
+                CpuNative.SpinPause();
+            }
+            if (!hasSpace)
+            {
+                return false;
+            }
             ulong* slot = (ulong*)(PhysicalAllocator.PhysToVirt(_itsCmdQueuePhys) + _itsCmdWriteOffset);
             slot[0] = dw0;
             slot[1] = dw1;
             slot[2] = dw2;
             slot[3] = dw3;
             CpuNative.CleanInvalidateCacheLine((ulong)slot);
-            _itsCmdWriteOffset = (_itsCmdWriteOffset + 32u) & 0xFFFFu;
+            _itsCmdWriteOffset = nextWrite;
             KernelPlatform.WriteMmioU64(GitsBasePhys + 0x0088UL, _itsCmdWriteOffset);
             return true;
         }
 
         /// <summary>Submits a GICv3 ITS SYNC command targeting CPU 0 and polls GITS_CREADR until drained.</summary>
-        /// <returns>True once GITS_CREADR matched GITS_CWRITER.</returns>
+        /// <returns>True once GITS_CREADR matched GITS_CWRITER without stalling.</returns>
         private static bool SubmitItsSync()
         {
             if (!SubmitItsCommand(0x05UL, 0UL, _bspItsTargetAddr & 0x000F_FFFF_FFFF_0000UL, 0UL))
@@ -648,8 +874,12 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (int spin = 0; spin < 2_000_000; spin++)
             {
-                ulong readr = KernelPlatform.ReadMmioU64(GitsBasePhys + 0x0090UL) & 0xFFFFUL;
-                if (readr == _itsCmdWriteOffset)
+                ulong readrRaw = KernelPlatform.ReadMmioU64(GitsBasePhys + 0x0090UL);
+                if ((readrRaw & 1UL) != 0UL)
+                {
+                    return false;
+                }
+                if ((readrRaw & 0xFFE0UL) == _itsCmdWriteOffset)
                 {
                     return true;
                 }
@@ -658,21 +888,18 @@ namespace Basalt.Kernel.Arch.Arm64
             return false;
         }
 
-        /// <summary>Walks the GICv3 Redistributor discovery range to find the 128 KB frame matching <paramref name="mpidrAffinity"/>.</summary>
+        /// <summary>Walks the GICv3 Redistributor discovery range to find the frame matching <paramref name="mpidrAffinity"/>.</summary>
         /// <param name="mpidrAffinity">Canonical Aff3:Aff2:Aff1:Aff0 processor affinity.</param>
         /// <returns>Physical base address of the matching GICR frame, or 0 if not found.</returns>
         private static ulong FindRedistributorForMpidr(ulong mpidrAffinity)
         {
-            if (GicrBasePhys == 0UL)
+            if (GicrBasePhys == 0UL || _gicrMappedSpan < 0x20000UL)
             {
                 return 0UL;
             }
             uint wantedAff = (uint)((mpidrAffinity & 0x00FF_FFFFUL) | ((mpidrAffinity >> 8) & 0xFF00_0000UL));
             ulong cur = GicrBasePhys;
-            ulong maxSpan = Arm64Acpi.GicrLengthBytes >= 0x20000u
-                ? (ulong)Arm64Acpi.GicrLengthBytes
-                : ((ulong)Arm64Acpi.DiscoveredCpuCount * 0x20000UL);
-            ulong end = GicrBasePhys + maxSpan;
+            ulong end = GicrBasePhys + _gicrMappedSpan;
 
             while (cur + 0x20000UL <= end)
             {
@@ -690,7 +917,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 cur += stride;
             }
-            return GicrBasePhys;
+            return 0UL;
         }
 
         /// <summary>Maps an MMIO physical range of <paramref name="byteLength"/> bytes as Device-nGnRnE in the higher-half direct map.</summary>

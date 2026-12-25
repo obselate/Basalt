@@ -82,6 +82,12 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Exact byte length of the active slot's raw `BOOT.CFG` file.</summary>
         internal static nuint StagedBootCfgBytes;
 
+        /// <summary>Number of 4 KB pages backing <see cref="StagedBootCfgPhys"/>.</summary>
+        private static ulong _stagedBootCfgPages;
+
+        /// <summary>Number of 4 KB pages backing <see cref="StagedKernelPhys"/>.</summary>
+        private static ulong _stagedKernelPages;
+
         /// <summary>True when strict pre-execution Base OS boot-set authentication was enforced.</summary>
         internal static bool BootSetStrictAuth;
 
@@ -240,8 +246,10 @@ namespace Basalt.Kernel.Uefi
             SlotSequence = 0UL;
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
+            _stagedKernelPages = 0UL;
             StagedBootCfgPhys = 0UL;
             StagedBootCfgBytes = 0;
+            _stagedBootCfgPages = 0UL;
             BootSetStrictAuth = false;
             PrimaryAuthError = BootSetAuthResult.MissingBootCfg;
             RecoveryAuthError = BootSetAuthResult.Ok;
@@ -647,21 +655,44 @@ namespace Basalt.Kernel.Uefi
             }
             if (openCfgSt == 0 && cfgFile != null)
             {
+                ulong bufPages = 1UL;
                 ulong allocPhys = 0x0000_0000_FFFF_F000UL;
-                if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, 1, &allocPhys) == 0 && allocPhys != 0UL)
+                if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)bufPages, &allocPhys) == 0 && allocPhys != 0UL)
                 {
-                    byte* dst = (byte*)allocPhys;
-                    for (int i = 0; i < 4096; i++)
-                    {
-                        dst[i] = 0;
-                    }
                     nuint totalRead = 0;
-                    while (totalRead < 4096)
+                    bool readOk = true;
+                    while (true)
                     {
-                        nuint chunk = 4096 - totalRead;
-                        if (cfgFile->Read(cfgFile, &chunk, dst + totalRead) != 0)
+                        nuint cap = (nuint)(bufPages * PhysicalAllocator.Page4K);
+                        if (totalRead == cap)
                         {
-                            totalRead = 0;
+                            ulong nextPages = bufPages * 2UL;
+                            if (nextPages <= bufPages || nextPages > ((ulong)MaxSipBytes >> 12))
+                            {
+                                readOk = false;
+                                break;
+                            }
+                            ulong nextPhys = 0x0000_0000_FFFF_F000UL;
+                            if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)nextPages, &nextPhys) != 0 || nextPhys == 0UL)
+                            {
+                                readOk = false;
+                                break;
+                            }
+                            byte* oldPtr = (byte*)allocPhys;
+                            byte* newPtr = (byte*)nextPhys;
+                            for (nuint i = 0; i < totalRead; i++)
+                            {
+                                newPtr[i] = oldPtr[i];
+                            }
+                            bootServices->FreePages(allocPhys, (nuint)bufPages);
+                            allocPhys = nextPhys;
+                            bufPages = nextPages;
+                            cap = (nuint)(bufPages * PhysicalAllocator.Page4K);
+                        }
+                        nuint chunk = cap - totalRead;
+                        if (cfgFile->Read(cfgFile, &chunk, ((byte*)allocPhys) + totalRead) != 0)
+                        {
+                            readOk = false;
                             break;
                         }
                         if (chunk == 0)
@@ -670,14 +701,21 @@ namespace Basalt.Kernel.Uefi
                         }
                         totalRead += chunk;
                     }
-                    if (totalRead > 0 && totalRead < 4096)
+                    if (readOk && totalRead > 0)
                     {
+                        ulong usedPages = ((ulong)totalRead + 4095UL) >> 12;
+                        if (usedPages < bufPages)
+                        {
+                            bootServices->FreePages(allocPhys + (usedPages << 12), (nuint)(bufPages - usedPages));
+                            bufPages = usedPages;
+                        }
                         StagedBootCfgPhys = allocPhys;
                         StagedBootCfgBytes = totalRead;
+                        _stagedBootCfgPages = bufPages;
                     }
                     else
                     {
-                        bootServices->FreePages(allocPhys, 1);
+                        bootServices->FreePages(allocPhys, (nuint)bufPages);
                     }
                 }
                 cfgFile->Close(cfgFile);
@@ -704,13 +742,39 @@ namespace Basalt.Kernel.Uefi
             }
 
             basaltDir->SetPosition(basaltDir, 0);
-            byte* infoBuf = stackalloc byte[1024];
+            nuint infoCap = 1024;
+            void* infoPool = null;
+            byte* stackInfoBuf = stackalloc byte[1024];
+            byte* infoBuf = stackInfoBuf;
+            bool infoFromPool = false;
             while (EnsureTableCapacity(bootServices))
             {
-                nuint infoSize = 1024;
+                nuint infoSize = infoCap;
                 ulong readSt = basaltDir->Read(basaltDir, &infoSize, infoBuf);
                 if (readSt == EfiBufferTooSmall)
                 {
+                    if (bootServices->AllocatePool == null || bootServices->FreePool == null)
+                    {
+                        break;
+                    }
+                    nuint nextCap = infoSize > infoCap ? infoSize : (infoCap * 2u);
+                    if (nextCap <= infoCap || nextCap > (16u * 1024u * 1024u))
+                    {
+                        break;
+                    }
+                    void* nextPool = null;
+                    if (bootServices->AllocatePool(EfiLoaderData, nextCap, &nextPool) != 0 || nextPool == null)
+                    {
+                        break;
+                    }
+                    if (infoFromPool && infoPool != null)
+                    {
+                        bootServices->FreePool(infoPool);
+                    }
+                    infoPool = nextPool;
+                    infoBuf = (byte*)nextPool;
+                    infoCap = nextCap;
+                    infoFromPool = true;
                     continue;
                 }
                 if (readSt != 0 || infoSize == 0)
@@ -760,6 +824,10 @@ namespace Basalt.Kernel.Uefi
                 dst->PhysicalAddress = allocPhys;
                 dst->ByteLength = bytesRead;
             }
+            if (infoFromPool && infoPool != null)
+            {
+                bootServices->FreePool(infoPool);
+            }
 
             SortStagedImagesByTag();
             basaltDir->Close(basaltDir);
@@ -781,19 +849,20 @@ namespace Basalt.Kernel.Uefi
                 }
             }
             StagedCount = 0;
-            if (StagedKernelPhys != 0UL && StagedKernelBytes > 0)
+            if (StagedKernelPhys != 0UL && _stagedKernelPages > 0UL)
             {
-                ulong kPages = ((ulong)StagedKernelBytes + 4095UL) >> 12;
-                bootServices->FreePages(StagedKernelPhys, (nuint)kPages);
+                bootServices->FreePages(StagedKernelPhys, (nuint)_stagedKernelPages);
             }
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
-            if (StagedBootCfgPhys != 0UL)
+            _stagedKernelPages = 0UL;
+            if (StagedBootCfgPhys != 0UL && _stagedBootCfgPages > 0UL)
             {
-                bootServices->FreePages(StagedBootCfgPhys, 1);
+                bootServices->FreePages(StagedBootCfgPhys, (nuint)_stagedBootCfgPages);
             }
             StagedBootCfgPhys = 0UL;
             StagedBootCfgBytes = 0;
+            _stagedBootCfgPages = 0UL;
         }
 
         /// <summary>Reads and validates the 512-byte `\EFI\BOOT\BASALT.SLOT` A/B lifecycle record.</summary>
@@ -927,19 +996,20 @@ namespace Basalt.Kernel.Uefi
                 return false;
             }
 
-            if (rt != null && rt->SetVariable != null)
+            if (rt == null || rt->SetVariable == null)
             {
-                EfiGuid vendorGuid = EfiGuids.BasaltVendor;
-                ulong seqCopy = sequence;
-                ulong setSt;
-                fixed (char* varName = "BasaltTrialHandoff")
-                {
-                    setSt = rt->SetVariable(varName, &vendorGuid, EfiVarAttrBsOnly, 8, &seqCopy);
-                }
-                if (setSt != 0)
-                {
-                    return false;
-                }
+                return false;
+            }
+            EfiGuid vendorGuid = EfiGuids.BasaltVendor;
+            ulong seqCopy = sequence;
+            ulong setSt;
+            fixed (char* varName = "BasaltTrialHandoff")
+            {
+                setSt = rt->SetVariable(varName, &vendorGuid, EfiVarAttrBsOnly, 8, &seqCopy);
+            }
+            if (setSt != 0)
+            {
+                return false;
             }
 
             bool isArm64 = ArchHal.ExpectedPeMachine == 0xAA64u;
@@ -1009,7 +1079,7 @@ namespace Basalt.Kernel.Uefi
             }
             byte* src = (byte*)devDpPtr;
             int prefixLen = 0;
-            while (prefixLen <= 768)
+            while (prefixLen + 4 <= 768)
             {
                 byte dpType = src[prefixLen];
                 byte dpSubType = src[prefixLen + 1];
@@ -1132,8 +1202,7 @@ namespace Basalt.Kernel.Uefi
                 return false;
             }
 
-            const ulong MaxKernelBytes = 2UL * 1024UL * 1024UL;
-            ulong pages = MaxKernelBytes >> 12;
+            ulong pages = 512UL;
             ulong allocPhys = 0x0000_0000_FFFF_F000UL;
             if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)pages, &allocPhys) != 0 || allocPhys == 0)
             {
@@ -1142,13 +1211,39 @@ namespace Basalt.Kernel.Uefi
             }
 
             nuint totalRead = 0;
-            byte* dst = (byte*)allocPhys;
-            while (totalRead < (nuint)MaxKernelBytes)
+            bool readOk = true;
+            while (true)
             {
-                nuint chunk = (nuint)MaxKernelBytes - totalRead;
-                if (file->Read(file, &chunk, dst + totalRead) != 0)
+                nuint cap = (nuint)(pages * PhysicalAllocator.Page4K);
+                if (totalRead == cap)
                 {
-                    totalRead = 0;
+                    ulong nextPages = pages * 2UL;
+                    if (nextPages <= pages || nextPages > ((ulong)MaxSipBytes >> 12))
+                    {
+                        readOk = false;
+                        break;
+                    }
+                    ulong nextPhys = 0x0000_0000_FFFF_F000UL;
+                    if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)nextPages, &nextPhys) != 0 || nextPhys == 0UL)
+                    {
+                        readOk = false;
+                        break;
+                    }
+                    byte* oldPtr = (byte*)allocPhys;
+                    byte* newPtr = (byte*)nextPhys;
+                    for (nuint i = 0; i < totalRead; i++)
+                    {
+                        newPtr[i] = oldPtr[i];
+                    }
+                    bootServices->FreePages(allocPhys, (nuint)pages);
+                    allocPhys = nextPhys;
+                    pages = nextPages;
+                    cap = (nuint)(pages * PhysicalAllocator.Page4K);
+                }
+                nuint chunk = cap - totalRead;
+                if (file->Read(file, &chunk, ((byte*)allocPhys) + totalRead) != 0)
+                {
+                    readOk = false;
                     break;
                 }
                 if (chunk == 0)
@@ -1159,7 +1254,7 @@ namespace Basalt.Kernel.Uefi
             }
             file->Close(file);
 
-            if (totalRead < 512)
+            if (!readOk || totalRead < 512)
             {
                 bootServices->FreePages(allocPhys, (nuint)pages);
                 return false;
@@ -1169,9 +1264,11 @@ namespace Basalt.Kernel.Uefi
             if (usedPages < pages)
             {
                 bootServices->FreePages(allocPhys + (usedPages << 12), (nuint)(pages - usedPages));
+                pages = usedPages;
             }
             StagedKernelPhys = allocPhys;
             StagedKernelBytes = totalRead;
+            _stagedKernelPages = pages;
             return true;
         }
 
@@ -1203,21 +1300,22 @@ namespace Basalt.Kernel.Uefi
             _tablePhys = 0UL;
             _tablePages = 0UL;
             _tableCapacity = 0u;
-            if (StagedKernelPhys != 0UL && StagedKernelBytes > 0)
+            if (StagedKernelPhys != 0UL && _stagedKernelPages > 0UL)
             {
                 ulong kStart = StagedKernelPhys & ~(PhysicalAllocator.Page4K - 1UL);
-                ulong kPages = ((ulong)StagedKernelBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
-                PhysicalAllocator.MarkRangeFree(kStart, kStart + (kPages * PhysicalAllocator.Page4K));
+                PhysicalAllocator.MarkRangeFree(kStart, kStart + (_stagedKernelPages * PhysicalAllocator.Page4K));
             }
             StagedKernelPhys = 0UL;
             StagedKernelBytes = 0;
-            if (StagedBootCfgPhys != 0UL)
+            _stagedKernelPages = 0UL;
+            if (StagedBootCfgPhys != 0UL && _stagedBootCfgPages > 0UL)
             {
                 ulong cStart = StagedBootCfgPhys & ~(PhysicalAllocator.Page4K - 1UL);
-                PhysicalAllocator.MarkRangeFree(cStart, cStart + PhysicalAllocator.Page4K);
+                PhysicalAllocator.MarkRangeFree(cStart, cStart + (_stagedBootCfgPages * PhysicalAllocator.Page4K));
             }
             StagedBootCfgPhys = 0UL;
             StagedBootCfgBytes = 0;
+            _stagedBootCfgPages = 0UL;
         }
 
         /// <summary>Sorts the dynamic staged-image descriptor table in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>

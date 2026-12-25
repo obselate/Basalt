@@ -463,16 +463,25 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return false;
                 }
-                IommuDomainStore.RegisterPermanentHardwareFrame(rootPhys);
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(rootPhys))
+                {
+                    return false;
+                }
                 if (hasIr)
                 {
                     for (uint p = 0; p < 4u; p++)
                     {
-                        IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys + ((ulong)p * PageTables.Page4K));
+                        if (!IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys + ((ulong)p * PageTables.Page4K)))
+                        {
+                            return false;
+                        }
                     }
                 }
-                IommuDomainStore.RegisterPermanentHardwareFrame(qiRingPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(qiStatPhys);
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(qiRingPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(qiStatPhys))
+                {
+                    return false;
+                }
 
                 ulong* rootVirt = (ulong*)KernelPlatform.PhysToVirt(rootPhys);
                 bool coherent = (ecap & 1UL) != 0UL;
@@ -1091,7 +1100,11 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 return false;
             }
-            IommuDomainStore.RegisterPermanentHardwareFrame(ctxPhys);
+            if (!IommuDomainStore.RegisterPermanentHardwareFrame(ctxPhys))
+            {
+                PhysicalAllocator.FreeFrame4K(ctxPhys);
+                return false;
+            }
             rootEntry[1] = 0UL;
             rootEntry[0] = (ctxPhys & PageTables.AddrMask) | 1UL;
             KernelPlatform.FlushCacheLineIfNeeded((ulong)rootEntry, coherent);

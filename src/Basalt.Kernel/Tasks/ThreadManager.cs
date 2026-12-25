@@ -875,7 +875,26 @@ namespace Basalt.Kernel.Tasks
         /// <returns>A <see cref="ThreadRunOutcome"/> describing why execution returned to the kernel scheduler.</returns>
         internal static ThreadRunOutcome RunThread(ThreadControlBlock* thread, out uint executedGeneration)
         {
+            ThreadRunOutcome outcome = RunThread(thread, expectedGeneration: 0u, deferActiveCpuClear: false, out executedGeneration, out _);
+            return outcome;
+        }
+
+        /// <summary>Dispatches <paramref name="thread"/> into Ring 3 with optional generation verification and deferred ActiveCpuMask release.</summary>
+        /// <param name="thread">The ready thread to execute.</param>
+        /// <param name="expectedGeneration">Non-zero expected <see cref="ThreadControlBlock.ObjectGeneration"/> validated under TaskLock, or 0 to skip.</param>
+        /// <param name="deferActiveCpuClear">True to leave <see cref="TaskControlBlock.ActiveCpuMask"/> set on return so the scheduler can close enqueue TOCTOU windows.</param>
+        /// <param name="executedGeneration">Receives the thread's <see cref="ThreadControlBlock.ObjectGeneration"/> captured under TaskLock.</param>
+        /// <param name="activeTask">Receives the owning <see cref="TaskControlBlock"/> when <paramref name="deferActiveCpuClear"/> leaves ActiveCpuMask set, or null otherwise.</param>
+        /// <returns>A <see cref="ThreadRunOutcome"/> describing why execution returned to the kernel scheduler.</returns>
+        internal static ThreadRunOutcome RunThread(
+            ThreadControlBlock* thread,
+            uint expectedGeneration,
+            bool deferActiveCpuClear,
+            out uint executedGeneration,
+            out TaskControlBlock* activeTask)
+        {
             executedGeneration = 0u;
+            activeTask = null;
             CpuLocalData* cpu = CpuLocal.Current();
             uint cpuId = cpu->CpuId;
             int activeCpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
@@ -888,7 +907,8 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                if (thread == null || thread->State != ThreadState.Ready)
+                if (thread == null || thread->State != ThreadState.Ready ||
+                    (expectedGeneration != 0u && thread->ObjectGeneration != expectedGeneration))
                 {
                     IrqSpinLock.Release(tlk, tok);
                     return ThreadRunOutcome.Skipped;
@@ -952,9 +972,36 @@ namespace Basalt.Kernel.Tasks
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
             cpu->ActiveCr3 = PageTables.Pml4Physical;
-            CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
 
-            if (accountBurst && task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
+            if (accountBurst && deferActiveCpuClear)
+            {
+                activeTask = task;
+            }
+            else if (accountBurst)
+            {
+                ReleaseTaskActiveCpu(task, cpuId, activeCpuWords);
+            }
+            else
+            {
+                CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
+            }
+
+            return (ThreadRunOutcome)outcome;
+        }
+
+        /// <summary>Clears <paramref name="cpuId"/> from <paramref name="task"/> ActiveCpuMask and transitions Running to Ready when empty.</summary>
+        /// <param name="task">Task whose ActiveCpuMask entry is released.</param>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <param name="activeCpuWords">Active CPU mask word count.</param>
+        internal static void ReleaseTaskActiveCpu(TaskControlBlock* task, uint cpuId, int activeCpuWords)
+        {
+            if (task == null)
+            {
+                return;
+            }
+            uint taskGen = task->ObjectGeneration;
+            CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
+            if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
             {
                 fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
                 {
@@ -968,8 +1015,6 @@ namespace Basalt.Kernel.Tasks
                     IrqSpinLock.Release(tlk, tok);
                 }
             }
-
-            return (ThreadRunOutcome)outcome;
         }
 
         /// <summary>Re-enqueues a yielded or preempted thread onto <paramref name="cpuId"/> atomically under TaskLock only when its generation and live task state still match.</summary>

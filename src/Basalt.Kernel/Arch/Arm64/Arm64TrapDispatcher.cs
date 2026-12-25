@@ -124,6 +124,10 @@ namespace Basalt.Kernel.Arch.Arm64
                 {
                     ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
                 }
+                else if (CpuLocal.IsInitialized && CpuLocal.Current()->CurrentThread != 0UL)
+                {
+                    CpuLocal.Current()->ReschedPending = 1;
+                }
                 return;
             }
 

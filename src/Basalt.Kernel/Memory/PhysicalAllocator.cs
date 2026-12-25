@@ -59,7 +59,21 @@ namespace Basalt.Kernel.Memory
         internal fixed byte Bytes[576 + 64];
     }
 
-    /// <summary>Manages physical 4 KB, contiguous multi-page, and 2 MB frames with boot-proportional dynamic bitmaps, per-core zeroed magazines, and IRQ-safe locking.</summary>
+    /// <summary>Describes one sorted, non-overlapping usable physical RAM region mapped to a contiguous slice of the compact allocator bitmaps.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PhysRamRegion
+    {
+        /// <summary>Inclusive starting 4 KB physical frame number (address &gt;&gt; 12).</summary>
+        internal ulong BaseFrame;
+
+        /// <summary>Number of contiguous 4 KB physical frames in this region.</summary>
+        internal ulong FrameCount;
+
+        /// <summary>Starting bit index inside the compact free, seen, quarantined, and allocated bitmaps.</summary>
+        internal ulong BitmapBaseBit;
+    }
+
+    /// <summary>Manages physical 4 KB, contiguous multi-page, and 2 MB frames with boot-proportional compact bitmaps, sparse region mapping, per-core zeroed magazines, atomic double-free guards, and IRQ-safe locking.</summary>
     internal static unsafe class PhysicalAllocator
     {
         /// <summary>Standard 4 KB page size in bytes.</summary>
@@ -95,13 +109,22 @@ namespace Basalt.Kernel.Memory
         /// <summary>Physical base address of the boot-proportional IOMMU quarantined frame bitmap.</summary>
         internal static ulong QuarantinedBitmapPhys;
 
+        /// <summary>Physical base address of the boot-proportional atomic allocated-state bitmap guarding cross-CPU double frees.</summary>
+        internal static ulong AllocatedBitmapPhys;
+
+        /// <summary>Physical base address of the sorted compact <see cref="PhysRamRegion"/> table, or 0 for identity-mapped contiguous bitmaps.</summary>
+        private static ulong _regionsPhys;
+
+        /// <summary>Number of sorted entries in <see cref="_regionsPhys"/>, or 0 for the single identity-mapped fast path.</summary>
+        private static uint _regionCount;
+
         /// <summary>Number of 64-bit words in each dynamic bitmap (always an 8-word multiple covering discovered RAM).</summary>
         internal static int BitmapWordCount;
 
         /// <summary>Maximum number of 4 KB physical frames tracked by the active dynamic bitmaps.</summary>
         internal static ulong MaxManagedFrames;
 
-        /// <summary>Monotonic initialization epoch bumped on every <see cref="BindDynamicBitmaps"/> so subsystems carve permanent arenas once per boot or test arena reset.</summary>
+        /// <summary>Monotonic initialization epoch bumped on every <see cref="BindDynamicBitmaps(ulong, ulong, ulong, int, ulong)"/> so subsystems carve permanent arenas once per boot or test arena reset.</summary>
         internal static ulong InitEpoch;
 
         /// <summary>Count of free 4 KB frames reserved exclusively for root tasks and kernel infrastructure.</summary>
@@ -121,9 +144,6 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Roving 8-word-aligned bitmap cursor avoiding repeated scans from word 0 on every 2 MB allocation.</summary>
         private static int _nextSearchWord2M;
-
-        /// <summary>Atomic total count of pre-zeroed 4 KB frames currently buffered across all per-core magazines.</summary>
-        private static uint _magazineFrameCount = 0u;
 
         /// <summary>Physical base address of the permanently carved AP <see cref="FrameMagazine"/> array (slots 1..N-1).</summary>
         private static ulong _apMagazinesPhys = 0UL;
@@ -148,12 +168,22 @@ namespace Basalt.Kernel.Memory
             get => KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount));
         }
 
-        /// <summary>Reads the atomic count of pre-zeroed 4 KB frames currently buffered across all per-core magazines.</summary>
+        /// <summary>Sums the acquire-loaded counts of pre-zeroed 4 KB frames across all active per-core magazines without global cache-line contention.</summary>
         /// <returns>Total count of 4 KB frames held in per-core magazines.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ulong ReadMagazineFrameCount()
         {
-            return (ulong)KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount));
+            ulong total = 0UL;
+            uint cap = MagazineCpuCount;
+            for (uint c = 0u; c < cap; c++)
+            {
+                FrameMagazine* mag = GetMagazineForCpu(c);
+                if (mag != null)
+                {
+                    total += KernelPlatform.AtomicLoadAcquireU32(&mag->Count);
+                }
+            }
+            return total;
         }
 
         /// <summary>Returns the 64-byte-aligned pointer to the BSP (CPU 0) <see cref="FrameMagazine"/>.</summary>
@@ -244,6 +274,221 @@ namespace Basalt.Kernel.Memory
             return QuarantinedBitmapPhys != 0UL ? (ulong*)PhysToVirt(QuarantinedBitmapPhys) : null;
         }
 
+        /// <summary>Returns the accessible virtual pointer to the active atomic allocated-state bitmap words.</summary>
+        /// <returns>Pointer to <see cref="BitmapWordCount"/> 64-bit words, or null if not bound.</returns>
+        internal static uint* GetAllocatedBitmapWords()
+        {
+            return AllocatedBitmapPhys != 0UL ? (uint*)PhysToVirt(AllocatedBitmapPhys) : null;
+        }
+
+        /// <summary>Returns the count of compact sorted RAM regions active (at least 1 when initialized).</summary>
+        /// <returns>Active region count.</returns>
+        internal static uint GetRamRegionCount()
+        {
+            return _regionCount > 0u ? _regionCount : 1u;
+        }
+
+        /// <summary>Binds a sorted, non-overlapping array of <see cref="PhysRamRegion"/> descriptors for sparse physical address spaces.</summary>
+        /// <param name="regionsPhys">4 KB-aligned physical base address of the sorted <see cref="PhysRamRegion"/> array.</param>
+        /// <param name="regionCount">Number of valid sorted entries in <paramref name="regionsPhys"/>.</param>
+        internal static void BindRamRegions(ulong regionsPhys, uint regionCount)
+        {
+            fixed (TicketSpinLock* lk = &AllocLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                _regionsPhys = regionsPhys;
+                _regionCount = regionCount;
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Maps a 4 KB-aligned physical address to its compact bitmap bit index (O(1) single-region fast path, O(log R) for sparse maps).</summary>
+        /// <param name="phys">4 KB-aligned physical byte address.</param>
+        /// <param name="bitIndex">Receives the compact bitmap bit index on success.</param>
+        /// <returns>True when <paramref name="phys"/> lies inside a managed usable RAM region.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryPhysToCompactBit(ulong phys, out ulong bitIndex)
+        {
+            bitIndex = 0UL;
+            if ((phys & (Page4K - 1UL)) != 0UL || phys < MinUsablePhys)
+            {
+                return false;
+            }
+            ulong frame = phys >> 12;
+            uint count = _regionCount;
+            ulong regPhys = _regionsPhys;
+            if (count == 0u || regPhys == 0UL)
+            {
+                if (frame >= MaxManagedFrames)
+                {
+                    return false;
+                }
+                bitIndex = frame;
+                return true;
+            }
+            PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(regPhys);
+            if (count == 1u)
+            {
+                ulong baseF = regions[0].BaseFrame;
+                if (frame < baseF || (frame - baseF) >= regions[0].FrameCount)
+                {
+                    return false;
+                }
+                bitIndex = regions[0].BitmapBaseBit + (frame - baseF);
+                return bitIndex < MaxManagedFrames;
+            }
+            int lo = 0;
+            int hi = (int)count - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                ulong baseF = regions[mid].BaseFrame;
+                if (frame < baseF)
+                {
+                    hi = mid - 1;
+                }
+                else if ((frame - baseF) >= regions[mid].FrameCount)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    bitIndex = regions[mid].BitmapBaseBit + (frame - baseF);
+                    return bitIndex < MaxManagedFrames;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Converts a compact bitmap bit index back to its 4 KB-aligned physical byte address.</summary>
+        /// <param name="bitIndex">Compact bitmap bit index.</param>
+        /// <returns>4 KB-aligned physical address, or 0 if out of range.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ulong CompactBitToPhys(ulong bitIndex)
+        {
+            uint count = _regionCount;
+            ulong regPhys = _regionsPhys;
+            if (count == 0u || regPhys == 0UL)
+            {
+                return bitIndex < MaxManagedFrames ? (bitIndex << 12) : 0UL;
+            }
+            PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(regPhys);
+            if (count == 1u)
+            {
+                ulong baseB = regions[0].BitmapBaseBit;
+                if (bitIndex < baseB || (bitIndex - baseB) >= regions[0].FrameCount)
+                {
+                    return 0UL;
+                }
+                return (regions[0].BaseFrame + (bitIndex - baseB)) << 12;
+            }
+            int lo = 0;
+            int hi = (int)count - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                ulong baseB = regions[mid].BitmapBaseBit;
+                if (bitIndex < baseB)
+                {
+                    hi = mid - 1;
+                }
+                else if ((bitIndex - baseB) >= regions[mid].FrameCount)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    return (regions[mid].BaseFrame + (bitIndex - baseB)) << 12;
+                }
+            }
+            return 0UL;
+        }
+
+        /// <summary>Atomically sets <paramref name="bitIndex"/> in <see cref="AllocatedBitmapPhys"/> using a single locked OR instruction.</summary>
+        /// <param name="bitIndex">Compact bitmap bit index.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void SetAllocatedBitAtomic(ulong bitIndex)
+        {
+            if (AllocatedBitmapPhys != 0UL)
+            {
+                KernelPlatform.AtomicOrU64(
+                    (ulong*)PhysToVirt(AllocatedBitmapPhys) + (bitIndex >> 6),
+                    1UL << (int)(bitIndex & 63UL));
+            }
+        }
+
+        /// <summary>Atomically clears <paramref name="bitIndex"/> in <see cref="AllocatedBitmapPhys"/> when a frame is quarantined so <see cref="FreeFrame4K"/> rejects reuse.</summary>
+        /// <param name="bitIndex">Compact bitmap bit index.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearAllocatedBitForQuarantine(ulong bitIndex)
+        {
+            if (AllocatedBitmapPhys != 0UL)
+            {
+                KernelPlatform.AtomicAndU64(
+                    (ulong*)PhysToVirt(AllocatedBitmapPhys) + (bitIndex >> 6),
+                    ~(1UL << (int)(bitIndex & 63UL)));
+            }
+        }
+
+        /// <summary>Atomically transitions <paramref name="bitIndex"/> from 1 to 0 in <see cref="AllocatedBitmapPhys"/> to reject cross-CPU double frees.</summary>
+        /// <param name="bitIndex">Compact bitmap bit index.</param>
+        /// <returns>True when this caller exclusively cleared the allocated bit, or false when already free or unowned.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool TryAtomicClearAllocatedBit(ulong bitIndex)
+        {
+            uint* words = GetAllocatedBitmapWords();
+            if (words == null)
+            {
+                return true;
+            }
+            ulong wIdx = bitIndex >> 5;
+            uint mask = 1u << (int)(bitIndex & 31UL);
+            uint cur = words[wIdx];
+            if ((cur & mask) == 0u)
+            {
+                cur = KernelPlatform.AtomicLoadAcquireU32(words + wIdx);
+                if ((cur & mask) == 0u)
+                {
+                    return false;
+                }
+            }
+            while (true)
+            {
+                uint prev = KernelPlatform.AtomicCompareExchangeU32(words + wIdx, cur & ~mask, cur);
+                if (prev == cur)
+                {
+                    return true;
+                }
+                if ((prev & mask) == 0u)
+                {
+                    return false;
+                }
+                cur = prev;
+            }
+        }
+
+        /// <summary>Computes the required 8-word-aligned bitmap word count for a given number of compact usable frames.</summary>
+        /// <param name="totalFrames">Exact count of usable 4 KB physical frames.</param>
+        /// <returns>Word count aligned up to a multiple of 8 (at least 16).</returns>
+        internal static int ComputeCompactBitmapWordCount(ulong totalFrames)
+        {
+            ulong words = (totalFrames + 63UL) >> 6;
+            words = (words + 7UL) & ~7UL;
+            if (words < 16UL)
+            {
+                words = 16UL;
+            }
+            return (int)words;
+        }
+
+        /// <summary>Returns the lowest searchable bitmap word index for the active region layout.</summary>
+        /// <returns>First word index eligible for allocation scans.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int GetMinSearchWord()
+        {
+            return (_regionCount > 0u && _regionsPhys != 0UL) ? 0 : MinSearchWord;
+        }
+
         /// <summary>Computes the required 8-word-aligned bitmap word count covering <paramref name="maxRamPhys"/> bytes.</summary>
         /// <param name="maxRamPhys">Highest usable RAM physical byte address.</param>
         /// <returns>Word count aligned up to a multiple of 8 and clamped to <see cref="MaxSupportedPhysBytes"/>.</returns>
@@ -289,7 +534,12 @@ namespace Basalt.Kernel.Memory
         internal static bool HasUnprivilegedHeadroom(ulong requiredFrames)
         {
             ulong reserve = RootEmergencyReserveFrames;
-            ulong free = FreeFrameCount;
+            ulong bitmapFree = KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref BitmapFreeFrameCount));
+            if (bitmapFree > reserve && (bitmapFree - reserve) >= requiredFrames)
+            {
+                return true;
+            }
+            ulong free = bitmapFree + ReadMagazineFrameCount();
             if (free <= reserve)
             {
                 return false;
@@ -298,7 +548,7 @@ namespace Basalt.Kernel.Memory
         }
 
         /// <summary>Clears all active per-core magazines while holding <see cref="AllocLock"/>.</summary>
-        /// <param name="resetApArena">True when <see cref="BindDynamicBitmaps"/> is discarding previous AP magazine storage.</param>
+        /// <param name="resetApArena">True when <see cref="BindDynamicBitmaps(ulong, ulong, ulong, int, ulong)"/> is discarding previous AP magazine storage.</param>
         private static void ClearAllMagazinesLocked(bool resetApArena)
         {
             uint cap = MagazineCpuCount;
@@ -310,7 +560,7 @@ namespace Basalt.Kernel.Memory
                     continue;
                 }
                 SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
-                mag->Count = 0u;
+                KernelPlatform.AtomicStoreReleaseU32(&mag->Count, 0u);
                 mag->Hits = 0UL;
                 mag->Spills = 0UL;
                 mag->Drains = 0UL;
@@ -320,7 +570,6 @@ namespace Basalt.Kernel.Memory
                 }
                 IrqSpinLock.Release(&mag->Lock, mTok);
             }
-            KernelPlatform.AtomicStoreReleaseU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 0u);
             if (resetApArena)
             {
                 KernelPlatform.AtomicStoreReleaseU64((ulong*)Unsafe.AsPointer(ref _apMagazinesPhys), 0UL);
@@ -334,18 +583,18 @@ namespace Basalt.Kernel.Memory
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void ReturnFrameToBitmapLocked(ulong* words, ulong phys)
         {
-            ulong frame = phys >> 12;
-            if (frame < (MinUsablePhys >> 12) || frame >= MaxManagedFrames)
+            if (!TryPhysToCompactBit(phys, out ulong bitIdx))
             {
                 return;
             }
-            ulong wordIdx = frame >> 6;
-            ulong bit = 1UL << (int)(frame & 63UL);
+            ulong wordIdx = bitIdx >> 6;
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
             if ((words[wordIdx] & bit) == 0UL)
             {
                 words[wordIdx] |= bit;
                 BitmapFreeFrameCount++;
-                if ((int)wordIdx >= MinSearchWord && (int)wordIdx < _nextSearchWord)
+                int minWord = GetMinSearchWord();
+                if ((int)wordIdx >= minWord && (int)wordIdx < _nextSearchWord)
                 {
                     _nextSearchWord = (int)wordIdx;
                 }
@@ -383,9 +632,8 @@ namespace Basalt.Kernel.Memory
                             ReturnFrameToBitmapLocked(words, phys);
                         }
                     }
-                    mag->Count = 0u;
+                    KernelPlatform.AtomicStoreReleaseU32(&mag->Count, 0u);
                     mag->Drains++;
-                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), unchecked(0u - count));
                     drained += count;
                 }
                 IrqSpinLock.Release(&mag->Lock, mTok);
@@ -419,6 +667,24 @@ namespace Basalt.Kernel.Memory
             int wordCount,
             ulong initialMaxPhysicalAddress)
         {
+            BindDynamicBitmaps(freePhys, seenPhys, quarantinedPhys, 0UL, wordCount, initialMaxPhysicalAddress);
+        }
+
+        /// <summary>Binds boot-proportional physical backing pages for the free, seen, quarantined, and atomic allocated-state bitmaps and clears all entries.</summary>
+        /// <param name="freePhys">4 KB-aligned physical address of the free-frame bitmap.</param>
+        /// <param name="seenPhys">4 KB-aligned physical address of the audit seen-frame bitmap.</param>
+        /// <param name="quarantinedPhys">4 KB-aligned physical address of the IOMMU quarantine bitmap.</param>
+        /// <param name="allocatedPhys">4 KB-aligned physical address of the atomic allocated-state bitmap, or 0 if unbound.</param>
+        /// <param name="wordCount">Number of 64-bit words per bitmap (multiple of 8).</param>
+        /// <param name="initialMaxPhysicalAddress">Initial upper bound for <see cref="MaxPhysicalAddress"/>.</param>
+        internal static void BindDynamicBitmaps(
+            ulong freePhys,
+            ulong seenPhys,
+            ulong quarantinedPhys,
+            ulong allocatedPhys,
+            int wordCount,
+            ulong initialMaxPhysicalAddress)
+        {
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
@@ -426,6 +692,9 @@ namespace Basalt.Kernel.Memory
                 FreeBitmapPhys = freePhys;
                 SeenBitmapPhys = seenPhys;
                 QuarantinedBitmapPhys = quarantinedPhys;
+                AllocatedBitmapPhys = allocatedPhys;
+                _regionsPhys = 0UL;
+                _regionCount = 0u;
                 BitmapWordCount = wordCount;
                 MaxManagedFrames = (ulong)(uint)wordCount * 64UL;
                 BitmapFreeFrameCount = 0;
@@ -439,11 +708,16 @@ namespace Basalt.Kernel.Memory
                 ulong* freeWords = (ulong*)PhysToVirt(freePhys);
                 ulong* seenWords = (ulong*)PhysToVirt(seenPhys);
                 ulong* qWords = (ulong*)PhysToVirt(quarantinedPhys);
+                ulong* allocWords = allocatedPhys != 0UL ? (ulong*)PhysToVirt(allocatedPhys) : null;
                 for (int i = 0; i < wordCount; i++)
                 {
                     freeWords[i] = 0;
                     seenWords[i] = 0;
                     qWords[i] = 0;
+                    if (allocWords != null)
+                    {
+                        allocWords[i] = 0;
+                    }
                 }
                 IrqSpinLock.Release(lk, tok);
             }
@@ -501,13 +775,14 @@ namespace Basalt.Kernel.Memory
             ulong usableEnd = endPhys & ~(Page4K - 1UL);
             int wordCount = ComputeBitmapWordCount(endPhys);
             ulong bytesPerBitmap = ((((ulong)(uint)wordCount * 8UL) + Page4K - 1UL) & ~(Page4K - 1UL));
-            ulong totalBitmapBytes = bytesPerBitmap * 3UL;
+            ulong totalBitmapBytes = bytesPerBitmap * 4UL;
 
             ulong freePhys = (usableEnd > usableStart + totalBitmapBytes) ? (usableEnd - totalBitmapBytes) : usableStart;
             ulong seenPhys = freePhys + bytesPerBitmap;
             ulong qPhys = seenPhys + bytesPerBitmap;
+            ulong allocPhys = qPhys + bytesPerBitmap;
 
-            BindDynamicBitmaps(freePhys, seenPhys, qPhys, wordCount, endPhys);
+            BindDynamicBitmaps(freePhys, seenPhys, qPhys, allocPhys, wordCount, endPhys);
             if (freePhys > usableStart)
             {
                 MarkRangeFree(usableStart, freePhys);
@@ -524,17 +799,13 @@ namespace Basalt.Kernel.Memory
         /// <param name="endPhys">Exclusive end physical address.</param>
         internal static void MarkRangeFree(ulong startPhys, ulong endPhys)
         {
-            ulong startFrame = (startPhys + Page4K - 1) >> 12;
-            ulong endFrame = endPhys >> 12;
-            if (startFrame < (MinUsablePhys >> 12))
+            ulong alignedStart = (startPhys + Page4K - 1UL) & ~(Page4K - 1UL);
+            ulong alignedEnd = endPhys & ~(Page4K - 1UL);
+            if (alignedStart < MinUsablePhys)
             {
-                startFrame = MinUsablePhys >> 12;
+                alignedStart = MinUsablePhys;
             }
-            if (endFrame > MaxManagedFrames)
-            {
-                endFrame = MaxManagedFrames;
-            }
-            if (startFrame >= endFrame)
+            if (alignedStart >= alignedEnd)
             {
                 return;
             }
@@ -544,15 +815,57 @@ namespace Basalt.Kernel.Memory
                 ulong* words = GetFreeBitmapWords();
                 if (words != null)
                 {
-                    for (ulong f = startFrame; f < endFrame; f++)
+                    if (_regionCount > 0u && _regionsPhys != 0UL)
                     {
-                        ulong wordIdx = f >> 6;
-                        ulong bit = 1UL << (int)(f & 63UL);
-                        if ((words[wordIdx] & bit) == 0)
+                        ulong startF = alignedStart >> 12;
+                        ulong endF = alignedEnd >> 12;
+                        PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(_regionsPhys);
+                        for (uint r = 0u; r < _regionCount; r++)
                         {
-                            words[wordIdx] |= bit;
-                            BitmapFreeFrameCount++;
-                            TotalFrameCount++;
+                            ulong rStart = regions[r].BaseFrame;
+                            ulong rEnd = rStart + regions[r].FrameCount;
+                            if (rEnd <= startF)
+                            {
+                                continue;
+                            }
+                            if (rStart >= endF)
+                            {
+                                break;
+                            }
+                            ulong lo = startF > rStart ? startF : rStart;
+                            ulong hi = endF < rEnd ? endF : rEnd;
+                            for (ulong f = lo; f < hi; f++)
+                            {
+                                ulong bitIdx = regions[r].BitmapBaseBit + (f - rStart);
+                                ulong wordIdx = bitIdx >> 6;
+                                ulong bit = 1UL << (int)(bitIdx & 63UL);
+                                if ((words[wordIdx] & bit) == 0UL)
+                                {
+                                    words[wordIdx] |= bit;
+                                    BitmapFreeFrameCount++;
+                                    TotalFrameCount++;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ulong startFrame = alignedStart >> 12;
+                        ulong endFrame = alignedEnd >> 12;
+                        if (endFrame > MaxManagedFrames)
+                        {
+                            endFrame = MaxManagedFrames;
+                        }
+                        for (ulong f = startFrame; f < endFrame; f++)
+                        {
+                            ulong wordIdx = f >> 6;
+                            ulong bit = 1UL << (int)(f & 63UL);
+                            if ((words[wordIdx] & bit) == 0UL)
+                            {
+                                words[wordIdx] |= bit;
+                                BitmapFreeFrameCount++;
+                                TotalFrameCount++;
+                            }
                         }
                     }
                 }
@@ -566,11 +879,7 @@ namespace Basalt.Kernel.Memory
         internal static void MarkRangeReserved(ulong startPhys, ulong endPhys)
         {
             ulong startFrame = startPhys >> 12;
-            ulong endFrame = (endPhys + Page4K - 1) >> 12;
-            if (endFrame > MaxManagedFrames)
-            {
-                endFrame = MaxManagedFrames;
-            }
+            ulong endFrame = (endPhys + Page4K - 1UL) >> 12;
             if (startFrame >= endFrame)
             {
                 return;
@@ -585,15 +894,53 @@ namespace Basalt.Kernel.Memory
                 ulong* words = GetFreeBitmapWords();
                 if (words != null)
                 {
-                    for (ulong f = startFrame; f < endFrame; f++)
+                    if (_regionCount > 0u && _regionsPhys != 0UL)
                     {
-                        ulong wordIdx = f >> 6;
-                        ulong bit = 1UL << (int)(f & 63UL);
-                        if ((words[wordIdx] & bit) != 0)
+                        PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(_regionsPhys);
+                        for (uint r = 0u; r < _regionCount; r++)
                         {
-                            words[wordIdx] &= ~bit;
-                            BitmapFreeFrameCount--;
-                            TotalFrameCount--;
+                            ulong rStart = regions[r].BaseFrame;
+                            ulong rEnd = rStart + regions[r].FrameCount;
+                            if (rEnd <= startFrame)
+                            {
+                                continue;
+                            }
+                            if (rStart >= endFrame)
+                            {
+                                break;
+                            }
+                            ulong lo = startFrame > rStart ? startFrame : rStart;
+                            ulong hi = endFrame < rEnd ? endFrame : rEnd;
+                            for (ulong f = lo; f < hi; f++)
+                            {
+                                ulong bitIdx = regions[r].BitmapBaseBit + (f - rStart);
+                                ulong wordIdx = bitIdx >> 6;
+                                ulong bit = 1UL << (int)(bitIdx & 63UL);
+                                if ((words[wordIdx] & bit) != 0UL)
+                                {
+                                    words[wordIdx] &= ~bit;
+                                    BitmapFreeFrameCount--;
+                                    TotalFrameCount--;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (endFrame > MaxManagedFrames)
+                        {
+                            endFrame = MaxManagedFrames;
+                        }
+                        for (ulong f = startFrame; f < endFrame; f++)
+                        {
+                            ulong wordIdx = f >> 6;
+                            ulong bit = 1UL << (int)(f & 63UL);
+                            if ((words[wordIdx] & bit) != 0UL)
+                            {
+                                words[wordIdx] &= ~bit;
+                                BitmapFreeFrameCount--;
+                                TotalFrameCount--;
+                            }
                         }
                     }
                 }
@@ -601,7 +948,7 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Permanently carves a contiguous zeroed kernel arena of at least <paramref name="byteSize"/> bytes, removing its frames from both free and total counts.</summary>
+        /// <summary>Permanently carves a contiguous zeroed kernel arena of at least <paramref name="byteSize"/> bytes within a single RAM region, removing its frames from both free and total counts.</summary>
         /// <param name="byteSize">Minimum byte size required for the permanent kernel table arena.</param>
         /// <returns>4 KB-aligned physical base address of the carved arena, or 0 if unavailable.</returns>
         internal static ulong CarvePermanentArenaBytes(ulong byteSize)
@@ -617,64 +964,107 @@ namespace Basalt.Kernel.Memory
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
                 ulong* words = GetFreeBitmapWords();
-                if (words != null && BitmapWordCount > MinSearchWord)
+                int minWord = GetMinSearchWord();
+                if (words != null && BitmapWordCount > minWord)
                 {
                     for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        ulong runLen = 0UL;
-                        ulong foundFrame = 0UL;
-                        bool found = false;
-
-                        for (int w = BitmapWordCount - 1; w >= MinSearchWord && !found; w--)
+                        if (_regionCount > 0u && _regionsPhys != 0UL)
                         {
-                            ulong word = words[w];
-                            if (word == 0UL)
+                            PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(_regionsPhys);
+                            for (int r = (int)_regionCount - 1; r >= 0 && phys == 0UL; r--)
                             {
-                                runLen = 0UL;
-                                continue;
-                            }
-                            if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
-                            {
-                                runLen += 64UL;
-                                if (runLen >= frameCount)
+                                if (regions[r].FrameCount < frameCount)
                                 {
-                                    foundFrame = ((ulong)(uint)w << 6) + (runLen - frameCount);
-                                    found = true;
-                                    break;
+                                    continue;
                                 }
-                                continue;
-                            }
-                            for (int b = 63; b >= 0; b--)
-                            {
-                                if (((word >> b) & 1UL) != 0UL)
+                                ulong rBaseBit = regions[r].BitmapBaseBit;
+                                ulong rEndBit = rBaseBit + regions[r].FrameCount;
+                                ulong runLen = 0UL;
+                                for (ulong b = rEndBit; b > rBaseBit; b--)
                                 {
-                                    runLen++;
-                                    if (runLen == frameCount)
+                                    ulong bitIdx = b - 1UL;
+                                    if ((words[bitIdx >> 6] & (1UL << (int)(bitIdx & 63UL))) != 0UL)
                                     {
-                                        foundFrame = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                        runLen++;
+                                        if (runLen == frameCount)
+                                        {
+                                            for (ulong i = 0UL; i < frameCount; i++)
+                                            {
+                                                ulong cf = bitIdx + i;
+                                                words[cf >> 6] &= ~(1UL << (int)(cf & 63UL));
+                                            }
+                                            BitmapFreeFrameCount -= frameCount;
+                                            TotalFrameCount -= frameCount;
+                                            phys = (regions[r].BaseFrame + (bitIdx - rBaseBit)) << 12;
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        runLen = 0UL;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            ulong runLen = 0UL;
+                            ulong foundFrame = 0UL;
+                            bool found = false;
+
+                            for (int w = BitmapWordCount - 1; w >= MinSearchWord && !found; w--)
+                            {
+                                ulong word = words[w];
+                                if (word == 0UL)
+                                {
+                                    runLen = 0UL;
+                                    continue;
+                                }
+                                if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
+                                {
+                                    runLen += 64UL;
+                                    if (runLen >= frameCount)
+                                    {
+                                        foundFrame = ((ulong)(uint)w << 6) + (runLen - frameCount);
                                         found = true;
                                         break;
                                     }
+                                    continue;
                                 }
-                                else
+                                for (int b = 63; b >= 0; b--)
                                 {
-                                    runLen = 0UL;
+                                    if (((word >> b) & 1UL) != 0UL)
+                                    {
+                                        runLen++;
+                                        if (runLen == frameCount)
+                                        {
+                                            foundFrame = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        runLen = 0UL;
+                                    }
                                 }
+                            }
+
+                            if (found)
+                            {
+                                for (ulong i = 0; i < frameCount; i++)
+                                {
+                                    ulong f = foundFrame + i;
+                                    words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                                }
+                                BitmapFreeFrameCount -= frameCount;
+                                TotalFrameCount -= frameCount;
+                                phys = foundFrame << 12;
                             }
                         }
 
-                        if (found)
-                        {
-                            for (ulong i = 0; i < frameCount; i++)
-                            {
-                                ulong f = foundFrame + i;
-                                words[f >> 6] &= ~(1UL << (int)(f & 63UL));
-                            }
-                            BitmapFreeFrameCount -= frameCount;
-                            TotalFrameCount -= frameCount;
-                            phys = foundFrame << 12;
-                        }
-                        else if (attempt == 0 && ReadMagazineFrameCount() > 0UL)
+                        if (phys == 0UL && attempt == 0 && ReadMagazineFrameCount() > 0UL)
                         {
                             DrainAllMagazinesToBitmapLocked();
                         }
@@ -766,20 +1156,25 @@ namespace Basalt.Kernel.Memory
                         violations++;
                         continue;
                     }
-                    ulong frame = phys >> 12;
-                    if (frame < (MinUsablePhys >> 12) || frame >= MaxManagedFrames)
+                    if (!TryPhysToCompactBit(phys, out ulong bitIdx))
                     {
                         violations++;
                         continue;
                     }
-                    int wordIdx = (int)(frame >> 6);
+                    int wordIdx = (int)(bitIdx >> 6);
                     if (wordIdx >= usedWords)
                     {
                         violations++;
                         continue;
                     }
-                    ulong bit = 1UL << (int)(frame & 63UL);
+                    ulong bit = 1UL << (int)(bitIdx & 63UL);
                     if ((freeWords[wordIdx] & bit) != 0UL || (seenWords[wordIdx] & bit) != 0UL)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    uint* allocWords = GetAllocatedBitmapWords();
+                    if (allocWords != null && (KernelPlatform.AtomicLoadAcquireU32(allocWords + (bitIdx >> 5)) & (1u << (int)(bitIdx & 31UL))) != 0u)
                     {
                         violations++;
                         continue;
@@ -825,15 +1220,16 @@ namespace Basalt.Kernel.Memory
         /// <returns>4 KB-aligned physical address, or 0 if the bitmap has no free frames.</returns>
         private static ulong TryAllocBitmapFrame4KLocked(ulong* words)
         {
-            int searchableWords = BitmapWordCount - MinSearchWord;
+            int minWord = GetMinSearchWord();
+            int searchableWords = BitmapWordCount - minWord;
             if (words == null || searchableWords <= 0)
             {
                 return 0UL;
             }
             int start = _nextSearchWord;
-            if (start < MinSearchWord || start >= BitmapWordCount)
+            if (start < minWord || start >= BitmapWordCount)
             {
-                start = MinSearchWord;
+                start = minWord;
             }
             for (int offset = 0; offset < searchableWords; offset++)
             {
@@ -852,7 +1248,9 @@ namespace Basalt.Kernel.Memory
                 words[w] = word & ~bit;
                 BitmapFreeFrameCount--;
                 _nextSearchWord = w;
-                return (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
+                ulong bitIdx = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                SetAllocatedBitAtomic(bitIdx);
+                return CompactBitToPhys(bitIdx);
             }
             return 0UL;
         }
@@ -865,14 +1263,19 @@ namespace Basalt.Kernel.Memory
             if (mag != null)
             {
                 SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
-                if (mag->Count > 0u)
+                uint count = mag->Count;
+                if (count > 0u)
                 {
-                    mag->Count--;
-                    ulong cached = mag->Frames[mag->Count];
-                    mag->Frames[mag->Count] = 0UL;
+                    uint newCount = count - 1u;
+                    ulong cached = mag->Frames[newCount];
+                    mag->Frames[newCount] = 0UL;
+                    KernelPlatform.AtomicStoreReleaseU32(&mag->Count, newCount);
                     mag->Hits++;
-                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 0xFFFF_FFFFu);
                     IrqSpinLock.Release(&mag->Lock, mTok);
+                    if (TryPhysToCompactBit(cached, out ulong cachedBit))
+                    {
+                        SetAllocatedBitAtomic(cachedBit);
+                    }
                     return cached;
                 }
                 IrqSpinLock.Release(&mag->Lock, mTok);
@@ -919,90 +1322,138 @@ namespace Basalt.Kernel.Memory
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
                 ulong* words = GetFreeBitmapWords();
-                if (words != null && BitmapWordCount > MinSearchWord)
+                int minWord = GetMinSearchWord();
+                if (words != null && BitmapWordCount > minWord)
                 {
                     for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        int startWord = _nextSearchWord;
-                        if (startWord < MinSearchWord || startWord >= BitmapWordCount)
+                        if (_regionCount > 0u && _regionsPhys != 0UL)
                         {
-                            startWord = MinSearchWord;
-                        }
-
-                        ulong foundFrame = 0;
-                        bool found = false;
-
-                        for (int pass = 0; pass < 2 && !found; pass++)
-                        {
-                            int beginW = pass == 0 ? startWord : MinSearchWord;
-                            int endW = pass == 0 ? BitmapWordCount : (startWord < (BitmapWordCount - 1) ? startWord + 1 : BitmapWordCount);
-                            ulong runStart = 0;
-                            uint runLen = 0;
-
-                            for (int w = beginW; w < endW; w++)
+                            PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(_regionsPhys);
+                            for (uint r = 0u; r < _regionCount && phys == 0UL; r++)
                             {
-                                ulong word = words[w];
-                                if (word == 0)
+                                if (regions[r].FrameCount < frameCount)
                                 {
-                                    runLen = 0;
                                     continue;
                                 }
-                                if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
+                                ulong rBase = regions[r].BitmapBaseBit;
+                                ulong rEnd = rBase + regions[r].FrameCount;
+                                ulong runStart = 0UL;
+                                uint runLen = 0u;
+                                for (ulong bitIdx = rBase; bitIdx < rEnd; bitIdx++)
                                 {
-                                    if (runLen == 0)
+                                    if ((words[bitIdx >> 6] & (1UL << (int)(bitIdx & 63UL))) != 0UL)
                                     {
-                                        runStart = (ulong)(uint)w << 6;
-                                    }
-                                    runLen += 64u;
-                                    if (runLen >= frameCount)
-                                    {
-                                        foundFrame = runStart;
-                                        found = true;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                for (int b = 0; b < 64; b++)
-                                {
-                                    if (((word >> b) & 1UL) != 0)
-                                    {
-                                        if (runLen == 0)
+                                        if (runLen == 0u)
                                         {
-                                            runStart = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                            runStart = bitIdx;
                                         }
                                         runLen++;
                                         if (runLen == frameCount)
                                         {
-                                            foundFrame = runStart;
-                                            found = true;
+                                            for (uint i = 0u; i < frameCount; i++)
+                                            {
+                                                ulong f = runStart + i;
+                                                words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                                                SetAllocatedBitAtomic(f);
+                                            }
+                                            BitmapFreeFrameCount -= frameCount;
+                                            phys = (regions[r].BaseFrame + (runStart - rBase)) << 12;
                                             break;
                                         }
                                     }
                                     else
                                     {
-                                        runLen = 0;
+                                        runLen = 0u;
                                     }
                                 }
-                                if (found)
+                            }
+                        }
+                        else
+                        {
+                            int startWord = _nextSearchWord;
+                            if (startWord < MinSearchWord || startWord >= BitmapWordCount)
+                            {
+                                startWord = MinSearchWord;
+                            }
+
+                            ulong foundFrame = 0;
+                            bool found = false;
+
+                            for (int pass = 0; pass < 2 && !found; pass++)
+                            {
+                                int beginW = pass == 0 ? startWord : MinSearchWord;
+                                int endW = pass == 0 ? BitmapWordCount : (startWord < (BitmapWordCount - 1) ? startWord + 1 : BitmapWordCount);
+                                ulong runStart = 0;
+                                uint runLen = 0;
+
+                                for (int w = beginW; w < endW; w++)
                                 {
-                                    break;
+                                    ulong word = words[w];
+                                    if (word == 0)
+                                    {
+                                        runLen = 0;
+                                        continue;
+                                    }
+                                    if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
+                                    {
+                                        if (runLen == 0)
+                                        {
+                                            runStart = (ulong)(uint)w << 6;
+                                        }
+                                        runLen += 64u;
+                                        if (runLen >= frameCount)
+                                        {
+                                            foundFrame = runStart;
+                                            found = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    for (int b = 0; b < 64; b++)
+                                    {
+                                        if (((word >> b) & 1UL) != 0)
+                                        {
+                                            if (runLen == 0)
+                                            {
+                                                runStart = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                            }
+                                            runLen++;
+                                            if (runLen == frameCount)
+                                            {
+                                                foundFrame = runStart;
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            runLen = 0;
+                                        }
+                                    }
+                                    if (found)
+                                    {
+                                        break;
+                                    }
                                 }
+                            }
+
+                            if (found)
+                            {
+                                for (uint i = 0; i < frameCount; i++)
+                                {
+                                    ulong f = foundFrame + i;
+                                    words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                                    SetAllocatedBitAtomic(f);
+                                }
+                                BitmapFreeFrameCount -= frameCount;
+                                int nextW = (int)((foundFrame + frameCount) >> 6);
+                                _nextSearchWord = nextW >= MinSearchWord && nextW < BitmapWordCount ? nextW : MinSearchWord;
+                                phys = foundFrame << 12;
                             }
                         }
 
-                        if (found)
-                        {
-                            for (uint i = 0; i < frameCount; i++)
-                            {
-                                ulong f = foundFrame + i;
-                                words[f >> 6] &= ~(1UL << (int)(f & 63UL));
-                            }
-                            BitmapFreeFrameCount -= frameCount;
-                            int nextW = (int)((foundFrame + frameCount) >> 6);
-                            _nextSearchWord = nextW >= MinSearchWord && nextW < BitmapWordCount ? nextW : MinSearchWord;
-                            phys = foundFrame << 12;
-                        }
-                        else if (attempt == 0 && ReadMagazineFrameCount() > 0UL)
+                        if (phys == 0UL && attempt == 0 && ReadMagazineFrameCount() > 0UL)
                         {
                             DrainAllMagazinesToBitmapLocked();
                         }
@@ -1026,16 +1477,11 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Zeroes and caches a previously allocated 4 KB physical frame in the local per-core magazine, spilling half to the global bitmap on overflow.</summary>
+        /// <summary>Zeroes and caches a previously allocated 4 KB physical frame in the local per-core magazine, guarding cross-CPU double frees via an atomic allocated-state bit clear.</summary>
         /// <param name="phys">The 4 KB-aligned physical address to release.</param>
         internal static void FreeFrame4K(ulong phys)
         {
-            if ((phys & (Page4K - 1UL)) != 0UL)
-            {
-                return;
-            }
-            ulong frame = phys >> 12;
-            if (frame < (MinUsablePhys >> 12) || frame >= MaxManagedFrames)
+            if (!TryPhysToCompactBit(phys, out ulong bitIdx))
             {
                 return;
             }
@@ -1044,11 +1490,26 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
-            ulong wordIdx = frame >> 6;
-            ulong bit = 1UL << (int)(frame & 63UL);
-            if ((KernelPlatform.AtomicLoadAcquireU64(words + wordIdx) & bit) != 0UL)
+            ulong wordIdx = bitIdx >> 6;
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
+            if (AllocatedBitmapPhys != 0UL)
             {
-                return;
+                if (!TryAtomicClearAllocatedBit(bitIdx))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                if ((KernelPlatform.AtomicLoadAcquireU64(words + wordIdx) & bit) != 0UL)
+                {
+                    return;
+                }
+                ulong* qWords = GetQuarantinedBitmapWords();
+                if (qWords != null && (KernelPlatform.AtomicLoadAcquireU64(qWords + wordIdx) & bit) != 0UL)
+                {
+                    return;
+                }
             }
 
             FrameMagazine* mag = GetMagazineForCpu(KernelPlatform.GetCurrentCpuId());
@@ -1056,20 +1517,11 @@ namespace Basalt.Kernel.Memory
             {
                 SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
                 uint count = mag->Count;
-                for (uint i = 0u; i < count; i++)
-                {
-                    if (mag->Frames[i] == phys)
-                    {
-                        IrqSpinLock.Release(&mag->Lock, mTok);
-                        return;
-                    }
-                }
                 if (count < (uint)MagazineCapacity)
                 {
                     KernelPlatform.ZeroPage4K(PhysToVirt(phys));
                     mag->Frames[count] = phys;
-                    mag->Count = count + 1u;
-                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 1u);
+                    KernelPlatform.AtomicStoreReleaseU32(&mag->Count, count + 1u);
                     IrqSpinLock.Release(&mag->Lock, mTok);
                     return;
                 }
@@ -1086,47 +1538,33 @@ namespace Basalt.Kernel.Memory
                     {
                         SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
                         uint count = mag->Count;
-                        bool duplicate = false;
-                        for (uint i = 0u; i < count; i++)
+                        if (count >= (uint)MagazineCapacity)
                         {
-                            if (mag->Frames[i] == phys)
+                            uint spillCount = count >= (uint)MagazineSpillBatch ? (uint)MagazineSpillBatch : count;
+                            uint remain = count - spillCount;
+                            for (uint i = 0u; i < spillCount; i++)
                             {
-                                duplicate = true;
-                                break;
+                                ulong spilledPhys = mag->Frames[i];
+                                if (spilledPhys != 0UL)
+                                {
+                                    ReturnFrameToBitmapLocked(words, spilledPhys);
+                                }
                             }
-                        }
-                        if (!duplicate)
-                        {
-                            if (count >= (uint)MagazineCapacity)
+                            for (uint i = 0u; i < remain; i++)
                             {
-                                uint spillCount = count >= (uint)MagazineSpillBatch ? (uint)MagazineSpillBatch : count;
-                                uint remain = count - spillCount;
-                                for (uint i = 0u; i < spillCount; i++)
-                                {
-                                    ulong spilledPhys = mag->Frames[i];
-                                    if (spilledPhys != 0UL)
-                                    {
-                                        ReturnFrameToBitmapLocked(words, spilledPhys);
-                                    }
-                                }
-                                for (uint i = 0u; i < remain; i++)
-                                {
-                                    mag->Frames[i] = mag->Frames[i + spillCount];
-                                }
-                                for (uint i = remain; i < count; i++)
-                                {
-                                    mag->Frames[i] = 0UL;
-                                }
-                                mag->Count = remain;
-                                mag->Spills++;
-                                KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), unchecked(0u - spillCount));
-                                count = remain;
+                                mag->Frames[i] = mag->Frames[i + spillCount];
                             }
-                            KernelPlatform.ZeroPage4K(PhysToVirt(phys));
-                            mag->Frames[count] = phys;
-                            mag->Count = count + 1u;
-                            KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 1u);
+                            for (uint i = remain; i < count; i++)
+                            {
+                                mag->Frames[i] = 0UL;
+                            }
+                            KernelPlatform.AtomicStoreReleaseU32(&mag->Count, remain);
+                            mag->Spills++;
+                            count = remain;
                         }
+                        KernelPlatform.ZeroPage4K(PhysToVirt(phys));
+                        mag->Frames[count] = phys;
+                        KernelPlatform.AtomicStoreReleaseU32(&mag->Count, count + 1u);
                         IrqSpinLock.Release(&mag->Lock, mTok);
                     }
                     else
@@ -1147,45 +1585,93 @@ namespace Basalt.Kernel.Memory
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
                 ulong* words = GetFreeBitmapWords();
-                int slotCount = (BitmapWordCount - MinSearchWord) / 8;
-                if (words != null && slotCount > 0)
+                if (words != null)
                 {
                     for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        int startW = _nextSearchWord2M;
-                        if (startW < MinSearchWord || startW > BitmapWordCount - 8 || (startW & 7) != 0)
+                        if (_regionCount > 0u && _regionsPhys != 0UL)
                         {
-                            startW = MinSearchWord;
-                        }
-                        for (int idx = 0; idx < slotCount; idx++)
-                        {
-                            int w = startW + (idx * 8);
-                            if (w >= BitmapWordCount)
+                            PhysRamRegion* regions = (PhysRamRegion*)PhysToVirt(_regionsPhys);
+                            for (uint r = 0u; r < _regionCount && phys == 0UL; r++)
                             {
-                                w -= slotCount * 8;
-                            }
-                            bool allFree = true;
-                            for (int k = 0; k < 8; k++)
-                            {
-                                if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                                ulong rStartF = regions[r].BaseFrame;
+                                ulong rEndF = rStartF + regions[r].FrameCount;
+                                ulong candF = (rStartF + 511UL) & ~511UL;
+                                while (candF + 512UL <= rEndF)
                                 {
-                                    allFree = false;
+                                    ulong baseBit = regions[r].BitmapBaseBit + (candF - rStartF);
+                                    bool allFree = true;
+                                    for (ulong k = 0UL; k < 512UL; k++)
+                                    {
+                                        ulong bi = baseBit + k;
+                                        if ((words[bi >> 6] & (1UL << (int)(bi & 63UL))) == 0UL)
+                                        {
+                                            allFree = false;
+                                            break;
+                                        }
+                                    }
+                                    if (allFree)
+                                    {
+                                        for (ulong k = 0UL; k < 512UL; k++)
+                                        {
+                                            ulong bi = baseBit + k;
+                                            words[bi >> 6] &= ~(1UL << (int)(bi & 63UL));
+                                            SetAllocatedBitAtomic(bi);
+                                        }
+                                        BitmapFreeFrameCount -= 512UL;
+                                        phys = candF << 12;
+                                        break;
+                                    }
+                                    candF += 512UL;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            int slotCount = (BitmapWordCount - MinSearchWord) / 8;
+                            if (slotCount > 0)
+                            {
+                                int startW = _nextSearchWord2M;
+                                if (startW < MinSearchWord || startW > BitmapWordCount - 8 || (startW & 7) != 0)
+                                {
+                                    startW = MinSearchWord;
+                                }
+                                for (int idx = 0; idx < slotCount; idx++)
+                                {
+                                    int w = startW + (idx * 8);
+                                    if (w >= BitmapWordCount)
+                                    {
+                                        w -= slotCount * 8;
+                                    }
+                                    bool allFree = true;
+                                    for (int k = 0; k < 8; k++)
+                                    {
+                                        if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                                        {
+                                            allFree = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!allFree)
+                                    {
+                                        continue;
+                                    }
+                                    for (int k = 0; k < 8; k++)
+                                    {
+                                        words[w + k] = 0;
+                                    }
+                                    ulong baseBit = (ulong)(uint)w << 6;
+                                    for (ulong k = 0UL; k < 512UL; k++)
+                                    {
+                                        SetAllocatedBitAtomic(baseBit + k);
+                                    }
+                                    BitmapFreeFrameCount -= 512UL;
+                                    int nextW = w + 8;
+                                    _nextSearchWord2M = nextW < BitmapWordCount ? nextW : MinSearchWord;
+                                    phys = baseBit << 12;
                                     break;
                                 }
                             }
-                            if (!allFree)
-                            {
-                                continue;
-                            }
-                            for (int k = 0; k < 8; k++)
-                            {
-                                words[w + k] = 0;
-                            }
-                            BitmapFreeFrameCount -= 512UL;
-                            int nextW = w + 8;
-                            _nextSearchWord2M = nextW < BitmapWordCount ? nextW : MinSearchWord;
-                            phys = ((ulong)w << 6) << 12;
-                            break;
                         }
                         if (phys == 0UL && attempt == 0 && ReadMagazineFrameCount() > 0UL)
                         {
@@ -1219,10 +1705,18 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
-            ulong startFrame = phys >> 12;
-            if (startFrame < (MinUsablePhys >> 12) || (startFrame + 512UL) > MaxManagedFrames)
+            if (!TryPhysToCompactBit(phys, out ulong startBit) || (startBit & 63UL) != 0UL || (startBit + 512UL) > MaxManagedFrames)
             {
                 return;
+            }
+            ulong startWord = startBit >> 6;
+            if (AllocatedBitmapPhys != 0UL)
+            {
+                ulong* allocWords = (ulong*)PhysToVirt(AllocatedBitmapPhys);
+                for (ulong k = 0; k < 8; k++)
+                {
+                    KernelPlatform.AtomicAndU64(allocWords + startWord + k, 0UL);
+                }
             }
             fixed (TicketSpinLock* lk = &AllocLock)
             {
@@ -1230,7 +1724,6 @@ namespace Basalt.Kernel.Memory
                 ulong* words = GetFreeBitmapWords();
                 if (words != null)
                 {
-                    ulong startWord = startFrame >> 6;
                     for (ulong k = 0; k < 8; k++)
                     {
                         ulong prev = words[startWord + k];

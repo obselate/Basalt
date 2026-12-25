@@ -131,7 +131,7 @@ namespace Basalt.Kernel.Arch.X86_64
             if (PhysicalAllocator.FreeBitmapPhys != 0UL)
             {
                 ulong bmpBytes = (((ulong)(uint)PhysicalAllocator.BitmapWordCount * 8UL) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
-                EnsureDualMapped2M(PhysicalAllocator.FreeBitmapPhys, PhysicalAllocator.FreeBitmapPhys + (bmpBytes * 3UL), lowIdentityLimit, rwNx2M);
+                EnsureDualMapped2M(PhysicalAllocator.FreeBitmapPhys, PhysicalAllocator.FreeBitmapPhys + (bmpBytes * 4UL), lowIdentityLimit, rwNx2M);
             }
 
             if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)

@@ -170,11 +170,17 @@ namespace Basalt.Kernel.Io
         /// <summary>Stride multiplier in bytes applied to VirtIO queue notify_off indices.</summary>
         internal uint VirtioNotifyMultiplier;
 
+        /// <summary>One-based binding ID of the root node in this device's balanced AVL IOVA interval tree, or 0 when empty.</summary>
+        internal uint IovaTreeRoot;
+
+        /// <summary>One-based binding ID of the head node in this device's active DMA binding linked list, or 0 when empty.</summary>
+        internal uint FirstBindingId;
+
         /// <summary>Byte offset of the VirtIO device configuration region within <see cref="VirtioDeviceCfgBar"/>.</summary>
         internal uint VirtioDeviceCfgOffset;
     }
 
-    /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain.</summary>
+    /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain and balanced AVL interval tree.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct DmaBindingEntry
     {
@@ -210,6 +216,24 @@ namespace Basalt.Kernel.Io
 
         /// <summary>4 KB-aligned I/O virtual base address mapped in the device SLPT.</summary>
         internal ulong IovaBase;
+
+        /// <summary>One-based binding ID of the left child in the device's AVL IOVA interval tree, or 0.</summary>
+        internal uint LeftId;
+
+        /// <summary>One-based binding ID of the right child in the device's AVL IOVA interval tree, or 0.</summary>
+        internal uint RightId;
+
+        /// <summary>One-based binding ID of the parent node in the device's AVL IOVA interval tree, or 0 at root.</summary>
+        internal uint ParentId;
+
+        /// <summary>Balanced AVL subtree height (1 for a leaf node).</summary>
+        internal int Height;
+
+        /// <summary>One-based next binding ID in the global free list when inactive, or in the per-device active list when active.</summary>
+        internal uint NextFreeOrDevId;
+
+        /// <summary>One-based previous binding ID in the per-device active list, or 0 at head.</summary>
+        internal uint PrevOnDevId;
     }
 
     /// <summary>Tracks one kernel-mediated PCIe MSI-X interrupt event bound to an IRTE and CPU IDT vector.</summary>

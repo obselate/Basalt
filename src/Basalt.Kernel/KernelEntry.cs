@@ -78,36 +78,50 @@ namespace Basalt.Kernel
                 probeSize = 4096;
             }
 
+            nuint initialBytes = probeSize + (probeDesc * 64) + 65536;
+            ulong initialPages = ((ulong)initialBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
+            if (initialPages < 16UL)
+            {
+                initialPages = 16UL;
+            }
+            ulong initPhys = 0x0000_0000_FFFF_F000UL;
+            if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)initialPages, &initPhys) != 0 || initPhys == 0UL)
+            {
+                initPhys = 0UL;
+                if (bs->AllocatePages(AllocateAnyPages, EfiLoaderData, (nuint)initialPages, &initPhys) != 0 || initPhys == 0UL)
+                {
+                    return false;
+                }
+            }
+            bufPhys = initPhys;
+            bufPages = initialPages;
+
+            bool exitAttempted = false;
             for (int attempt = 0; attempt < 12; attempt++)
             {
-                nuint neededBytes = probeSize + (probeDesc * 16);
-                ulong neededPages = ((ulong)neededBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
-                if (neededPages < 2UL)
+                if (!exitAttempted)
                 {
-                    neededPages = 2UL;
-                }
-
-                if (bufPhys == 0UL || neededPages > bufPages)
-                {
-                    if (bufPhys != 0UL)
+                    nuint neededBytes = probeSize + (probeDesc * 64) + 65536;
+                    ulong neededPages = ((ulong)neededBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
+                    if (neededPages > bufPages)
                     {
                         bs->FreePages(bufPhys, (nuint)bufPages);
                         bufPhys = 0UL;
                         bufPages = 0UL;
-                    }
-                    ulong allocPhys = 0x0000_0000_FFFF_F000UL;
-                    ulong allocStatus = bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)neededPages, &allocPhys);
-                    if (allocStatus != 0 || allocPhys == 0UL)
-                    {
-                        allocPhys = 0UL;
-                        allocStatus = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, (nuint)neededPages, &allocPhys);
+                        ulong allocPhys = 0x0000_0000_FFFF_F000UL;
+                        ulong allocStatus = bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)neededPages, &allocPhys);
                         if (allocStatus != 0 || allocPhys == 0UL)
                         {
-                            return false;
+                            allocPhys = 0UL;
+                            allocStatus = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, (nuint)neededPages, &allocPhys);
+                            if (allocStatus != 0 || allocPhys == 0UL)
+                            {
+                                return false;
+                            }
                         }
+                        bufPhys = allocPhys;
+                        bufPages = neededPages;
                     }
-                    bufPhys = allocPhys;
-                    bufPages = neededPages;
                 }
 
                 nuint size = (nuint)(bufPages * PhysicalAllocator.Page4K);
@@ -118,6 +132,10 @@ namespace Basalt.Kernel
                 ulong getStatus = bs->GetMemoryMap(&size, (void*)bufPhys, &mapKey, &descSize, &descVersion);
                 if (getStatus == EfiBufferTooSmall)
                 {
+                    if (exitAttempted)
+                    {
+                        return false;
+                    }
                     probeSize = size;
                     if (descSize != 0)
                     {
@@ -130,6 +148,7 @@ namespace Basalt.Kernel
                     continue;
                 }
 
+                exitAttempted = true;
                 ulong exitStatus = bs->ExitBootServices(imageHandle, mapKey);
                 if (exitStatus == 0)
                 {
@@ -139,14 +158,9 @@ namespace Basalt.Kernel
                     descriptorSize = descSize;
                     return true;
                 }
-                probeSize = size;
-                if (descSize != 0)
-                {
-                    probeDesc = descSize;
-                }
             }
 
-            if (bufPhys != 0UL)
+            if (!exitAttempted && bufPhys != 0UL)
             {
                 bs->FreePages(bufPhys, (nuint)bufPages);
             }
@@ -164,11 +178,14 @@ namespace Basalt.Kernel
             FlightRecorder.Reset(ArchHal.ExpectedPeMachine);
             ArchHal.SerialWriteLine("[BASALT] Early boot start");
 
-            if (systemTable == null || systemTable->BootServices == null)
+            const ulong EfiSystemTableSignature = 0x5453_5953_2049_4249UL;
+            if (systemTable == null || systemTable->Signature != EfiSystemTableSignature || systemTable->BootServices == null)
             {
                 ArchHal.SerialWriteLine("[FAIL] Invalid EFI_SYSTEM_TABLE");
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
+
+            ArchHal.InitializeEarlyAcpiConsole(systemTable);
 
             const uint MinUefiRevision = 2u << 16;
             uint uefiRevision = systemTable->Revision;

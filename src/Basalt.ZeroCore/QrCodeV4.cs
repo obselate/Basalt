@@ -33,19 +33,15 @@ namespace Basalt.ZeroCore
 
         /// <summary>Encodes up to 78 payload bytes into a scannable Version 4-L QR Code matrix using mask pattern 0.</summary>
         /// <param name="payload">Pointer to raw ASCII or UTF-8 payload bytes.</param>
-        /// <param name="length">Payload byte length (clamped to 0..78).</param>
+        /// <param name="length">Payload byte length (0..78). Lengths above 78 return false.</param>
         /// <param name="matrix">Receives the encoded 33x33 dark/light module matrix.</param>
-        /// <returns>True when encoding completed cleanly.</returns>
+        /// <returns>True when encoding completed cleanly, or false when input is null or exceeds 78 bytes.</returns>
         public static bool Encode(byte* payload, int length, out QrMatrix33 matrix)
         {
             matrix = default;
-            if (length < 0 || (length > 0 && payload == null))
+            if (length < 0 || length > MaxPayloadBytes || (length > 0 && payload == null))
             {
                 return false;
-            }
-            if (length > MaxPayloadBytes)
-            {
-                length = MaxPayloadBytes;
             }
 
             byte* codewords = stackalloc byte[TotalCodewordCount];

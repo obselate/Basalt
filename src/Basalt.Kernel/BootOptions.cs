@@ -83,47 +83,10 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            bool appliedAny = false;
-            int pos = 0;
-            while (pos < length)
-            {
-                while (pos < length && IsSpace((char)data[pos]))
-                {
-                    pos++;
-                }
-                if (pos >= length)
-                {
-                    break;
-                }
-                if (data[pos] == (byte)'#')
-                {
-                    while (pos < length && data[pos] != (byte)'\n')
-                    {
-                        pos++;
-                    }
-                    continue;
-                }
-
-                int tokenStart = pos;
-                while (pos < length && !IsSpace((char)data[pos]))
-                {
-                    pos++;
-                }
-                int tokenLen = pos - tokenStart;
-                if (ApplyAsciiToken(data + tokenStart, tokenLen, ref config))
-                {
-                    appliedAny = true;
-                }
-            }
-
-            if (appliedAny)
-            {
-                config.Source = source;
-            }
-            return appliedAny;
+            return ParseBuffer(data, null, length, source, ref config);
         }
 
-        /// <summary>Parses UTF-16 key-value pairs such as UEFI LoadOptions into <paramref name="config"/>.</summary>
+        /// <summary>Parses UTF-16 key-value pairs such as UEFI LoadOptions into <paramref name="config"/> without fixed-length truncation.</summary>
         /// <param name="data">Pointer to the UTF-16 character buffer.</param>
         /// <param name="charCount">Number of UTF-16 code units in <paramref name="data"/>.</param>
         /// <param name="source">Configuration source tag recorded when at least one known option is parsed.</param>
@@ -136,19 +99,109 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            byte* scratch = stackalloc byte[512];
-            int count = charCount < 512 ? charCount : 512;
-            int outLen = 0;
-            for (int i = 0; i < count; i++)
+            return ParseBuffer(null, data, charCount, source, ref config);
+        }
+
+        /// <summary>Parses ASCII or UTF-16 key-value pairs directly from the caller buffer with zero truncation.</summary>
+        /// <param name="ascii">Pointer to ASCII bytes, or null when parsing UTF-16.</param>
+        /// <param name="utf16">Pointer to UTF-16 code units, or null when parsing ASCII.</param>
+        /// <param name="length">Number of elements in the active input buffer.</param>
+        /// <param name="source">Configuration source tag recorded when at least one known option is parsed.</param>
+        /// <param name="config">Configuration structure updated in place.</param>
+        /// <returns>True if at least one recognized key-value pair was applied.</returns>
+        private static bool ParseBuffer(byte* ascii, char* utf16, int length, BootConfigSource source, ref BootConfig config)
+        {
+            bool appliedAny = false;
+            int pos = 0;
+            while (pos < length)
             {
-                char c = data[i];
-                if (c == '\0')
+                while (pos < length)
+                {
+                    if (utf16 != null && utf16[pos] == '\0')
+                    {
+                        pos = length;
+                        break;
+                    }
+                    if (!IsSpaceAt(ascii, utf16, pos))
+                    {
+                        break;
+                    }
+                    pos++;
+                }
+                if (pos >= length)
                 {
                     break;
                 }
-                scratch[outLen++] = c < 128 ? (byte)c : (byte)' ';
+                if (ReadAsciiByte(ascii, utf16, pos) == (byte)'#')
+                {
+                    while (pos < length)
+                    {
+                        if (utf16 != null && utf16[pos] == '\0')
+                        {
+                            pos = length;
+                            break;
+                        }
+                        if (ReadAsciiByte(ascii, utf16, pos) == (byte)'\n')
+                        {
+                            break;
+                        }
+                        pos++;
+                    }
+                    continue;
+                }
+
+                int tokenStart = pos;
+                while (pos < length)
+                {
+                    if (utf16 != null && utf16[pos] == '\0')
+                    {
+                        break;
+                    }
+                    if (IsSpaceAt(ascii, utf16, pos))
+                    {
+                        break;
+                    }
+                    pos++;
+                }
+                int tokenLen = pos - tokenStart;
+                byte* tokAscii = ascii != null ? (ascii + tokenStart) : null;
+                char* tokUtf16 = utf16 != null ? (utf16 + tokenStart) : null;
+                if (ApplyToken(tokAscii, tokUtf16, tokenLen, ref config))
+                {
+                    appliedAny = true;
+                }
             }
-            return ParseAscii(scratch, outLen, source, ref config);
+
+            if (appliedAny)
+            {
+                config.Source = source;
+            }
+            return appliedAny;
+        }
+
+        /// <summary>Reads one ASCII byte from either an ASCII buffer or a UTF-16 buffer, mapping non-ASCII code units to space.</summary>
+        /// <param name="ascii">ASCII pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 pointer, or null when reading ASCII.</param>
+        /// <param name="index">Element index.</param>
+        /// <returns>ASCII byte value.</returns>
+        private static byte ReadAsciiByte(byte* ascii, char* utf16, int index)
+        {
+            if (ascii != null)
+            {
+                return ascii[index];
+            }
+            char c = utf16[index];
+            return c < 128 ? (byte)c : (byte)' ';
+        }
+
+        /// <summary>Checks whether the element at <paramref name="index"/> is a token delimiter.</summary>
+        /// <param name="ascii">ASCII pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 pointer, or null when reading ASCII.</param>
+        /// <param name="index">Element index.</param>
+        /// <returns>True when the element acts as whitespace.</returns>
+        private static bool IsSpaceAt(byte* ascii, char* utf16, int index)
+        {
+            return IsSpace((char)ReadAsciiByte(ascii, utf16, index));
         }
 
         /// <summary>Packs up to 8 uppercase ASCII stem characters from an image name into a little-endian 64-bit tag.</summary>
@@ -161,10 +214,24 @@ namespace Basalt.Kernel
             {
                 return 0UL;
             }
+            return PackImageStemTagBuffer(ptr, null, len);
+        }
+
+        /// <summary>Packs up to 8 uppercase ASCII stem characters from either an ASCII or UTF-16 slice into a little-endian 64-bit tag.</summary>
+        /// <param name="ascii">ASCII pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 pointer, or null when reading ASCII.</param>
+        /// <param name="len">Length of the input slice.</param>
+        /// <returns>Packed 64-bit image tag, or 0 if invalid.</returns>
+        private static ulong PackImageStemTagBuffer(byte* ascii, char* utf16, int len)
+        {
+            if ((ascii == null && utf16 == null) || len <= 0)
+            {
+                return 0UL;
+            }
             int lastDot = -1;
             for (int i = 0; i < len; i++)
             {
-                if (ptr[i] == (byte)'.')
+                if (ReadAsciiByte(ascii, utf16, i) == (byte)'.')
                 {
                     lastDot = i;
                 }
@@ -178,7 +245,7 @@ namespace Basalt.Kernel
             ulong tag = 0UL;
             for (int i = 0; i < copyLen; i++)
             {
-                byte b = ptr[i];
+                byte b = ReadAsciiByte(ascii, utf16, i);
                 if (b >= (byte)'a' && b <= (byte)'z')
                 {
                     b = (byte)(b - 32);
@@ -208,12 +275,13 @@ namespace Basalt.Kernel
             return b >= (byte)'A' && b <= (byte)'Z' ? (byte)(b + 32) : b;
         }
 
-        /// <summary>Performs a case-insensitive comparison between an ASCII buffer slice and a literal string.</summary>
-        /// <param name="ptr">Pointer to the ASCII slice.</param>
-        /// <param name="len">Length of the ASCII slice in bytes.</param>
+        /// <summary>Performs a case-insensitive comparison between an ASCII or UTF-16 buffer slice and a literal string.</summary>
+        /// <param name="ascii">ASCII pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 pointer, or null when reading ASCII.</param>
+        /// <param name="len">Length of the slice in elements.</param>
         /// <param name="literal">Expected lowercase literal.</param>
         /// <returns>True if the slice matches <paramref name="literal"/>.</returns>
-        private static bool EqualsIgnoreCase(byte* ptr, int len, string literal)
+        private static bool EqualsIgnoreCase(byte* ascii, char* utf16, int len, string literal)
         {
             if (len != literal.Length)
             {
@@ -223,7 +291,7 @@ namespace Basalt.Kernel
             {
                 for (int i = 0; i < len; i++)
                 {
-                    if (ToLowerAscii(ptr[i]) != (byte)lit[i])
+                    if (ToLowerAscii(ReadAsciiByte(ascii, utf16, i)) != (byte)lit[i])
                     {
                         return false;
                     }
@@ -232,12 +300,13 @@ namespace Basalt.Kernel
             return true;
         }
 
-        /// <summary>Parses an unsigned 64-bit integer from decimal or hexadecimal ASCII text.</summary>
-        /// <param name="ptr">Pointer to the numeric text.</param>
-        /// <param name="len">Length of the numeric text in bytes.</param>
+        /// <summary>Parses an unsigned 64-bit integer from decimal or hexadecimal ASCII or UTF-16 text without silent overflow.</summary>
+        /// <param name="ascii">ASCII pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 pointer, or null when reading ASCII.</param>
+        /// <param name="len">Length of the numeric text in elements.</param>
         /// <param name="value">Receives the parsed integer value.</param>
-        /// <returns>True if the slice is a valid unsigned 64-bit integer.</returns>
-        private static bool TryParseU64(byte* ptr, int len, out ulong value)
+        /// <returns>True if the slice is a valid unsigned 64-bit integer within range.</returns>
+        private static bool TryParseU64(byte* ascii, char* utf16, int len, out ulong value)
         {
             value = 0;
             if (len <= 0)
@@ -247,10 +316,14 @@ namespace Basalt.Kernel
 
             bool hex = false;
             int idx = 0;
-            if (len > 2 && ptr[0] == (byte)'0' && (ptr[1] == (byte)'x' || ptr[1] == (byte)'X'))
+            if (len > 2 && ReadAsciiByte(ascii, utf16, 0) == (byte)'0')
             {
-                hex = true;
-                idx = 2;
+                byte second = ReadAsciiByte(ascii, utf16, 1);
+                if (second == (byte)'x' || second == (byte)'X')
+                {
+                    hex = true;
+                    idx = 2;
+                }
             }
 
             if (idx >= len)
@@ -258,10 +331,11 @@ namespace Basalt.Kernel
                 return false;
             }
 
+            ulong radix = hex ? 16UL : 10UL;
             ulong acc = 0;
             for (; idx < len; idx++)
             {
-                byte b = ptr[idx];
+                byte b = ReadAsciiByte(ascii, utf16, idx);
                 ulong digit;
                 if (b >= (byte)'0' && b <= (byte)'9')
                 {
@@ -280,6 +354,10 @@ namespace Basalt.Kernel
                     return false;
                 }
 
+                if (acc > (0xFFFF_FFFF_FFFF_FFFFUL - digit) / radix)
+                {
+                    return false;
+                }
                 acc = hex ? ((acc << 4) | digit) : ((acc * 10UL) + digit);
             }
 
@@ -288,16 +366,17 @@ namespace Basalt.Kernel
         }
 
         /// <summary>Applies a single key-value token to <paramref name="config"/>.</summary>
-        /// <param name="token">Pointer to the token bytes.</param>
-        /// <param name="length">Byte length of the token.</param>
+        /// <param name="ascii">ASCII token pointer, or null when reading UTF-16.</param>
+        /// <param name="utf16">UTF-16 token pointer, or null when reading ASCII.</param>
+        /// <param name="length">Element length of the token.</param>
         /// <param name="config">Configuration structure updated when recognized.</param>
         /// <returns>True if the token matched a recognized configuration key and valid value.</returns>
-        private static bool ApplyAsciiToken(byte* token, int length, ref BootConfig config)
+        private static bool ApplyToken(byte* ascii, char* utf16, int length, ref BootConfig config)
         {
             int eq = -1;
             for (int i = 0; i < length; i++)
             {
-                if (token[i] == (byte)'=')
+                if (ReadAsciiByte(ascii, utf16, i) == (byte)'=')
                 {
                     eq = i;
                     break;
@@ -308,14 +387,14 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            byte* key = token;
             int keyLen = eq;
-            byte* val = token + eq + 1;
+            byte* valAscii = ascii != null ? (ascii + eq + 1) : null;
+            char* valUtf16 = utf16 != null ? (utf16 + eq + 1) : null;
             int valLen = length - eq - 1;
 
-            if (EqualsIgnoreCase(key, keyLen, "root"))
+            if (EqualsIgnoreCase(ascii, utf16, keyLen, "root"))
             {
-                ulong tag = PackImageStemTag(val, valLen);
+                ulong tag = PackImageStemTagBuffer(valAscii, valUtf16, valLen);
                 if (tag == 0UL)
                 {
                     return false;
@@ -328,70 +407,70 @@ namespace Basalt.Kernel
                 return true;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "profile"))
+            if (EqualsIgnoreCase(ascii, utf16, keyLen, "profile"))
             {
-                if (EqualsIgnoreCase(val, valLen, "default"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "default"))
                 {
                     config.Profile = 0u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "hwcheck") || EqualsIgnoreCase(val, valLen, "hwcompat"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "hwcheck") || EqualsIgnoreCase(valAscii, valUtf16, valLen, "hwcompat"))
                 {
                     config.Profile = 11u;
                     config.HardwareCompat = 1;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "early-boot"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "early-boot"))
                 {
                     config.Profile = 1u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "memory-caps"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "memory-caps"))
                 {
                     config.Profile = 2u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "smp-preempt"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "smp-preempt"))
                 {
                     config.Profile = 3u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "ipc-supervisor"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "ipc-supervisor"))
                 {
                     config.Profile = 4u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "pico-isolation"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "pico-isolation"))
                 {
                     config.Profile = 5u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "iommu-dma"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "iommu-dma"))
                 {
                     config.Profile = 6u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "abi-chaos"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "abi-chaos"))
                 {
                     config.Profile = 7u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "quota-fairness"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "quota-fairness"))
                 {
                     config.Profile = 8u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "adversarial-r0"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "adversarial-r0"))
                 {
                     config.Profile = 9u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "all-checks"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "all-checks"))
                 {
                     config.Profile = 99u;
                     return true;
                 }
-                if (TryParseU64(val, valLen, out ulong profileVal) && profileVal <= 255UL)
+                if (TryParseU64(valAscii, valUtf16, valLen, out ulong profileVal) && profileVal <= 255UL)
                 {
                     config.Profile = (uint)profileVal;
                     return true;
@@ -399,9 +478,9 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "seed"))
+            if (EqualsIgnoreCase(ascii, utf16, keyLen, "seed"))
             {
-                if (TryParseU64(val, valLen, out ulong seedVal) && seedVal != 0)
+                if (TryParseU64(valAscii, valUtf16, valLen, out ulong seedVal) && seedVal != 0)
                 {
                     config.Seed = seedVal;
                     return true;
@@ -409,9 +488,9 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "auto_halt"))
+            if (EqualsIgnoreCase(ascii, utf16, keyLen, "auto_halt"))
             {
-                if (TryParseU64(val, valLen, out ulong haltVal))
+                if (TryParseU64(valAscii, valUtf16, valLen, out ulong haltVal))
                 {
                     config.AutoHalt = haltVal == 0UL ? (byte)0 : (haltVal == 2UL ? (byte)2 : (byte)1);
                     config.AutoHaltExplicit = 1;
@@ -420,14 +499,14 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "kpti"))
+            if (EqualsIgnoreCase(ascii, utf16, keyLen, "kpti"))
             {
-                if (EqualsIgnoreCase(val, valLen, "on") || EqualsIgnoreCase(val, valLen, "1"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "on") || EqualsIgnoreCase(valAscii, valUtf16, valLen, "1"))
                 {
                     config.ForceKpti = 1;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "auto") || EqualsIgnoreCase(val, valLen, "0"))
+                if (EqualsIgnoreCase(valAscii, valUtf16, valLen, "auto") || EqualsIgnoreCase(valAscii, valUtf16, valLen, "0"))
                 {
                     config.ForceKpti = 0;
                     return true;

@@ -1,6 +1,7 @@
 using Basalt.Kernel.Arch;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Sched
@@ -374,7 +375,13 @@ namespace Basalt.Kernel.Sched
             }
 
             uint handoffHops = 0u;
-            ThreadRunOutcome outcome = ThreadManager.RunThread(thread, out uint executedGen);
+            int activeCpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
+            ThreadRunOutcome outcome = ThreadManager.RunThread(
+                thread,
+                expectedGeneration: 0u,
+                deferActiveCpuClear: true,
+                out uint executedGen,
+                out TaskControlBlock* activeTask);
             ArchHal.DisarmTimer();
 
             while (outcome == ThreadRunOutcome.Blocked)
@@ -440,19 +447,31 @@ namespace Basalt.Kernel.Sched
                     ArchHal.DisarmTimer();
                 }
 
+                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
                 thread = nextThread;
-                outcome = ThreadManager.RunThread(thread, out executedGen);
+                outcome = ThreadManager.RunThread(
+                    thread,
+                    expectedGeneration: nextGen,
+                    deferActiveCpuClear: true,
+                    out executedGen,
+                    out activeTask);
                 ArchHal.DisarmTimer();
             }
             TicklessPolicy.ClearDirectHandoffHint(cpuId);
 
             if (outcome == ThreadRunOutcome.Exited && executedGen != 0u)
             {
+                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
                 ThreadManager.FinalizeExitedThread(thread, executedGen);
             }
             else if (outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded)
             {
                 ThreadManager.RequeueIfStillReady(thread, outcome, executedGen, cpuId);
+                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
+            }
+            else
+            {
+                ThreadManager.ReleaseTaskActiveCpu(activeTask, cpuId, activeCpuWords);
             }
 
             fixed (CpuMask* activePtr = &ActiveRunningCpuMask)

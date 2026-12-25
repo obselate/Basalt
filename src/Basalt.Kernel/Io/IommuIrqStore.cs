@@ -163,7 +163,11 @@ namespace Basalt.Kernel.Io
                 {
                     return KernelStatus.OutOfMemory;
                 }
-                RegisterPermanentHardwareFrame(newIntTab);
+                if (!RegisterPermanentHardwareFrame(newIntTab))
+                {
+                    PhysicalAllocator.FreeFrame4K(newIntTab);
+                    return KernelStatus.OutOfMemory;
+                }
                 dev->AmdIntTabPhys = newIntTab;
             }
 

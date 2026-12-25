@@ -97,6 +97,15 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Physical base address of the permanently carved <see cref="PortBinding"/> pool.</summary>
         private static ulong _bindingsPhys;
 
+        /// <summary>Physical base address of the power-of-two open-addressed binding lookup hash table (stores 1-based binding IDs, 0 empty).</summary>
+        private static ulong _bindingHashPhys;
+
+        /// <summary>Power-of-two slot capacity of <see cref="_bindingHashPhys"/> (at least 2x <see cref="MaxPortBindings"/>).</summary>
+        private static int _bindingHashCap;
+
+        /// <summary>Bitmask (<see cref="_bindingHashCap"/> - 1) for fast modulo indexing into <see cref="_bindingHashPhys"/>.</summary>
+        private static uint _bindingHashMask;
+
         /// <summary>Physical base address of per-endpoint watched-object binding list heads.</summary>
         private static ulong _epObjHeadsPhys;
 
@@ -154,6 +163,7 @@ namespace Basalt.Kernel.Ipc
 
             if (_allocatedEpoch == epoch &&
                 _bindingsPhys != 0UL &&
+                _bindingHashPhys != 0UL &&
                 _epObjHeadsPhys != 0UL &&
                 _epPortHeadsPhys != 0UL &&
                 _irqObjHeadsPhys != 0UL &&
@@ -170,19 +180,28 @@ namespace Basalt.Kernel.Ipc
             {
                 maxBindings = 512;
             }
+            int hashCap = 1024;
+            while (hashCap < maxBindings * 2)
+            {
+                hashCap *= 2;
+            }
 
             ulong bindingsPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)maxBindings * (ulong)sizeof(PortBinding));
+            ulong hashPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)hashCap * 4UL);
             ulong epObjPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)(epCap + 1) * 4UL);
             ulong epPortPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)(epCap + 1) * 4UL);
             ulong irqObjPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)(irqCap + 1) * 4UL);
             ulong thObjPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)(thCap + 1) * 4UL);
-            if (bindingsPhys == 0UL || epObjPhys == 0UL || epPortPhys == 0UL || irqObjPhys == 0UL || thObjPhys == 0UL)
+            if (bindingsPhys == 0UL || hashPhys == 0UL || epObjPhys == 0UL || epPortPhys == 0UL || irqObjPhys == 0UL || thObjPhys == 0UL)
             {
                 KernelPlatform.Panic("EventPortStore arena carve failed");
                 return;
             }
 
             _bindingsPhys = bindingsPhys;
+            _bindingHashPhys = hashPhys;
+            _bindingHashCap = hashCap;
+            _bindingHashMask = (uint)(hashCap - 1);
             _epObjHeadsPhys = epObjPhys;
             _epPortHeadsPhys = epPortPhys;
             _irqObjHeadsPhys = irqObjPhys;
@@ -194,10 +213,11 @@ namespace Basalt.Kernel.Ipc
             _allocatedEpoch = epoch;
         }
 
-        /// <summary>Zeroes all binding pools and intrusive head lists and rebuilds the O(1) free stack.</summary>
+        /// <summary>Zeroes all binding pools, hash lookup table, and intrusive head lists and rebuilds the O(1) free stack.</summary>
         internal static void Reset()
         {
             EnsureInitialized();
+            ZeroUintArray(_bindingHashPhys, _bindingHashCap);
             ZeroUintArray(_epObjHeadsPhys, _endpointCap + 1);
             ZeroUintArray(_epPortHeadsPhys, _endpointCap + 1);
             ZeroUintArray(_irqObjHeadsPhys, _irqCap + 1);
@@ -967,29 +987,107 @@ namespace Basalt.Kernel.Ipc
             return true;
         }
 
-        /// <summary>Searches the destination port binding list for an existing entry matching <paramref name="kind"/> and <paramref name="objectId"/>.</summary>
+        /// <summary>Computes the open-addressed hash slot index for a (<paramref name="portEpId"/>, <paramref name="kind"/>, <paramref name="objectId"/>) binding key.</summary>
+        /// <param name="portEpId">One-based destination port endpoint identifier.</param>
+        /// <param name="kind">Watched object kind.</param>
+        /// <param name="objectId">One-based watched object identifier.</param>
+        /// <returns>Zero-based starting slot index masked to <see cref="_bindingHashMask"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint HashBindingKey(uint portEpId, ObjectKind kind, uint objectId)
+        {
+            ulong h = ((ulong)portEpId * 0x9E37_79B9_7F4A_7C15UL)
+                ^ ((ulong)objectId * 0xBF58_476D_1CE4_E5B9UL)
+                ^ ((ulong)(byte)kind * 0x94D0_49BB_1331_11EBUL);
+            h ^= h >> 30;
+            h *= 0xBF58_476D_1CE4_E5B9UL;
+            h ^= h >> 27;
+            return (uint)h & _bindingHashMask;
+        }
+
+        /// <summary>Inserts an active binding ID into the open-addressed lookup hash table in O(1) expected time.</summary>
+        /// <param name="bindingId">One-based binding identifier.</param>
+        /// <param name="b">Pointer to the populated active binding descriptor.</param>
+        private static void HashInsertLocked(uint bindingId, PortBinding* b)
+        {
+            uint* table = (uint*)PhysicalAllocator.PhysToVirt(_bindingHashPhys);
+            uint slot = HashBindingKey(b->PortEndpointId, (ObjectKind)b->WatchedKind, b->WatchedObjectId);
+            while (table[slot] != 0u)
+            {
+                slot = (slot + 1u) & _bindingHashMask;
+            }
+            table[slot] = bindingId;
+        }
+
+        /// <summary>Removes <paramref name="bindingId"/> from the open-addressed hash table using tombstone-free backward-shift deletion.</summary>
+        /// <param name="bindingId">One-based binding identifier.</param>
+        /// <param name="b">Pointer to the active binding descriptor prior to clearing its key fields.</param>
+        private static void HashRemoveLocked(uint bindingId, PortBinding* b)
+        {
+            uint* table = (uint*)PhysicalAllocator.PhysToVirt(_bindingHashPhys);
+            uint slot = HashBindingKey(b->PortEndpointId, (ObjectKind)b->WatchedKind, b->WatchedObjectId);
+            while (table[slot] != 0u)
+            {
+                if (table[slot] == bindingId)
+                {
+                    break;
+                }
+                slot = (slot + 1u) & _bindingHashMask;
+            }
+            if (table[slot] != bindingId)
+            {
+                return;
+            }
+
+            uint hole = slot;
+            uint cur = (hole + 1u) & _bindingHashMask;
+            while (table[cur] != 0u)
+            {
+                uint candId = table[cur];
+                PortBinding* cand = GetBindingPtr(candId);
+                uint ideal = HashBindingKey(cand->PortEndpointId, (ObjectKind)cand->WatchedKind, cand->WatchedObjectId);
+                bool shouldShift = hole < cur
+                    ? (ideal <= hole || ideal > cur)
+                    : (ideal <= hole && ideal > cur);
+                if (shouldShift)
+                {
+                    table[hole] = candId;
+                    hole = cur;
+                }
+                cur = (cur + 1u) & _bindingHashMask;
+            }
+            table[hole] = 0u;
+        }
+
+        /// <summary>Looks up an existing binding matching (<paramref name="portEpId"/>, <paramref name="kind"/>, <paramref name="objectId"/>) in O(1) expected time.</summary>
         /// <param name="portEpId">One-based destination port endpoint identifier.</param>
         /// <param name="kind">Watched object kind.</param>
         /// <param name="objectId">One-based watched object identifier.</param>
         /// <returns>One-based binding identifier, or 0 if not bound.</returns>
         private static uint FindBindingLocked(uint portEpId, ObjectKind kind, uint objectId)
         {
-            uint* portHead = TryGetPortHeadPtr(portEpId);
-            if (portHead == null)
+            if (_bindingHashPhys == 0UL || _bindingHashCap == 0)
             {
                 return 0u;
             }
-            uint cur = *portHead;
-            while (cur != 0u)
+            uint* table = (uint*)PhysicalAllocator.PhysToVirt(_bindingHashPhys);
+            uint slot = HashBindingKey(portEpId, kind, objectId);
+            while (true)
             {
-                PortBinding* b = GetBindingPtr(cur);
-                if (b->Active != 0 && (ObjectKind)b->WatchedKind == kind && b->WatchedObjectId == objectId)
+                uint candId = table[slot];
+                if (candId == 0u)
                 {
-                    return cur;
+                    return 0u;
                 }
-                cur = b->NextOnPort;
+                PortBinding* b = GetBindingPtr(candId);
+                if (b->Active != 0u &&
+                    b->PortEndpointId == portEpId &&
+                    (ObjectKind)b->WatchedKind == kind &&
+                    b->WatchedObjectId == objectId)
+                {
+                    return candId;
+                }
+                slot = (slot + 1u) & _bindingHashMask;
             }
-            return 0u;
         }
 
         /// <summary>Pops one binding slot from the free stack and links it into both the watched-object list and the port list.</summary>
@@ -1057,6 +1155,7 @@ namespace Basalt.Kernel.Ipc
                 GetBindingPtr(oldPortHead)->PrevOnPort = id;
             }
             *portHead = id;
+            HashInsertLocked(id, b);
 
             _activeBindingCount++;
             return id;
@@ -1118,6 +1217,8 @@ namespace Basalt.Kernel.Ipc
             {
                 GetBindingPtr(b->NextOnPort)->PrevOnPort = b->PrevOnPort;
             }
+
+            HashRemoveLocked(bindingId, b);
 
             b->Active = 0u;
             b->OwnerTaskId = 0u;

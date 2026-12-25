@@ -106,7 +106,7 @@ namespace Basalt.Kernel.Tasks
             hdr.OnlineCpuCount = ArchHal.OnlineCpuCount;
             hdr.IommuActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
             hdr.IommuBackendKind = (byte)IommuDomainStore.BackendKind;
-            hdr.InterruptRemapActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
+            hdr.InterruptRemapActive = (IommuDomainStore.IsHardwareActive && ArchHal.IsInterruptRemapActive) ? (byte)1 : (byte)0;
             hdr.BootFlags = (byte)((config.AutoHalt & 1u) |
                 ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
                 ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
@@ -250,13 +250,16 @@ namespace Basalt.Kernel.Tasks
             }
             byte* bootCfgPtr = UefiSipImageReader.GetBootCfgPtr();
             nuint bootCfgLen = UefiSipImageReader.StagedBootCfgBytes;
-            if (bootCfgPtr != null && bootCfgLen > 0 && bootCfgLen <= PageTables.Page4K &&
-                VmoStore.Create(rootTask, PageTables.Page4K, 0, out ulong cfgVmoHandle) == KernelStatus.Ok &&
-                VmoStore.WriteBytes(rootTask, cfgVmoHandle, 0UL, bootCfgPtr, (ulong)bootCfgLen) == KernelStatus.Ok &&
-                TaskManager.TryAttenuateHandleRights(rootTask, cfgVmoHandle, ObjectKind.Vmo, BootRoRights, out ulong cfgRoHandle))
+            if (bootCfgPtr != null && bootCfgLen > 0)
             {
-                platformExt.BootCfgVmoHandle = cfgRoHandle;
-                platformExt.BootCfgBytes = (ulong)bootCfgLen;
+                ulong cfgAligned = ((ulong)bootCfgLen + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
+                if (VmoStore.Create(rootTask, cfgAligned, 0, out ulong cfgVmoHandle) == KernelStatus.Ok &&
+                    VmoStore.WriteBytes(rootTask, cfgVmoHandle, 0UL, bootCfgPtr, (ulong)bootCfgLen) == KernelStatus.Ok &&
+                    TaskManager.TryAttenuateHandleRights(rootTask, cfgVmoHandle, ObjectKind.Vmo, BootRoRights, out ulong cfgRoHandle))
+                {
+                    platformExt.BootCfgVmoHandle = cfgRoHandle;
+                    platformExt.BootCfgBytes = (ulong)bootCfgLen;
+                }
             }
             ulong actualPlatformExtOffset = (((ulong)hdr.ImageTableOffset + ((ulong)hdr.ImageCount * (ulong)sizeof(BasaltBootImageEntry))) + 63UL) & ~63UL;
 

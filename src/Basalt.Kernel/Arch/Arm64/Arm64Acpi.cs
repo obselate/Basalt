@@ -63,7 +63,7 @@ namespace Basalt.Kernel.Arch.Arm64
         internal static bool PsciCompliant;
 
         /// <summary>True when ACPI FADT specifies HVC #0 as the PSCI conduit rather than SMC #0.</summary>
-        internal static bool PsciUseHvc;
+        internal static bool PsciUseHvc = true;
 
         /// <summary>Physical base address of a PL011 or SBSA UART discovered in ACPI SPCR, or 0.</summary>
         internal static ulong SpcrUartBasePhys;
@@ -94,7 +94,7 @@ namespace Basalt.Kernel.Arch.Arm64
             }
         }
 
-        /// <summary>Scans ACPI SPCR early before ExitBootServices to adopt the firmware PL011 base address when present.</summary>
+        /// <summary>Scans ACPI SPCR and FADT early before ExitBootServices to adopt the firmware PL011 base and PSCI conduit.</summary>
         /// <param name="rsdpPhys">Physical address of the validated ACPI RSDP.</param>
         internal static void ParseSpcrEarly(ulong rsdpPhys)
         {
@@ -113,7 +113,11 @@ namespace Basalt.Kernel.Arch.Arm64
                 byte* header = (byte*)KernelPlatform.PhysToVirt(tablePhys);
                 uint sig = AcpiSdt.ReadU32Le(header);
                 uint len = AcpiSdt.ReadU32Le(header + 4);
-                if (len >= 56u && sig == SpcrSignature && AcpiSdt.VerifyChecksum(header, len))
+                if (len < 36u || !AcpiSdt.VerifyChecksum(header, len))
+                {
+                    continue;
+                }
+                if (SpcrUartBasePhys == 0UL && len >= 56u && sig == SpcrSignature)
                 {
                     byte ifaceType = header[36];
                     byte addrSpace = header[40];
@@ -122,8 +126,13 @@ namespace Basalt.Kernel.Arch.Arm64
                     {
                         SpcrUartBasePhys = baseAddr;
                         SerialPl011.AdoptSpcrBase(baseAddr);
-                        return;
                     }
+                }
+                else if (len >= 131u && sig == FadtSignature)
+                {
+                    ushort armBootArch = AcpiSdt.ReadU16Le(header + 129);
+                    PsciCompliant = (armBootArch & 1u) != 0u;
+                    PsciUseHvc = (armBootArch & 2u) != 0u;
                 }
             }
         }
@@ -264,13 +273,13 @@ namespace Basalt.Kernel.Arch.Arm64
                                 }
                             }
                         }
-                    }
-                    if (entryLen >= 68u && GicrBasePhys == 0UL)
-                    {
-                        ulong perCpuGicr = AcpiSdt.ReadU64Le(table + offset + 60u);
-                        if (perCpuGicr != 0UL && (perCpuGicr & 0xFFFUL) == 0UL)
+                        if (entryLen >= 68u && GicrBasePhys == 0UL)
                         {
-                            GicrBasePhys = perCpuGicr;
+                            ulong perCpuGicr = AcpiSdt.ReadU64Le(table + offset + 60u);
+                            if (perCpuGicr != 0UL && (perCpuGicr & 0xFFFUL) == 0UL)
+                            {
+                                GicrBasePhys = perCpuGicr;
+                            }
                         }
                     }
                 }

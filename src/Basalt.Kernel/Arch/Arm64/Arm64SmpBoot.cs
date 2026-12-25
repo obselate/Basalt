@@ -210,6 +210,11 @@ namespace Basalt.Kernel.Arch.Arm64
             CpuNative.LoadVbarEl1();
             CpuLocal.ActivateAp(cpuId);
             GicV3.InitializeCurrentCpuRedistributor();
+            if (CpuLocal.Current()->GicrBasePhys == 0UL)
+            {
+                KernelPlatform.Panic("ARM64 AP GICv3 redistributor not found for MPIDR");
+                return;
+            }
             ArchHal.ConfigureCurrentCoreAutonomousIdle();
 
             CpuLocalData* self = CpuLocal.Current();

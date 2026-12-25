@@ -254,5 +254,30 @@ namespace Basalt.Kernel.Sync
                 KernelPlatform.RestoreIrqs(token.Packed >> 16);
             }
         }
+
+        /// <summary>Acquires a strict leaf <see cref="TicketSpinLock"/> that never acquires any other lock, saving local interrupt state without modifying the 8-bit rank mask.</summary>
+        /// <param name="lockObj">Pointer to the target leaf <see cref="TicketSpinLock"/>.</param>
+        /// <returns>Saved interrupt flags to pass to <see cref="ReleaseLeaf"/>.</returns>
+        internal static ulong AcquireLeaf(TicketSpinLock* lockObj)
+        {
+            ulong savedFlags = KernelPlatform.SaveAndDisableIrqs();
+            uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
+            while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
+            {
+                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.SpinPause();
+            }
+            return savedFlags;
+        }
+
+        /// <summary>Releases a strict leaf <see cref="TicketSpinLock"/> acquired via <see cref="AcquireLeaf"/> and restores local interrupt state.</summary>
+        /// <param name="lockObj">Pointer to the held leaf <see cref="TicketSpinLock"/>.</param>
+        /// <param name="savedFlags">Saved interrupt flags returned by <see cref="AcquireLeaf"/>.</param>
+        internal static void ReleaseLeaf(TicketSpinLock* lockObj, ulong savedFlags)
+        {
+            uint nextServing = lockObj->NowServing + 1u;
+            KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
+            KernelPlatform.RestoreIrqs(savedFlags);
+        }
     }
 }

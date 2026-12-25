@@ -205,6 +205,8 @@ namespace Basalt.Kernel.Uefi
             bool sawPolicy = false;
             bool sawKernelHash = false;
             bool sawSig = false;
+            int kernelHashLineStart = -1;
+            int lastSipLineStart = -1;
             int sigPrefixLen = 0;
             uint archMachineFromManifest = 0u;
             uint policyMode = 0u;
@@ -234,6 +236,11 @@ namespace Basalt.Kernel.Uefi
                     lineLen--;
                 }
                 byte* line = bootCfgPtr + lineStart;
+
+                if (sawSig && lineLen > 0)
+                {
+                    return BootSetAuthResult.InvalidManifest;
+                }
 
                 if (EqualsAscii(line, lineLen, "# BASALT-BOOTSET-V1"))
                 {
@@ -306,6 +313,7 @@ namespace Basalt.Kernel.Uefi
                     {
                         return BootSetAuthResult.InvalidManifest;
                     }
+                    kernelHashLineStart = lineStart;
                     sawKernelHash = true;
                 }
                 else if (StartsWithAscii(line, lineLen, "# sip."))
@@ -316,6 +324,10 @@ namespace Basalt.Kernel.Uefi
                         !TryParseHexBytes(line + valOffset, lineLen - valOffset, sipExpectedHashes + (sipSlot * 32), 32))
                     {
                         return BootSetAuthResult.InvalidManifest;
+                    }
+                    if (lineStart > lastSipLineStart)
+                    {
+                        lastSipLineStart = lineStart;
                     }
                     sipSeenMask |= 1u << sipSlot;
                 }
@@ -334,7 +346,8 @@ namespace Basalt.Kernel.Uefi
                 }
             }
 
-            if (!sawMarker || !sawArch || !sawVersion || !sawPolicy || !sawKernelHash || !sawSig || sipSeenMask != 0x7Fu)
+            if (!sawMarker || !sawArch || !sawVersion || !sawPolicy || !sawKernelHash || !sawSig || sipSeenMask != 0x7Fu ||
+                kernelHashLineStart < 0 || kernelHashLineStart >= sigPrefixLen || lastSipLineStart < 0 || lastSipLineStart >= sigPrefixLen)
             {
                 return BootSetAuthResult.InvalidManifest;
             }

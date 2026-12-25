@@ -186,6 +186,14 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(56)]
         internal delegate* unmanaged<nuint*, void*, nuint*, nuint*, uint*, ulong> GetMemoryMap;
 
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.AllocatePool.</summary>
+        [FieldOffset(64)]
+        internal delegate* unmanaged<uint, nuint, void**, ulong> AllocatePool;
+
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.FreePool.</summary>
+        [FieldOffset(72)]
+        internal delegate* unmanaged<void*, ulong> FreePool;
+
         /// <summary>Function pointer for EFI_BOOT_SERVICES.HandleProtocol.</summary>
         [FieldOffset(152)]
         internal delegate* unmanaged<void*, EfiGuid*, void**, ulong> HandleProtocol;

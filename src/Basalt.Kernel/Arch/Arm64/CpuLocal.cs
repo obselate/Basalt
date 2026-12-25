@@ -191,7 +191,7 @@ namespace Basalt.Kernel.Arch
 
             uint slotsBytes = totalCpuCount * (uint)sizeof(CpuLocalData);
             uint slotsPages = (slotsBytes + (uint)PageTables.Page4K - 1u) >> 12;
-            uint maxTrackedFrames = 24u + (totalCpuCount * 16u) + slotsPages + 16u;
+            uint maxTrackedFrames = 24u + (totalCpuCount * 24u) + slotsPages + 16u;
             uint ledgerBytes = maxTrackedFrames * 8u;
             uint ledgerPages = (ledgerBytes + (uint)PageTables.Page4K - 1u) >> 12;
 
@@ -288,20 +288,29 @@ namespace Basalt.Kernel.Arch
             return (CpuLocalData*)CpuNative.ReadTpidrEl1();
         }
 
-        /// <summary>Allocates a 16 KB higher-half kernel stack and records its 4 physical frames.</summary>
+        /// <summary>Allocates a 16 KB higher-half kernel stack bracketed by unmapped 4 KB guard pages and records all 6 owned frames.</summary>
         /// <returns>16-byte-aligned higher-half stack top address.</returns>
         private static ulong AllocateKernelStack16KB()
         {
-            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KB);
+            uint totalFrames = StackFrames16KB + 2u;
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(totalFrames);
             if (phys == 0UL)
             {
                 KernelPlatform.Panic("Out of physical frames allocating ARM64 16 KB kernel stack");
             }
-            for (uint i = 0; i < StackFrames16KB; i++)
+            for (uint i = 0; i < totalFrames; i++)
             {
                 RecordOwnedFrame(phys + ((ulong)i * PageTables.Page4K));
             }
-            return PhysicalAllocator.PhysToVirt(phys) + StackBytes16KB;
+            ulong guardLowPhys = phys;
+            ulong stackPhys = phys + PageTables.Page4K;
+            ulong guardHighPhys = stackPhys + StackBytes16KB;
+            if (PageTables.IsActive)
+            {
+                PageTables.UnmapKernelGuardPage4K(guardLowPhys);
+                PageTables.UnmapKernelGuardPage4K(guardHighPhys);
+            }
+            return PhysicalAllocator.PhysToVirt(stackPhys) + StackBytes16KB;
         }
 
         /// <summary>Allocates the permanent 16 KB higher-half boot stack for BSP transition.</summary>

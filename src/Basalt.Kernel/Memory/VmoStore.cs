@@ -271,7 +271,7 @@ namespace Basalt.Kernel.Memory
                 }
             }
             ulong blkPhys = vmo->MappingOverflowHeadPhys;
-            while (blkPhys != 0UL)
+            if (blkPhys != 0UL)
             {
                 VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
                 if (blk->LiveCount < (uint)MappingsPerOverflowBlock)
@@ -286,7 +286,6 @@ namespace Basalt.Kernel.Memory
                         }
                     }
                 }
-                blkPhys = blk->NextBlockPhys;
             }
 
             if (!allowEmergencyReserve && !PhysicalAllocator.HasUnprivilegedHeadroom(1UL))
@@ -2054,7 +2053,7 @@ namespace Basalt.Kernel.Memory
             return true;
         }
 
-        /// <summary>Verifies that [<paramref name="vaddrHint"/>, <paramref name="reqEnd"/>) is fully covered by contiguous matching mapping records of one VMO.</summary>
+        /// <summary>Verifies in a single linear pass that disjoint active mappings for <paramref name="taskId"/> cover [<paramref name="vaddrHint"/>, <paramref name="reqEnd"/>) with contiguous VMO pages.</summary>
         /// <param name="vmo">Target VMO descriptor.</param>
         /// <param name="taskId">Target task identifier.</param>
         /// <param name="callerIsDerived">Non-zero when invoked through an attenuated derived VMO handle.</param>
@@ -2073,52 +2072,39 @@ namespace Basalt.Kernel.Memory
             out bool accessDenied)
         {
             accessDenied = false;
-            ulong curVirt = vaddrHint;
-            uint curPage = startPage;
-            bool sawRoot = false;
-            while (curVirt < reqEnd)
+            if (reqEnd <= vaddrHint)
             {
-                bool advanced = false;
-                bool mismatch = false;
-                VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
-                for (int i = 0; i < InlineMappingCount; i++)
+                return false;
+            }
+            ulong reqBytes = reqEnd - vaddrHint;
+            ulong coveredBytes = 0UL;
+            bool sawRoot = false;
+
+            VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
+            for (int i = 0; i < InlineMappingCount; i++)
+            {
+                if (!AccumulateSpanOverlap(inlineMaps + i, taskId, vaddrHint, reqEnd, reqBytes, startPage, ref coveredBytes, ref sawRoot))
                 {
-                    if (TryAdvanceSpanStep(inlineMaps + i, taskId, reqEnd, ref curVirt, ref curPage, ref sawRoot, out mismatch))
-                    {
-                        advanced = true;
-                        break;
-                    }
-                    if (mismatch)
+                    return false;
+                }
+            }
+            ulong blkPhys = vmo->MappingOverflowHeadPhys;
+            while (blkPhys != 0UL)
+            {
+                VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
+                VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
+                for (int i = 0; i < MappingsPerOverflowBlock; i++)
+                {
+                    if (!AccumulateSpanOverlap(entries + i, taskId, vaddrHint, reqEnd, reqBytes, startPage, ref coveredBytes, ref sawRoot))
                     {
                         return false;
                     }
                 }
-                if (!advanced)
-                {
-                    ulong blkPhys = vmo->MappingOverflowHeadPhys;
-                    while (blkPhys != 0UL && !advanced)
-                    {
-                        VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(blkPhys);
-                        VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
-                        for (int i = 0; i < MappingsPerOverflowBlock; i++)
-                        {
-                            if (TryAdvanceSpanStep(entries + i, taskId, reqEnd, ref curVirt, ref curPage, ref sawRoot, out mismatch))
-                            {
-                                advanced = true;
-                                break;
-                            }
-                            if (mismatch)
-                            {
-                                return false;
-                            }
-                        }
-                        blkPhys = blk->NextBlockPhys;
-                    }
-                }
-                if (!advanced)
-                {
-                    return false;
-                }
+                blkPhys = blk->NextBlockPhys;
+            }
+            if (coveredBytes != reqBytes)
+            {
+                return false;
             }
             if (callerIsDerived != 0 && sawRoot)
             {
@@ -2128,48 +2114,54 @@ namespace Basalt.Kernel.Memory
             return true;
         }
 
-        /// <summary>Advances the contiguous span verification cursor across <paramref name="entry"/> when it covers <paramref name="curVirt"/>.</summary>
+        /// <summary>Validates and accumulates the clipped overlap of one mapping entry against [<paramref name="vaddrHint"/>, <paramref name="reqEnd"/>).</summary>
         /// <param name="entry">Candidate mapping entry.</param>
         /// <param name="taskId">Target task identifier.</param>
+        /// <param name="vaddrHint">Inclusive virtual start address of the requested span.</param>
         /// <param name="reqEnd">Exclusive virtual end address of the requested span.</param>
-        /// <param name="curVirt">Current virtual cursor advanced on match.</param>
-        /// <param name="curPage">Current VMO page index cursor advanced on match.</param>
-        /// <param name="sawRoot">Updated to true when a non-derived root mapping is traversed.</param>
-        /// <param name="pageMismatch">Set to true when the virtual range matches but the VMO page offset does not.</param>
-        /// <returns>True when the cursor was advanced by this entry.</returns>
-        private static bool TryAdvanceSpanStep(
+        /// <param name="reqBytes">Total requested byte length (<paramref name="reqEnd"/> - <paramref name="vaddrHint"/>).</param>
+        /// <param name="startPage">Expected starting VMO page index at <paramref name="vaddrHint"/>.</param>
+        /// <param name="coveredBytes">Running sum of verified disjoint covered bytes.</param>
+        /// <param name="sawRoot">Set to true when any overlapping entry is a non-derived root mapping.</param>
+        /// <returns>True when the entry is non-overlapping or matches contiguous VMO page offsets cleanly.</returns>
+        private static bool AccumulateSpanOverlap(
             VmoMappingEntry* entry,
             uint taskId,
+            ulong vaddrHint,
             ulong reqEnd,
-            ref ulong curVirt,
-            ref uint curPage,
-            ref bool sawRoot,
-            out bool pageMismatch)
+            ulong reqBytes,
+            uint startPage,
+            ref ulong coveredBytes,
+            ref bool sawRoot)
         {
-            pageMismatch = false;
             if (entry->Active == 0 || entry->TaskId != taskId)
             {
-                return false;
+                return true;
             }
             ulong entryStart = entry->UserVirt;
             ulong entryEnd = entryStart + ((ulong)entry->PageCount * Page4K);
-            if (curVirt < entryStart || curVirt >= entryEnd)
+            if (entryEnd <= vaddrHint || entryStart >= reqEnd)
+            {
+                return true;
+            }
+            ulong clipStart = entryStart > vaddrHint ? entryStart : vaddrHint;
+            ulong clipEnd = entryEnd < reqEnd ? entryEnd : reqEnd;
+            ulong expectedPage = (ulong)startPage + ((clipStart - vaddrHint) >> 12);
+            ulong actualPage = (ulong)entry->StartPage + ((clipStart - entryStart) >> 12);
+            if (actualPage != expectedPage)
             {
                 return false;
             }
-            uint deltaPages = (uint)((curVirt - entryStart) >> 12);
-            if (entry->StartPage + deltaPages != curPage)
+            ulong segBytes = clipEnd - clipStart;
+            if (segBytes > reqBytes - coveredBytes)
             {
-                pageMismatch = true;
                 return false;
             }
+            coveredBytes += segBytes;
             if (entry->IsDerivedGrant == 0)
             {
                 sawRoot = true;
             }
-            ulong nextVirt = entryEnd < reqEnd ? entryEnd : reqEnd;
-            curPage += (uint)((nextVirt - curVirt) >> 12);
-            curVirt = nextVirt;
             return true;
         }
 
@@ -2387,9 +2379,8 @@ namespace Basalt.Kernel.Memory
                     rightBlkPhys = 0UL;
                 }
             }
-            VmoMappingBlock* prevScanBlk = null;
             ulong scanBlkPhys = vmo->MappingOverflowHeadPhys;
-            while (scanBlkPhys != 0UL && (leftEntry == null || rightEntry == null))
+            if (scanBlkPhys != 0UL && (leftEntry == null || rightEntry == null))
             {
                 VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(scanBlkPhys);
                 VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
@@ -2408,13 +2399,11 @@ namespace Basalt.Kernel.Memory
                     else if (rightEntry == null && entryStart == reqEnd && startPage + pageCount == entries[i].StartPage)
                     {
                         rightEntry = entries + i;
-                        rightPrevBlk = prevScanBlk;
+                        rightPrevBlk = null;
                         rightBlk = blk;
                         rightBlkPhys = scanBlkPhys;
                     }
                 }
-                prevScanBlk = blk;
-                scanBlkPhys = blk->NextBlockPhys;
             }
 
             for (uint p = 0; p < pageCount; p++)

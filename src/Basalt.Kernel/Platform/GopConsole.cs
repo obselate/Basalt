@@ -71,7 +71,7 @@ namespace Basalt.Kernel.Platform
             uint width = gop->Mode->Info->HorizontalResolution;
             uint height = gop->Mode->Info->VerticalResolution;
             uint stride = gop->Mode->Info->PixelsPerScanLine;
-            if (pixelFmt >= 3u || width == 0u || height == 0u || stride < width)
+            if (pixelFmt >= 3u || width == 0u || height == 0u || stride < width || stride > (0xFFFF_FFFF_FFFF_FFFFUL / 4UL) / height)
             {
                 return false;
             }
@@ -159,7 +159,7 @@ namespace Basalt.Kernel.Platform
         /// <param name="scale">Integer pixel scaling factor (1 or 2).</param>
         internal static void DrawChar(uint x, uint y, byte ascii, uint fgBgra, uint bgBgra, uint scale)
         {
-            if (FrameBufferBase == 0 || Width == 0 || Height == 0 || Stride == 0 || scale == 0)
+            if (FrameBufferBase == 0 || Width == 0 || Height == 0 || Stride == 0 || scale == 0 || x >= Width || y >= Height)
             {
                 return;
             }
@@ -175,19 +175,19 @@ namespace Basalt.Kernel.Platform
                 byte bits = (byte)((half >> (int)((row & 7u) * 8u)) & 0xFFUL);
                 for (uint sy = 0; sy < scale; sy++)
                 {
-                    uint py = y + (row * scale) + sy;
-                    if (py >= Height)
+                    ulong py = (ulong)y + ((ulong)row * (ulong)scale) + (ulong)sy;
+                    if (py >= (ulong)Height)
                     {
                         continue;
                     }
-                    ulong rowOff = (ulong)py * (ulong)Stride;
+                    ulong rowOff = py * (ulong)Stride;
                     for (uint col = 0; col < 8u; col++)
                     {
                         uint color = (bits & (1u << (int)(7u - col))) != 0u ? fg : bg;
                         for (uint sx = 0; sx < scale; sx++)
                         {
-                            uint px = x + (col * scale) + sx;
-                            if (px < Width)
+                            ulong px = (ulong)x + ((ulong)col * (ulong)scale) + (ulong)sx;
+                            if (px < (ulong)Width)
                             {
                                 fb[rowOff + px] = color;
                             }

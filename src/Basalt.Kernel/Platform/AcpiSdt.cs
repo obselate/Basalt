@@ -41,6 +41,9 @@ namespace Basalt.Kernel.Platform
         /// <summary>ACPI RSDP 8-byte signature ("RSD PTR ").</summary>
         internal const ulong RsdpSignature = 0x2052545020445352UL;
 
+        /// <summary>Maximum accepted ACPI 2.0+ RSDP structure length in bytes.</summary>
+        internal const uint MaxRsdpLength = 256u;
+
         /// <summary>ACPI XSDT 4-byte signature ("XSDT").</summary>
         internal const uint XsdtSignature = 0x54445358u;
 
@@ -128,7 +131,7 @@ namespace Basalt.Kernel.Platform
             uint rsdpLen = ReadU32Le(rsdpBytes + 20);
             ulong xsdtAddr = ReadU64Le(rsdpBytes + 24);
 
-            if (revision >= 2 && rsdpLen >= 36u && xsdtAddr != 0UL && VerifyChecksum(rsdpBytes, rsdpLen))
+            if (revision >= 2 && rsdpLen >= 36u && rsdpLen <= MaxRsdpLength && xsdtAddr != 0UL && VerifyChecksum(rsdpBytes, rsdpLen))
             {
                 byte* xsdt = (byte*)KernelPlatform.PhysToVirt(xsdtAddr);
                 uint xsdtSig = ReadU32Le(xsdt);

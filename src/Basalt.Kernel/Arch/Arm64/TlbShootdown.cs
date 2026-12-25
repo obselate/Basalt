@@ -78,8 +78,12 @@ namespace Basalt.Kernel.Arch
 
             if (remoteCount > 0UL)
             {
-                ShootdownRounds++;
-                CompletedIpiAcks += remoteCount;
+                fixed (ulong* roundsPtr = &ShootdownRounds)
+                fixed (ulong* acksPtr = &CompletedIpiAcks)
+                {
+                    CpuNative.AtomicFetchAddU64(roundsPtr, 1UL);
+                    CpuNative.AtomicFetchAddU64(acksPtr, remoteCount);
+                }
             }
         }
     }

@@ -77,19 +77,19 @@ namespace Basalt.Kernel.Arch.Arm64
             return true;
         }
 
-        /// <summary>Locates and validates the ACPI 2.0+ RSDP in the UEFI System Configuration Table and probes SPCR early.</summary>
+        /// <summary>Scans the UEFI Configuration Table for a valid checksum-verified ACPI RSDP without emitting telemetry.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
-        /// <returns>True when a valid checksum-verified ACPI RSDP was found.</returns>
-        internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
+        /// <returns>Physical address of the validated ACPI RSDP, or 0 when absent or invalid.</returns>
+        internal static ulong FindValidAcpiRsdp(EfiSystemTable* systemTable)
         {
-            AcpiRsdpPhys = 0UL;
             if (systemTable == null || systemTable->ConfigurationTable == null)
             {
-                return false;
+                return 0UL;
             }
 
             EfiGuid acpi20 = EfiGuids.Acpi20Table;
             EfiGuid acpi10 = EfiGuids.Acpi10Table;
+            ulong rsdpPhys = 0UL;
             ulong fallback10 = 0UL;
 
             for (nuint i = 0; i < systemTable->NumberOfTableEntries; i++)
@@ -97,7 +97,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 EfiConfigurationTable* entry = systemTable->ConfigurationTable + i;
                 if (entry->VendorGuid.EqualsGuid(in acpi20))
                 {
-                    AcpiRsdpPhys = (ulong)entry->VendorTable;
+                    rsdpPhys = (ulong)entry->VendorTable;
                     break;
                 }
                 if (fallback10 == 0UL && entry->VendorGuid.EqualsGuid(in acpi10))
@@ -106,12 +106,23 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
             }
 
-            if (AcpiRsdpPhys == 0UL)
+            if (rsdpPhys == 0UL)
             {
-                AcpiRsdpPhys = fallback10;
+                rsdpPhys = fallback10;
             }
 
-            bool valid = AcpiRsdpPhys != 0UL && AcpiSdt.TryResolveRootSdt(AcpiRsdpPhys, out _, out _, out _);
+            return (rsdpPhys != 0UL && AcpiSdt.TryResolveRootSdt(rsdpPhys, out _, out _, out _))
+                ? rsdpPhys
+                : 0UL;
+        }
+
+        /// <summary>Locates and validates the ACPI 2.0+ RSDP in the UEFI System Configuration Table and probes SPCR early.</summary>
+        /// <param name="systemTable">UEFI System Table pointer.</param>
+        /// <returns>True when a valid checksum-verified ACPI RSDP was found.</returns>
+        internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
+        {
+            AcpiRsdpPhys = FindValidAcpiRsdp(systemTable);
+            bool valid = AcpiRsdpPhys != 0UL;
             if (valid)
             {
                 Arm64Acpi.ParseSpcrEarly(AcpiRsdpPhys);

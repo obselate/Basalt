@@ -57,6 +57,7 @@
 .globl AsmTzcnt64
 .globl AsmZeroPage4K
 .globl AsmAtomicFetchAddU32
+.globl AsmAtomicFetchAddU64
 .globl AsmAtomicCompareExchangeU32
 .globl AsmAtomicOrU64
 .globl AsmAtomicAndU64
@@ -467,7 +468,7 @@ AsmTlbiPage:
     lsr x0, x0, #12
     and x0, x0, #0x00000FFFFFFFFFFF
     dsb ishst
-    tlbi vaale1is, x0
+    tlbi vaae1is, x0
     dsb ish
     isb
     ret
@@ -494,11 +495,16 @@ AsmTlbiAsidIs:
     ret
 
 AsmSyncInstructionCachePage:
-    mov x1, #0x1000
-    add x1, x0, x1
+    mrs x2, ctr_el0
+    ubfx x2, x2, #16, #4
+    mov x3, #4
+    lsl x2, x3, x2
+    add x1, x0, #0x1000
+    neg x3, x2
+    and x0, x0, x3
 1:
     dc cvau, x0
-    add x0, x0, #64
+    add x0, x0, x2
     cmp x0, x1
     b.lo 1b
     dsb ish
@@ -546,9 +552,62 @@ SkipGicEl2:
 AtEl1DropDone:
     dsb sy
     mrs x9, sctlr_el1
-    bic x9, x9, #1
+    mov x10, #5
+    tst x9, x10
+    b.eq 9f
+    bic x9, x9, #4
     msr sctlr_el1, x9
     isb
+    dsb sy
+
+    stp x19, x20, [sp, #-16]!
+    mrs x10, clidr_el1
+    ubfx x11, x10, #24, #3
+    cbz x11, 8f
+    mov x12, xzr
+2:
+    add x13, x12, x12, lsr #1
+    lsr x13, x10, x13
+    and x13, x13, #7
+    cmp x13, #2
+    b.lt 7f
+    msr csselr_el1, x12
+    isb
+    mrs x13, ccsidr_el1
+    and x14, x13, #7
+    add x14, x14, #4
+    ubfx x15, x13, #3, #10
+    clz w16, w15
+    ubfx x13, x13, #13, #15
+3:
+    mov x19, x15
+4:
+    lsl x20, x19, x16
+    orr x20, x12, x20
+    lsl x17, x13, x14
+    orr x20, x20, x17
+    dc cisw, x20
+    subs x19, x19, #1
+    b.ge 4b
+    subs x13, x13, #1
+    b.ge 3b
+7:
+    add x12, x12, #2
+    cmp x12, x11, lsl #1
+    b.lt 2b
+8:
+    msr csselr_el1, xzr
+    dsb sy
+    isb
+    ldp x19, x20, [sp], #16
+
+    mrs x9, sctlr_el1
+    bic x9, x9, #1
+    bic x9, x9, #0x1000
+    msr sctlr_el1, x9
+    dsb sy
+    isb
+9:
 
     mov x10, #3
     lsl x10, x10, #20
@@ -921,6 +980,15 @@ AsmAtomicFetchAddU32:
     stlxr w4, w3, [x0]
     cbnz w4, 1b
     mov w0, w2
+    ret
+
+AsmAtomicFetchAddU64:
+1:
+    ldaxr x2, [x0]
+    add x3, x2, x1
+    stlxr w4, x3, [x0]
+    cbnz w4, 1b
+    mov x0, x2
     ret
 
 AsmAtomicCompareExchangeU32:

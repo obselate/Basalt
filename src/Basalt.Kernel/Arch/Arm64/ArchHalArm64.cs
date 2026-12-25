@@ -42,11 +42,25 @@ namespace Basalt.Kernel.Arch
         /// <summary>Gets the cumulative count of SMMUv3 hardware translation faults observed.</summary>
         internal static ulong TotalIommuHardwareFaults => SmmuV3Hardware.TotalHardwareFaults;
 
-        /// <summary>Gets whether the PL011 serial UART is present.</summary>
-        internal static bool SerialIsPresent => SerialPl011.IsPresent;
+        /// <summary>Gets whether GICv3 ITS interrupt remapping is active.</summary>
+        internal static bool IsInterruptRemapActive => GicV3.ItsActive;
+
+        /// <summary>Gets whether the PL011 serial UART is present or buffering early output prior to SPCR discovery.</summary>
+        internal static bool SerialIsPresent => SerialPl011.IsAcceptingOutput;
 
         /// <summary>Initializes the PL011 UART for early boot telemetry.</summary>
         internal static void InitializeEarlySerial() => SerialPl011.Initialize();
+
+        /// <summary>Probes ACPI SPCR and FADT early prior to boot-set checks so PL011 telemetry and PSCI conduit are ready.</summary>
+        /// <param name="systemTable">Validated UEFI System Table pointer.</param>
+        internal static void InitializeEarlyAcpiConsole(EfiSystemTable* systemTable)
+        {
+            ulong rsdp = Arm64CpuFloor.FindValidAcpiRsdp(systemTable);
+            if (rsdp != 0UL)
+            {
+                Arm64Acpi.ParseSpcrEarly(rsdp);
+            }
+        }
 
         /// <summary>Returns a pointer to <see cref="SerialPl011.SerialLock"/>.</summary>
         /// <returns>Pointer to the PL011 serial ticket spinlock.</returns>

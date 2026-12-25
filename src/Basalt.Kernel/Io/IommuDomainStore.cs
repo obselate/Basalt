@@ -14,8 +14,11 @@ namespace Basalt.Kernel.Io
         /// <summary>Dynamic boot-proportional capacity of PCIe endpoint devices tracked in kernel storage.</summary>
         internal static int MaxDevices;
 
-        /// <summary>Dynamic boot-proportional capacity of concurrent VMO-to-IOVA DMA bindings across all devices.</summary>
-        internal static int MaxDmaBindings;
+        /// <summary>Number of 64-byte <see cref="DmaBindingEntry"/> slots packed into each demand-allocated 4 KB binding block page.</summary>
+        private const uint BindingsPerBlock = 64u;
+
+        /// <summary>Number of 4 KB binding block physical pointers stored per directory page (511 pointers plus 1 next-directory pointer).</summary>
+        private const uint BlocksPerDirPage = 511u;
 
         /// <summary>Active hardware IOMMU backend kind (<see cref="IommuBackendKind.None"/> when absent).</summary>
         internal static IommuBackendKind BackendKind;
@@ -44,20 +47,32 @@ namespace Basalt.Kernel.Io
         /// <summary>Physical base address of the permanently carved <see cref="DeviceDescriptor"/> table.</summary>
         private static ulong _devicesPhys;
 
-        /// <summary>Physical base address of the permanently carved <see cref="DmaBindingEntry"/> table.</summary>
-        private static ulong _bindingsPhys;
+        /// <summary>Physical address of the head 4 KB binding block directory page.</summary>
+        private static ulong _bindDirHeadPhys;
+
+        /// <summary>Physical address of the tail 4 KB binding block directory page.</summary>
+        private static ulong _bindDirTailPhys;
+
+        /// <summary>Number of populated block pointers inside <see cref="_bindDirTailPhys"/> (0..511).</summary>
+        private static uint _bindDirTailCount;
+
+        /// <summary>Total number of demand-allocated 4 KB binding block pages currently owned by the binding pool.</summary>
+        private static uint _bindBlockCount;
+
+        /// <summary>One-based head ID of the global intrusive free list of <see cref="DmaBindingEntry"/> slots, or 0 when empty.</summary>
+        private static uint _freeBindingHead;
+
+        /// <summary>Exact count of currently active DMA bindings across all devices.</summary>
+        private static uint _activeBindingCount;
 
         /// <summary>PhysicalAllocator initialization epoch for which IOMMU tables were carved.</summary>
         private static ulong _allocatedEpoch;
 
-        /// <summary>Roving start index accelerating sequential selective DMA unbind scans.</summary>
-        private static int _nextUnbindHint;
-
-        /// <summary>Ensures boot-proportional device, DMA binding, IRQ event, and permanent frame tables are carved for the active <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        /// <summary>Ensures boot-proportional device and IRQ event tables are carved for the active <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
         private static void EnsureInitialized()
         {
             ulong epoch = PhysicalAllocator.InitEpoch;
-            if (_allocatedEpoch == epoch && _devicesPhys != 0UL && _bindingsPhys != 0UL && _irqEventsPhys != 0UL && _permanentFramesPhys != 0UL)
+            if (_allocatedEpoch == epoch && _devicesPhys != 0UL && _irqEventsPhys != 0UL)
             {
                 return;
             }
@@ -71,28 +86,20 @@ namespace Basalt.Kernel.Io
                     devices *= 2;
                 }
             }
-            int bindings = devices * 4;
             int irqEvents = ramMB >= 8192UL ? 1024 : (ramMB >= 2048UL ? 512 : 256);
-            int permFrames = ramMB >= 16384UL ? 65536 : (ramMB >= 4096UL ? 32768 : 8192);
 
             ulong devPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)devices * (ulong)sizeof(DeviceDescriptor));
-            ulong bindPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)bindings * (ulong)sizeof(DmaBindingEntry));
             ulong irqPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)irqEvents * (ulong)sizeof(IrqEventEntry));
-            ulong permPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)permFrames * sizeof(ulong));
-            if (devPhys == 0UL || bindPhys == 0UL || irqPhys == 0UL || permPhys == 0UL)
+            if (devPhys == 0UL || irqPhys == 0UL)
             {
                 KernelPlatform.Panic("IommuDomainStore arena carve failed");
                 return;
             }
 
             _devicesPhys = devPhys;
-            _bindingsPhys = bindPhys;
             _irqEventsPhys = irqPhys;
-            _permanentFramesPhys = permPhys;
             MaxDevices = devices;
-            MaxDmaBindings = bindings;
             MaxIrqEvents = irqEvents;
-            MaxPermanentHwFrames = permFrames;
             _allocatedEpoch = epoch;
         }
 
@@ -108,12 +115,519 @@ namespace Basalt.Kernel.Io
             return ((DeviceDescriptor*)PhysicalAllocator.PhysToVirt(_devicesPhys)) + (deviceId - 1u);
         }
 
-        /// <summary>Returns a pointer to the <see cref="DmaBindingEntry"/> at zero-based <paramref name="index"/>.</summary>
-        /// <param name="index">Zero-based binding index (0..MaxDmaBindings-1).</param>
-        /// <returns>Pointer to the binding slot.</returns>
-        internal static DmaBindingEntry* GetBindingPtr(int index)
+        /// <summary>Returns a pointer to the <see cref="DmaBindingEntry"/> for one-based <paramref name="bindingId"/>.</summary>
+        /// <param name="bindingId">One-based binding identifier.</param>
+        /// <returns>Pointer to the binding slot, or null if invalid.</returns>
+        internal static DmaBindingEntry* GetBindingPtr(uint bindingId)
         {
-            return ((DmaBindingEntry*)PhysicalAllocator.PhysToVirt(_bindingsPhys)) + index;
+            if (bindingId == 0u || _bindDirHeadPhys == 0UL)
+            {
+                return null;
+            }
+            uint zeroBased = bindingId - 1u;
+            uint blockIdx = zeroBased >> 6;
+            if (blockIdx >= _bindBlockCount)
+            {
+                return null;
+            }
+            uint slotIdx = zeroBased & 63u;
+            ulong dirPhys = _bindDirHeadPhys;
+            while (blockIdx >= BlocksPerDirPage)
+            {
+                ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                dirPhys = dir[BlocksPerDirPage];
+                if (dirPhys == 0UL)
+                {
+                    return null;
+                }
+                blockIdx -= BlocksPerDirPage;
+            }
+            ulong blockPhys = ((ulong*)PhysicalAllocator.PhysToVirt(dirPhys))[blockIdx];
+            if (blockPhys == 0UL)
+            {
+                return null;
+            }
+            return ((DmaBindingEntry*)PhysicalAllocator.PhysToVirt(blockPhys)) + slotIdx;
+        }
+
+        /// <summary>Allocates one <see cref="DmaBindingEntry"/> slot in O(1) time from the intrusive free list, demand-allocating 4 KB binding blocks as needed.</summary>
+        /// <param name="outPtr">Receives a pointer to the allocated zeroed slot.</param>
+        /// <returns>One-based binding ID, or 0 on out-of-memory.</returns>
+        private static uint AllocBindingSlotLocked(out DmaBindingEntry* outPtr)
+        {
+            outPtr = null;
+            if (_freeBindingHead != 0u)
+            {
+                uint id = _freeBindingHead;
+                DmaBindingEntry* slot = GetBindingPtr(id);
+                _freeBindingHead = slot->NextFreeOrDevId;
+                slot->Active = 0u;
+                slot->LeftId = 0u;
+                slot->RightId = 0u;
+                slot->ParentId = 0u;
+                slot->Height = 0;
+                slot->NextFreeOrDevId = 0u;
+                slot->PrevOnDevId = 0u;
+                outPtr = slot;
+                return id;
+            }
+
+            ulong blockPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (blockPhys == 0UL)
+            {
+                return 0u;
+            }
+            if (_bindDirTailPhys == 0UL || _bindDirTailCount >= BlocksPerDirPage)
+            {
+                ulong newDirPhys = PhysicalAllocator.AllocZeroFrame4K();
+                if (newDirPhys == 0UL)
+                {
+                    PhysicalAllocator.FreeFrame4K(blockPhys);
+                    return 0u;
+                }
+                if (_bindDirHeadPhys == 0UL)
+                {
+                    _bindDirHeadPhys = newDirPhys;
+                }
+                else
+                {
+                    ulong* oldTail = (ulong*)PhysicalAllocator.PhysToVirt(_bindDirTailPhys);
+                    oldTail[BlocksPerDirPage] = newDirPhys;
+                }
+                _bindDirTailPhys = newDirPhys;
+                _bindDirTailCount = 0u;
+                AllocatedFrameCount++;
+            }
+
+            ulong* tailDir = (ulong*)PhysicalAllocator.PhysToVirt(_bindDirTailPhys);
+            tailDir[_bindDirTailCount++] = blockPhys;
+            uint blockIdx = _bindBlockCount++;
+            AllocatedFrameCount++;
+
+            uint baseId = (blockIdx << 6) + 1u;
+            DmaBindingEntry* entries = (DmaBindingEntry*)PhysicalAllocator.PhysToVirt(blockPhys);
+            for (uint s = BindingsPerBlock - 1u; s >= 1u; s--)
+            {
+                entries[s].NextFreeOrDevId = _freeBindingHead;
+                _freeBindingHead = baseId + s;
+            }
+            outPtr = entries;
+            return baseId;
+        }
+
+        /// <summary>Returns a binding slot to the global O(1) intrusive free list and releases all binding block and directory pages when the active binding count reaches zero.</summary>
+        /// <param name="bindingId">One-based binding identifier.</param>
+        /// <param name="b">Pointer to the binding slot.</param>
+        private static void FreeBindingSlotLocked(uint bindingId, DmaBindingEntry* b)
+        {
+            bool wasActive = b->Active != 0u;
+            b->Active = 0u;
+            b->DeviceId = 0u;
+            b->VmoId = 0u;
+            b->TaskId = 0u;
+            b->PageCount = 0u;
+            b->IovaBase = 0UL;
+            b->LeftId = 0u;
+            b->RightId = 0u;
+            b->ParentId = 0u;
+            b->Height = 0;
+            b->PrevOnDevId = 0u;
+            b->NextFreeOrDevId = _freeBindingHead;
+            _freeBindingHead = bindingId;
+            if (wasActive && _activeBindingCount > 0u)
+            {
+                _activeBindingCount--;
+            }
+            if (_activeBindingCount == 0u && _bindDirHeadPhys != 0UL)
+            {
+                ReleaseAllBindingBlocksLocked(freeFrames: true, decrementAllocated: true);
+            }
+        }
+
+        /// <summary>Releases all demand-allocated binding block and directory pages and resets pool pointers.</summary>
+        /// <param name="freeFrames">True to return the 4 KB pages to <see cref="PhysicalAllocator"/>.</param>
+        /// <param name="decrementAllocated">True to decrement <see cref="AllocatedFrameCount"/> for each freed page.</param>
+        private static void ReleaseAllBindingBlocksLocked(bool freeFrames, bool decrementAllocated)
+        {
+            if (freeFrames && _bindDirHeadPhys != 0UL)
+            {
+                ulong dirPhys = _bindDirHeadPhys;
+                while (dirPhys != 0UL)
+                {
+                    ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                    ulong nextDir = dir[BlocksPerDirPage];
+                    uint limit = dirPhys == _bindDirTailPhys ? _bindDirTailCount : BlocksPerDirPage;
+                    for (uint i = 0u; i < limit; i++)
+                    {
+                        if (dir[i] != 0UL)
+                        {
+                            PhysicalAllocator.FreeFrame4K(dir[i]);
+                            if (decrementAllocated && AllocatedFrameCount > 0UL)
+                            {
+                                AllocatedFrameCount--;
+                            }
+                        }
+                    }
+                    PhysicalAllocator.FreeFrame4K(dirPhys);
+                    if (decrementAllocated && AllocatedFrameCount > 0UL)
+                    {
+                        AllocatedFrameCount--;
+                    }
+                    dirPhys = nextDir;
+                }
+            }
+            _bindDirHeadPhys = 0UL;
+            _bindDirTailPhys = 0UL;
+            _bindDirTailCount = 0u;
+            _bindBlockCount = 0u;
+            _freeBindingHead = 0u;
+            _activeBindingCount = 0u;
+        }
+
+        /// <summary>Walks every demand-allocated binding directory and block page, marking each unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on collisions or invalid addresses.</param>
+        /// <returns>Exact count of binding directory and block 4 KB pages visited.</returns>
+        internal static ulong WalkBindingBlockUniqueFrames(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            ulong count = 0UL;
+            ulong dirPhys = _bindDirHeadPhys;
+            while (dirPhys != 0UL)
+            {
+                MarkSlptFrameUnique(dirPhys, seenWords, freeWords, usedWords, ref violations);
+                count++;
+                ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                ulong nextDir = dir[BlocksPerDirPage];
+                uint limit = dirPhys == _bindDirTailPhys ? _bindDirTailCount : BlocksPerDirPage;
+                for (uint i = 0u; i < limit; i++)
+                {
+                    MarkSlptFrameUnique(dir[i], seenWords, freeWords, usedWords, ref violations);
+                    count++;
+                }
+                dirPhys = nextDir;
+            }
+            return count;
+        }
+
+        /// <summary>Returns the AVL height of <paramref name="nodeId"/> (0 when null).</summary>
+        /// <param name="nodeId">One-based binding ID, or 0.</param>
+        /// <returns>Subtree height.</returns>
+        private static int AvlHeight(uint nodeId)
+        {
+            return nodeId == 0u ? 0 : GetBindingPtr(nodeId)->Height;
+        }
+
+        /// <summary>Recomputes the cached AVL height of <paramref name="node"/> from its children.</summary>
+        /// <param name="node">Target binding node.</param>
+        private static void AvlUpdateHeight(DmaBindingEntry* node)
+        {
+            int hl = AvlHeight(node->LeftId);
+            int hr = AvlHeight(node->RightId);
+            node->Height = (hl > hr ? hl : hr) + 1;
+        }
+
+        /// <summary>Replaces child pointer <paramref name="oldChildId"/> with <paramref name="newChildId"/> in its parent or the device tree root.</summary>
+        /// <param name="dev">Device owning the AVL tree.</param>
+        /// <param name="parentId">Parent node ID, or 0 for root.</param>
+        /// <param name="oldChildId">Previous child node ID.</param>
+        /// <param name="newChildId">Replacement child node ID, or 0.</param>
+        private static void AvlReplaceChild(DeviceDescriptor* dev, uint parentId, uint oldChildId, uint newChildId)
+        {
+            if (parentId == 0u)
+            {
+                dev->IovaTreeRoot = newChildId;
+            }
+            else
+            {
+                DmaBindingEntry* p = GetBindingPtr(parentId);
+                if (p->LeftId == oldChildId)
+                {
+                    p->LeftId = newChildId;
+                }
+                else
+                {
+                    p->RightId = newChildId;
+                }
+            }
+            if (newChildId != 0u)
+            {
+                GetBindingPtr(newChildId)->ParentId = parentId;
+            }
+        }
+
+        /// <summary>Performs a left AVL rotation around <paramref name="xId"/>.</summary>
+        /// <param name="dev">Device owning the AVL tree.</param>
+        /// <param name="xId">Unbalanced node ID.</param>
+        /// <returns>New subtree root ID.</returns>
+        private static uint AvlRotateLeft(DeviceDescriptor* dev, uint xId)
+        {
+            DmaBindingEntry* x = GetBindingPtr(xId);
+            uint yId = x->RightId;
+            DmaBindingEntry* y = GetBindingPtr(yId);
+            uint t2Id = y->LeftId;
+            uint parentId = x->ParentId;
+
+            y->LeftId = xId;
+            x->RightId = t2Id;
+            if (t2Id != 0u)
+            {
+                GetBindingPtr(t2Id)->ParentId = xId;
+            }
+            x->ParentId = yId;
+            AvlReplaceChild(dev, parentId, xId, yId);
+            AvlUpdateHeight(x);
+            AvlUpdateHeight(y);
+            return yId;
+        }
+
+        /// <summary>Performs a right AVL rotation around <paramref name="yId"/>.</summary>
+        /// <param name="dev">Device owning the AVL tree.</param>
+        /// <param name="yId">Unbalanced node ID.</param>
+        /// <returns>New subtree root ID.</returns>
+        private static uint AvlRotateRight(DeviceDescriptor* dev, uint yId)
+        {
+            DmaBindingEntry* y = GetBindingPtr(yId);
+            uint xId = y->LeftId;
+            DmaBindingEntry* x = GetBindingPtr(xId);
+            uint t2Id = x->RightId;
+            uint parentId = y->ParentId;
+
+            x->RightId = yId;
+            y->LeftId = t2Id;
+            if (t2Id != 0u)
+            {
+                GetBindingPtr(t2Id)->ParentId = yId;
+            }
+            y->ParentId = xId;
+            AvlReplaceChild(dev, parentId, yId, xId);
+            AvlUpdateHeight(y);
+            AvlUpdateHeight(x);
+            return xId;
+        }
+
+        /// <summary>Walks upward from <paramref name="curId"/> restoring strict AVL height balance.</summary>
+        /// <param name="dev">Device owning the AVL tree.</param>
+        /// <param name="curId">Starting ancestor node ID.</param>
+        private static void AvlRebalanceUp(DeviceDescriptor* dev, uint curId)
+        {
+            while (curId != 0u)
+            {
+                DmaBindingEntry* cur = GetBindingPtr(curId);
+                AvlUpdateHeight(cur);
+                int bal = AvlHeight(cur->LeftId) - AvlHeight(cur->RightId);
+                if (bal > 1)
+                {
+                    DmaBindingEntry* left = GetBindingPtr(cur->LeftId);
+                    if (AvlHeight(left->LeftId) < AvlHeight(left->RightId))
+                    {
+                        _ = AvlRotateLeft(dev, cur->LeftId);
+                    }
+                    curId = AvlRotateRight(dev, curId);
+                }
+                else if (bal < -1)
+                {
+                    DmaBindingEntry* right = GetBindingPtr(cur->RightId);
+                    if (AvlHeight(right->RightId) < AvlHeight(right->LeftId))
+                    {
+                        _ = AvlRotateRight(dev, cur->RightId);
+                    }
+                    curId = AvlRotateLeft(dev, curId);
+                }
+                curId = GetBindingPtr(curId)->ParentId;
+            }
+        }
+
+        /// <summary>Checks in O(log n) time whether [<paramref name="reqStart"/>, <paramref name="reqEnd"/>) overlaps any existing disjoint IOVA interval on <paramref name="dev"/>.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="reqStart">Requested starting IOVA.</param>
+        /// <param name="reqEnd">Requested exclusive ending IOVA.</param>
+        /// <returns>True when an overlapping binding exists.</returns>
+        private static bool HasIovaOverlapLocked(DeviceDescriptor* dev, ulong reqStart, ulong reqEnd)
+        {
+            uint curId = dev->IovaTreeRoot;
+            while (curId != 0u)
+            {
+                DmaBindingEntry* b = GetBindingPtr(curId);
+                ulong bStart = b->IovaBase;
+                ulong bEnd = bStart + ((ulong)b->PageCount * PageTables.Page4K);
+                if (reqStart < bEnd && bStart < reqEnd)
+                {
+                    return true;
+                }
+                curId = reqEnd <= bStart ? b->LeftId : b->RightId;
+            }
+            return false;
+        }
+
+        /// <summary>Finds an active binding matching (<paramref name="dev"/>, <paramref name="iova"/>) in O(log n) time.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="iova">Exact starting IOVA.</param>
+        /// <param name="outPtr">Receives pointer to the matched binding entry.</param>
+        /// <returns>One-based binding ID, or 0 if not found.</returns>
+        private static uint FindBindingByIovaLocked(DeviceDescriptor* dev, ulong iova, out DmaBindingEntry* outPtr)
+        {
+            outPtr = null;
+            uint curId = dev->IovaTreeRoot;
+            while (curId != 0u)
+            {
+                DmaBindingEntry* b = GetBindingPtr(curId);
+                if (b->IovaBase == iova)
+                {
+                    outPtr = b;
+                    return curId;
+                }
+                curId = iova < b->IovaBase ? b->LeftId : b->RightId;
+            }
+            return 0u;
+        }
+
+        /// <summary>Inserts a newly populated binding into both <paramref name="dev"/>'s AVL IOVA tree and per-device active linked list.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="nodeId">One-based binding ID.</param>
+        /// <param name="node">Pointer to the populated binding slot.</param>
+        private static void LinkBindingLocked(DeviceDescriptor* dev, uint nodeId, DmaBindingEntry* node)
+        {
+            node->LeftId = 0u;
+            node->RightId = 0u;
+            node->ParentId = 0u;
+            node->Height = 1;
+            if (dev->IovaTreeRoot == 0u)
+            {
+                dev->IovaTreeRoot = nodeId;
+            }
+            else
+            {
+                uint curId = dev->IovaTreeRoot;
+                while (true)
+                {
+                    DmaBindingEntry* cur = GetBindingPtr(curId);
+                    if (node->IovaBase < cur->IovaBase)
+                    {
+                        if (cur->LeftId == 0u)
+                        {
+                            cur->LeftId = nodeId;
+                            node->ParentId = curId;
+                            AvlRebalanceUp(dev, curId);
+                            break;
+                        }
+                        curId = cur->LeftId;
+                    }
+                    else
+                    {
+                        if (cur->RightId == 0u)
+                        {
+                            cur->RightId = nodeId;
+                            node->ParentId = curId;
+                            AvlRebalanceUp(dev, curId);
+                            break;
+                        }
+                        curId = cur->RightId;
+                    }
+                }
+            }
+
+            node->PrevOnDevId = 0u;
+            node->NextFreeOrDevId = dev->FirstBindingId;
+            if (dev->FirstBindingId != 0u)
+            {
+                GetBindingPtr(dev->FirstBindingId)->PrevOnDevId = nodeId;
+            }
+            dev->FirstBindingId = nodeId;
+            dev->BoundVmoCount++;
+            _activeBindingCount++;
+        }
+
+        /// <summary>Removes a binding from <paramref name="dev"/>'s AVL tree and per-device linked list and returns it to the free list.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="nodeId">One-based binding ID.</param>
+        /// <param name="node">Pointer to the binding slot.</param>
+        private static void UnlinkAndFreeBindingLocked(DeviceDescriptor* dev, uint nodeId, DmaBindingEntry* node)
+        {
+            if (node->LeftId != 0u && node->RightId != 0u)
+            {
+                uint succId = node->RightId;
+                DmaBindingEntry* succ = GetBindingPtr(succId);
+                while (succ->LeftId != 0u)
+                {
+                    succId = succ->LeftId;
+                    succ = GetBindingPtr(succId);
+                }
+
+                uint origParent = node->ParentId;
+                uint origLeft = node->LeftId;
+                uint origRight = node->RightId;
+                int origHeight = node->Height;
+
+                if (succId == origRight)
+                {
+                    uint succRight = succ->RightId;
+                    node->ParentId = succId;
+                    node->LeftId = 0u;
+                    node->RightId = succRight;
+                    node->Height = succ->Height;
+                    if (succRight != 0u)
+                    {
+                        GetBindingPtr(succRight)->ParentId = nodeId;
+                    }
+                    succ->LeftId = origLeft;
+                    GetBindingPtr(origLeft)->ParentId = succId;
+                    succ->RightId = nodeId;
+                    succ->Height = origHeight;
+                    AvlReplaceChild(dev, origParent, nodeId, succId);
+                }
+                else
+                {
+                    uint succParent = succ->ParentId;
+                    uint succRight = succ->RightId;
+                    succ->LeftId = origLeft;
+                    GetBindingPtr(origLeft)->ParentId = succId;
+                    succ->RightId = origRight;
+                    GetBindingPtr(origRight)->ParentId = succId;
+                    succ->Height = origHeight;
+                    AvlReplaceChild(dev, origParent, nodeId, succId);
+
+                    node->LeftId = 0u;
+                    node->RightId = succRight;
+                    node->ParentId = succParent;
+                    GetBindingPtr(succParent)->LeftId = nodeId;
+                    if (succRight != 0u)
+                    {
+                        GetBindingPtr(succRight)->ParentId = nodeId;
+                    }
+                }
+            }
+
+            uint childId = node->LeftId != 0u ? node->LeftId : node->RightId;
+            uint rebStart = node->ParentId;
+            AvlReplaceChild(dev, rebStart, nodeId, childId);
+            if (rebStart != 0u)
+            {
+                AvlRebalanceUp(dev, rebStart);
+            }
+
+            if (node->PrevOnDevId != 0u)
+            {
+                GetBindingPtr(node->PrevOnDevId)->NextFreeOrDevId = node->NextFreeOrDevId;
+            }
+            else
+            {
+                dev->FirstBindingId = node->NextFreeOrDevId;
+            }
+            if (node->NextFreeOrDevId != 0u)
+            {
+                GetBindingPtr(node->NextFreeOrDevId)->PrevOnDevId = node->PrevOnDevId;
+            }
+            if (dev->BoundVmoCount > 0u)
+            {
+                dev->BoundVmoCount--;
+            }
+            FreeBindingSlotLocked(nodeId, node);
         }
 
         /// <summary>Resets all devices, bindings, IRQ events, and IOMMU hardware state for boot or host test initialization.</summary>
@@ -121,6 +635,8 @@ namespace Basalt.Kernel.Io
         {
             bool sameEpoch = _allocatedEpoch == PhysicalAllocator.InitEpoch && _devicesPhys != 0UL;
             EnsureInitialized();
+
+            ReleaseAllBindingBlocksLocked(freeFrames: sameEpoch, decrementAllocated: false);
 
             BackendKind = IommuBackendKind.None;
             IsHardwareActive = false;
@@ -144,15 +660,8 @@ namespace Basalt.Kernel.Io
                 dev->AuthorityGeneration = 1u;
                 dev->DomainId = (ushort)id;
             }
-            byte* bindBytes = (byte*)PhysicalAllocator.PhysToVirt(_bindingsPhys);
-            ulong bindTotalBytes = (ulong)(uint)MaxDmaBindings * (ulong)sizeof(DmaBindingEntry);
-            for (ulong i = 0; i < bindTotalBytes; i++)
-            {
-                bindBytes[i] = 0;
-            }
             ResetIrqEventTable();
             ResetPageTableLedgers(freePermanentFrames: sameEpoch);
-            _nextUnbindHint = 0;
         }
 
         /// <summary>Updates PCIe Command flags via ECAM only when the desired Memory, BusMaster, or INTx state differs from cache.</summary>
@@ -744,48 +1253,28 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.InvalidHandle;
             }
 
-            DmaBindingEntry* match = null;
-            int startIdx = _nextUnbindHint;
-            if (GetBindingPtr(startIdx)->Active == 0)
-            {
-                startIdx = 0;
-            }
-            for (int step = 0; step < MaxDmaBindings; step++)
-            {
-                int i = (startIdx + step) & (MaxDmaBindings - 1);
-                DmaBindingEntry* b = GetBindingPtr(i);
-                if (b->Active != 0 && b->DeviceId == devSlot->ObjectId && b->VmoId == vmoId && b->IovaBase == iova)
-                {
-                    if (vmoSlot->IsDerivedGrant != 0 && b->IsDerivedGrant == 0)
-                    {
-                        return KernelStatus.AccessDenied;
-                    }
-                    match = b;
-                    _nextUnbindHint = (i + 1) & (MaxDmaBindings - 1);
-                    break;
-                }
-            }
-            if (match == null)
+            uint matchId = FindBindingByIovaLocked(dev, iova, out DmaBindingEntry* match);
+            if (matchId == 0u || match == null || match->VmoId != vmoId)
             {
                 return KernelStatus.InvalidArgument;
+            }
+            if (vmoSlot->IsDerivedGrant != 0 && match->IsDerivedGrant == 0)
+            {
+                return KernelStatus.AccessDenied;
             }
 
             uint unbindPages = match->PageCount;
             if (dev->SlptRootPhys != 0 && dev->SlptFrameCount > 64u)
             {
-                return FinishUnbindWithLeafReclaimLocked(dev, match, vmoId, iova, unbindPages);
+                return FinishUnbindWithLeafReclaimLocked(dev, matchId, match, vmoId, iova, unbindPages);
             }
             bool touched2M = false;
             if (dev->SlptRootPhys != 0)
             {
                 UnmapSlptRange(dev->SlptRootPhys, iova, unbindPages, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out touched2M);
             }
-            match->Active = 0;
+            UnlinkAndFreeBindingLocked(dev, matchId, match);
             VmoStore.OnDmaUnboundLocked(vmoId);
-            if (dev->BoundVmoCount > 0)
-            {
-                dev->BoundVmoCount--;
-            }
 
             bool synced = touched2M
                 ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
@@ -800,6 +1289,7 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Unmaps SLPT entries, reclaims empty leaf tables when frame usage exceeds 64 frames, and flushes the hardware IOTLB synchronously.</summary>
         /// <param name="dev">Active device descriptor owning the SLPT.</param>
+        /// <param name="matchId">One-based ID of the matched active DMA binding entry.</param>
         /// <param name="match">Matched active DMA binding entry to clear.</param>
         /// <param name="vmoId">Target VMO identifier.</param>
         /// <param name="iova">4 KB-aligned starting IOVA.</param>
@@ -808,6 +1298,7 @@ namespace Basalt.Kernel.Io
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static KernelStatus FinishUnbindWithLeafReclaimLocked(
             DeviceDescriptor* dev,
+            uint matchId,
             DmaBindingEntry* match,
             uint vmoId,
             ulong iova,
@@ -822,12 +1313,8 @@ namespace Basalt.Kernel.Io
                 &dev->SlptFrameCount,
                 unlinkedSlpt,
                 16u);
-            match->Active = 0;
+            UnlinkAndFreeBindingLocked(dev, matchId, match);
             VmoStore.OnDmaUnboundLocked(vmoId);
-            if (dev->BoundVmoCount > 0)
-            {
-                dev->BoundVmoCount--;
-            }
 
             bool synced = (touched2M || unlinkedSlptCount > 0u)
                 ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
@@ -941,38 +1428,12 @@ namespace Basalt.Kernel.Io
             {
                 return KernelStatus.Busy;
             }
-            int freeBindIdx = -1;
-            uint remainingDevBindings = dev->BoundVmoCount;
-            for (int i = 0; i < MaxDmaBindings; i++)
+            if (HasIovaOverlapLocked(dev, iova, reqEnd))
             {
-                if (freeBindIdx >= 0 && remainingDevBindings == 0u)
-                {
-                    break;
-                }
-                DmaBindingEntry* b = GetBindingPtr(i);
-                if (b->Active == 0)
-                {
-                    if (freeBindIdx < 0)
-                    {
-                        freeBindIdx = i;
-                    }
-                    continue;
-                }
-                if (b->DeviceId == devSlot->ObjectId)
-                {
-                    ulong bStart = b->IovaBase;
-                    ulong bEnd = bStart + ((ulong)b->PageCount * PageTables.Page4K);
-                    if (iova < bEnd && bStart < reqEnd)
-                    {
-                        return KernelStatus.Busy;
-                    }
-                    if (remainingDevBindings > 0u)
-                    {
-                        remainingDevBindings--;
-                    }
-                }
+                return KernelStatus.Busy;
             }
-            if (freeBindIdx < 0)
+            uint freeBindId = AllocBindingSlotLocked(out DmaBindingEntry* binding);
+            if (freeBindId == 0u || binding == null)
             {
                 return KernelStatus.OutOfMemory;
             }
@@ -986,11 +1447,13 @@ namespace Basalt.Kernel.Io
                 {
                     if (!TaskQuotaStore.AddReferenceLocked(newQg))
                     {
+                        FreeBindingSlotLocked(freeBindId, binding);
                         return KernelStatus.OutOfMemory;
                     }
                     if (!TaskQuotaStore.TryChargeFramesLocked(newQg, warmFrames))
                     {
                         TaskQuotaStore.ReleaseReferenceLocked(newQg);
+                        FreeBindingSlotLocked(freeBindId, binding);
                         return KernelStatus.OutOfMemory;
                     }
                 }
@@ -1008,12 +1471,14 @@ namespace Basalt.Kernel.Io
                 uint slptQg = caller->QuotaGroupId;
                 if (!TaskQuotaStore.AddReferenceLocked(slptQg))
                 {
+                    FreeBindingSlotLocked(freeBindId, binding);
                     return KernelStatus.OutOfMemory;
                 }
                 ulong rootPhys = AllocSlptFrame(slptQg);
                 if (rootPhys == 0)
                 {
                     TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    FreeBindingSlotLocked(freeBindId, binding);
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;
@@ -1026,6 +1491,7 @@ namespace Basalt.Kernel.Io
                     dev->SlptFrameCount = 0u;
                     dev->SlptQuotaGroupId = 0u;
                     TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    FreeBindingSlotLocked(freeBindId, binding);
                     return KernelStatus.OutOfMemory;
                 }
                 createdRoot = true;
@@ -1061,12 +1527,12 @@ namespace Basalt.Kernel.Io
                         dev->SlptQuotaGroupId = 0u;
                         TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
+                    FreeBindingSlotLocked(freeBindId, binding);
                     return KernelStatus.OutOfMemory;
                 }
                 p++;
             }
 
-            DmaBindingEntry* binding = GetBindingPtr(freeBindIdx);
             binding->Active = 1u;
             binding->DeviceId = devSlot->ObjectId;
             binding->VmoId = vmoId;
@@ -1075,7 +1541,7 @@ namespace Basalt.Kernel.Io
             binding->Rights = rights;
             binding->IsDerivedGrant = vmoSlot->IsDerivedGrant;
             binding->IovaBase = iova;
-            dev->BoundVmoCount++;
+            LinkBindingLocked(dev, freeBindId, binding);
             VmoStore.OnDmaBoundLocked(vmoId);
 
             bool syncOk = createdRoot
@@ -1087,9 +1553,8 @@ namespace Basalt.Kernel.Io
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
                 UnmapSlptRange(dev->SlptRootPhys, iova, vmo->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
-                binding->Active = 0;
+                UnlinkAndFreeBindingLocked(dev, freeBindId, binding);
                 VmoStore.OnDmaUnboundLocked(vmoId);
-                dev->BoundVmoCount--;
                 if (createdRoot && dev->SlptRootPhys != 0)
                 {
                     uint slptQg = dev->SlptQuotaGroupId;
@@ -1416,49 +1881,54 @@ namespace Basalt.Kernel.Io
             uint* touchedIds = stackalloc uint[(int)MaxPendingFlushDevices];
             uint touchedCount = 0u;
             bool touchedOverflow = false;
-            for (int i = 0; i < MaxDmaBindings; i++)
+            uint remainingActive = _activeBindingCount;
+            for (uint devId = 1u; devId <= (uint)MaxDevices && remainingActive > 0u; devId++)
             {
-                DmaBindingEntry* b = GetBindingPtr(i);
-                if (b->Active == 0 || b->VmoId != vmoId)
+                DeviceDescriptor* dev = GetDevicePtr(devId);
+                if (dev == null || dev->Active == 0 || dev->FirstBindingId == 0u)
                 {
                     continue;
                 }
-                if (derivedOnly && b->IsDerivedGrant == 0)
+                uint curId = dev->FirstBindingId;
+                while (curId != 0u)
                 {
-                    continue;
+                    DmaBindingEntry* b = GetBindingPtr(curId);
+                    uint nextId = b->NextFreeOrDevId;
+                    if (b->Active != 0 && b->VmoId == vmoId && (!derivedOnly || b->IsDerivedGrant != 0))
+                    {
+                        if (dev->SlptRootPhys != 0)
+                        {
+                            UnmapSlptRange(dev->SlptRootPhys, b->IovaBase, b->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
+                            bool recorded = false;
+                            for (uint t = 0; t < touchedCount; t++)
+                            {
+                                if (touchedIds[t] == devId)
+                                {
+                                    recorded = true;
+                                    break;
+                                }
+                            }
+                            if (!recorded)
+                            {
+                                if (touchedCount < MaxPendingFlushDevices)
+                                {
+                                    touchedIds[touchedCount++] = devId;
+                                }
+                                else
+                                {
+                                    touchedOverflow = true;
+                                }
+                            }
+                        }
+                        UnlinkAndFreeBindingLocked(dev, curId, b);
+                        VmoStore.OnDmaUnboundLocked(vmoId);
+                        if (remainingActive > 0u)
+                        {
+                            remainingActive--;
+                        }
+                    }
+                    curId = nextId;
                 }
-
-                DeviceDescriptor* dev = GetDevicePtr(b->DeviceId);
-                if (dev != null && dev->Active != 0 && dev->SlptRootPhys != 0)
-                {
-                    UnmapSlptRange(dev->SlptRootPhys, b->IovaBase, b->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
-                    if (dev->BoundVmoCount > 0)
-                    {
-                        dev->BoundVmoCount--;
-                    }
-                    bool recorded = false;
-                    for (uint t = 0; t < touchedCount; t++)
-                    {
-                        if (touchedIds[t] == b->DeviceId)
-                        {
-                            recorded = true;
-                            break;
-                        }
-                    }
-                    if (!recorded)
-                    {
-                        if (touchedCount < MaxPendingFlushDevices)
-                        {
-                            touchedIds[touchedCount++] = b->DeviceId;
-                        }
-                        else
-                        {
-                            touchedOverflow = true;
-                        }
-                    }
-                }
-                b->Active = 0;
-                VmoStore.OnDmaUnboundLocked(vmoId);
             }
 
             if (touchedCount == 0u && !touchedOverflow)
@@ -1698,17 +2168,15 @@ namespace Basalt.Kernel.Io
             if (!syncOk)
             {
                 dev->PermanentlyQuarantined = 1u;
-                for (int i = 0; i < MaxDmaBindings; i++)
+                while (dev->FirstBindingId != 0u)
                 {
-                    DmaBindingEntry* b = GetBindingPtr(i);
-                    if (b->Active != 0 && b->DeviceId == devId)
-                    {
-                        VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
-                        VmoStore.OnDmaUnboundLocked(b->VmoId);
-                        b->Active = 0;
-                    }
+                    uint curId = dev->FirstBindingId;
+                    DmaBindingEntry* b = GetBindingPtr(curId);
+                    uint boundVmoId = b->VmoId;
+                    UnlinkAndFreeBindingLocked(dev, curId, b);
+                    VmoStore.MarkUnconfirmedDmaLocked(boundVmoId);
+                    VmoStore.OnDmaUnboundLocked(boundVmoId);
                 }
-                dev->BoundVmoCount = 0;
                 if (dev->SlptRootPhys != 0)
                 {
                     uint slptQg = dev->SlptQuotaGroupId;
@@ -1749,21 +2217,19 @@ namespace Basalt.Kernel.Io
                 QuiesceDeviceWithFlrLocked(dev);
                 bool synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
 
-                for (int i = 0; i < MaxDmaBindings; i++)
+                while (dev->FirstBindingId != 0u)
                 {
-                    DmaBindingEntry* b = GetBindingPtr(i);
-                    if (b->Active != 0 && b->DeviceId == id)
+                    uint curId = dev->FirstBindingId;
+                    DmaBindingEntry* b = GetBindingPtr(curId);
+                    uint boundVmoId = b->VmoId;
+                    UnlinkAndFreeBindingLocked(dev, curId, b);
+                    if (!synced)
                     {
-                        if (!synced)
-                        {
-                            VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
-                        }
-                        VmoStore.OnDmaUnboundLocked(b->VmoId);
-                        b->Active = 0;
-                        revokedBindings++;
+                        VmoStore.MarkUnconfirmedDmaLocked(boundVmoId);
                     }
+                    VmoStore.OnDmaUnboundLocked(boundVmoId);
+                    revokedBindings++;
                 }
-                dev->BoundVmoCount = 0;
                 if (!synced)
                 {
                     dev->Quarantined = 1u;
@@ -1874,20 +2340,18 @@ namespace Basalt.Kernel.Io
                 }
             }
 
-            for (int i = 0; i < MaxDmaBindings; i++)
+            while (dev->FirstBindingId != 0u)
             {
-                DmaBindingEntry* b = GetBindingPtr(i);
-                if (b->Active != 0 && b->DeviceId == devId)
+                uint curId = dev->FirstBindingId;
+                DmaBindingEntry* b = GetBindingPtr(curId);
+                uint boundVmoId = b->VmoId;
+                UnlinkAndFreeBindingLocked(dev, curId, b);
+                if (!domainSynced)
                 {
-                    if (!domainSynced)
-                    {
-                        VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
-                    }
-                    VmoStore.OnDmaUnboundLocked(b->VmoId);
-                    b->Active = 0;
+                    VmoStore.MarkUnconfirmedDmaLocked(boundVmoId);
                 }
+                VmoStore.OnDmaUnboundLocked(boundVmoId);
             }
-            dev->BoundVmoCount = 0;
 
             if (dev->SlptRootPhys != 0)
             {
@@ -2066,29 +2530,46 @@ namespace Basalt.Kernel.Io
                 }
             }
 
-            for (int i = 0; i < MaxDmaBindings; i++)
+            uint auditedActive = 0u;
+            for (uint id = 1u; id <= MaxDevices; id++)
             {
-                DmaBindingEntry* b = GetBindingPtr(i);
-                if (b->Active == 0)
+                DeviceDescriptor* dev = GetDevicePtr(id);
+                if (dev == null || dev->Active == 0)
                 {
                     continue;
                 }
-                DeviceDescriptor* dev = GetDevicePtr(b->DeviceId);
-                if (dev == null || dev->Active == 0 || dev->SlptRootPhys == 0 || !VmoStore.IsVmoActive(b->VmoId))
+                uint devCount = 0u;
+                uint curId = dev->FirstBindingId;
+                while (curId != 0u)
                 {
-                    violations++;
-                    continue;
-                }
-                VmoObject* vmo = VmoStore.GetVmoPtr(b->VmoId);
-                for (uint p = 0; p < b->PageCount; p++)
-                {
-                    ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, p);
-                    if (!TryLookupSlptLeaf(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K), out ulong leaf) ||
-                        (leaf & PageTables.AddrMask) != expectedPhys)
+                    DmaBindingEntry* b = GetBindingPtr(curId);
+                    if (b == null || b->Active == 0 || b->DeviceId != id || dev->SlptRootPhys == 0 || !VmoStore.IsVmoActive(b->VmoId))
                     {
                         violations++;
+                        break;
                     }
+                    VmoObject* vmo = VmoStore.GetVmoPtr(b->VmoId);
+                    for (uint p = 0; p < b->PageCount; p++)
+                    {
+                        ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, p);
+                        if (!TryLookupSlptLeaf(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K), out ulong leaf) ||
+                            (leaf & PageTables.AddrMask) != expectedPhys)
+                        {
+                            violations++;
+                        }
+                    }
+                    devCount++;
+                    auditedActive++;
+                    curId = b->NextFreeOrDevId;
                 }
+                if (devCount != dev->BoundVmoCount)
+                {
+                    violations++;
+                }
+            }
+            if (auditedActive != _activeBindingCount)
+            {
+                violations++;
             }
 
             for (uint q = 1u; q <= MaxIrqEvents; q++)

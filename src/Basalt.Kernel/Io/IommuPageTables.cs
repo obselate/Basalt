@@ -32,14 +32,20 @@ namespace Basalt.Kernel.Io
         /// <summary>Hard upper cap on distinct dirty IOMMU devices buffered in the destroyed-VMO holding pen before forcing a drain.</summary>
         internal const uint MaxPendingFlushDevices = 16u;
 
-        /// <summary>Dynamic boot-proportional capacity of permanent boot IOMMU hardware table 4 KB frames tracked for KernelAudit.</summary>
-        internal static int MaxPermanentHwFrames;
+        /// <summary>Number of 4 KB permanent frame physical address entries stored per linked frame-list page (511 entries plus 1 next-page pointer).</summary>
+        private const uint PermFrameEntriesPerPage = 511u;
 
-        /// <summary>Maximum 4 KB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MB).</summary>
-        private const ulong MaxRmrrPagesPerRegion = 65536UL;
-
-        /// <summary>Count of permanent boot IOMMU 4 KB hardware frames recorded in the dynamic permanent frame list.</summary>
+        /// <summary>Count of permanent boot IOMMU 4 KB hardware frames recorded in the linked permanent frame-list chain.</summary>
         internal static uint PermanentHwFrameCount;
+
+        /// <summary>Physical address of the head 4 KB page in the singly-linked permanent hardware frame-list chain.</summary>
+        private static ulong _permListHeadPhys;
+
+        /// <summary>Physical address of the tail 4 KB page in the singly-linked permanent hardware frame-list chain.</summary>
+        private static ulong _permListTailPhys;
+
+        /// <summary>Number of entries currently populated in the tail 4 KB permanent frame-list page (0..511).</summary>
+        private static uint _permListTailCount;
 
         /// <summary>Count of unconfirmed 4 KB frames quarantined in <see cref="PhysicalAllocator.QuarantinedBitmapPhys"/> after invalidation timeouts.</summary>
         internal static ulong QuarantinedHwFrameCount;
@@ -53,7 +59,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Cumulative count of destroyed-VMO 4 KB frames drained through the holding pen since boot or test reset.</summary>
         internal static ulong TotalDeferredFlushFrames;
 
-        /// <summary>Exact total count of 4 KB frames currently allocated to permanent IOMMU tables, quarantined frames, pending-flush holding pen frames, and active SLPTs.</summary>
+        /// <summary>Exact total count of 4 KB frames currently allocated to permanent IOMMU tables, frame-list chain pages, binding block pages, quarantined frames, pending-flush holding pen frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
 
         /// <summary>Count of distinct dirty devices queued in <see cref="_pendingFlush"/>.</summary>
@@ -61,9 +67,6 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Bounded holding pen buffering destroyed-VMO 4 KB frames awaiting hardware IOTLB confirmation.</summary>
         private static PendingIommuFlushStorage _pendingFlush;
-
-        /// <summary>Physical base address of the permanently carved permanent IOMMU hardware frame address array.</summary>
-        private static ulong _permanentFramesPhys;
 
         /// <summary>Lowest dirty word index set in the quarantine bitmap when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
         private static int _quarantinedMinWord;
@@ -76,11 +79,54 @@ namespace Basalt.Kernel.Io
         /// <returns>4 KB physical frame address, or 0 if out of range.</returns>
         internal static ulong GetPermanentHwFramePhys(uint index)
         {
-            if (index >= PermanentHwFrameCount || _permanentFramesPhys == 0UL)
+            if (index >= PermanentHwFrameCount || _permListHeadPhys == 0UL)
             {
-                return 0;
+                return 0UL;
             }
-            return ((ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys))[index];
+            uint pageIdx = index / PermFrameEntriesPerPage;
+            uint slotIdx = index % PermFrameEntriesPerPage;
+            ulong curPhys = _permListHeadPhys;
+            for (uint p = 0u; p < pageIdx && curPhys != 0UL; p++)
+            {
+                ulong* pg = (ulong*)PhysicalAllocator.PhysToVirt(curPhys);
+                curPhys = pg[PermFrameEntriesPerPage];
+            }
+            if (curPhys == 0UL)
+            {
+                return 0UL;
+            }
+            return ((ulong*)PhysicalAllocator.PhysToVirt(curPhys))[slotIdx];
+        }
+
+        /// <summary>Walks every permanent hardware frame and every 4 KB frame-list chain page, marking each unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on duplicate, free-bit, or invalid frame collisions.</param>
+        /// <returns>Exact count of permanent hardware frames plus chain-list metadata pages visited.</returns>
+        internal static ulong WalkPermanentUniqueFrames(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            ulong count = 0UL;
+            ulong curPhys = _permListHeadPhys;
+            while (curPhys != 0UL)
+            {
+                MarkSlptFrameUnique(curPhys, seenWords, freeWords, usedWords, ref violations);
+                count++;
+                ulong* pg = (ulong*)PhysicalAllocator.PhysToVirt(curPhys);
+                ulong nextPhys = pg[PermFrameEntriesPerPage];
+                uint limit = curPhys == _permListTailPhys ? _permListTailCount : PermFrameEntriesPerPage;
+                for (uint i = 0u; i < limit; i++)
+                {
+                    MarkSlptFrameUnique(pg[i], seenWords, freeWords, usedWords, ref violations);
+                    count++;
+                }
+                curPhys = nextPhys;
+            }
+            return count;
         }
 
         /// <summary>Reports whether <paramref name="framePhys"/> is currently quarantined against allocator reuse.</summary>
@@ -97,13 +143,12 @@ namespace Basalt.Kernel.Io
             {
                 return false;
             }
-            ulong frame = framePhys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
+            if (!PhysicalAllocator.TryPhysToCompactBit(framePhys, out ulong bitIdx))
             {
                 return false;
             }
-            int wordIdx = (int)(frame >> 6);
-            ulong bit = 1UL << (int)(frame & 63UL);
+            int wordIdx = (int)(bitIdx >> 6);
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
             return (qWords[wordIdx] & bit) != 0UL;
         }
 
@@ -132,7 +177,7 @@ namespace Basalt.Kernel.Io
                 while (word != 0UL)
                 {
                     int bit = KernelPlatform.TrailingZeroCount64(word);
-                    ulong phys = (((ulong)w << 6) + (ulong)bit) << 12;
+                    ulong phys = PhysicalAllocator.CompactBitToPhys(((ulong)w << 6) + (ulong)bit);
                     MarkSlptFrameUnique(phys, seenWords, freeWords, usedWords, ref violations);
                     count++;
                     word &= word - 1UL;
@@ -162,18 +207,18 @@ namespace Basalt.Kernel.Io
             {
                 return;
             }
-            ulong frame = framePhys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
+            if (!PhysicalAllocator.TryPhysToCompactBit(framePhys, out ulong bitIdx))
             {
                 return;
             }
-            int wordIdx = (int)(frame >> 6);
-            ulong bit = 1UL << (int)(frame & 63UL);
+            int wordIdx = (int)(bitIdx >> 6);
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
             if ((qWords[wordIdx] & bit) != 0UL)
             {
                 return;
             }
             qWords[wordIdx] |= bit;
+            PhysicalAllocator.ClearAllocatedBitForQuarantine(bitIdx);
             if (QuarantinedHwFrameCount == 0)
             {
                 _quarantinedMinWord = wordIdx;
@@ -201,27 +246,30 @@ namespace Basalt.Kernel.Io
         /// <param name="freePermanentFrames">True when resetting within the same <see cref="PhysicalAllocator.InitEpoch"/> so previously allocated permanent hardware frames are returned to the allocator.</param>
         private static void ResetPageTableLedgers(bool freePermanentFrames)
         {
-            ulong* frames = _permanentFramesPhys != 0UL ? (ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys) : null;
-            if (freePermanentFrames && frames != null)
+            if (freePermanentFrames && _permListHeadPhys != 0UL)
             {
-                uint count = PermanentHwFrameCount <= (uint)MaxPermanentHwFrames ? PermanentHwFrameCount : (uint)MaxPermanentHwFrames;
-                for (uint i = 0; i < count; i++)
+                ulong curPhys = _permListHeadPhys;
+                while (curPhys != 0UL)
                 {
-                    if (frames[i] != 0UL)
+                    ulong* pg = (ulong*)PhysicalAllocator.PhysToVirt(curPhys);
+                    ulong nextPhys = pg[PermFrameEntriesPerPage];
+                    uint limit = curPhys == _permListTailPhys ? _permListTailCount : PermFrameEntriesPerPage;
+                    for (uint i = 0u; i < limit; i++)
                     {
-                        PhysicalAllocator.FreeFrame4K(frames[i]);
+                        if (pg[i] != 0UL)
+                        {
+                            PhysicalAllocator.FreeFrame4K(pg[i]);
+                        }
                     }
+                    PhysicalAllocator.FreeFrame4K(curPhys);
+                    curPhys = nextPhys;
                 }
             }
-            PermanentHwFrameCount = 0;
-            AllocatedFrameCount = 0;
-            if (frames != null)
-            {
-                for (int i = 0; i < MaxPermanentHwFrames; i++)
-                {
-                    frames[i] = 0;
-                }
-            }
+            _permListHeadPhys = 0UL;
+            _permListTailPhys = 0UL;
+            _permListTailCount = 0u;
+            PermanentHwFrameCount = 0u;
+            AllocatedFrameCount = 0UL;
             ulong* qWords = PhysicalAllocator.GetQuarantinedBitmapWords();
             if (qWords != null && QuarantinedHwFrameCount > 0 && PhysicalAllocator.BitmapWordCount > 0)
             {
@@ -465,20 +513,138 @@ namespace Basalt.Kernel.Io
             return allOk;
         }
 
-        /// <summary>Records one permanent 4 KB physical frame owned by boot IOMMU Root, Context, IRTA, or QI hardware tables.</summary>
+        /// <summary>Records one permanent 4 KB physical frame owned by boot IOMMU hardware tables in a dynamically chained 4 KB frame-list page sequence.</summary>
         /// <param name="framePhys">4 KB-aligned physical frame address allocated from <see cref="PhysicalAllocator"/>.</param>
-        internal static void RegisterPermanentHardwareFrame(ulong framePhys)
+        /// <returns>True when the frame was recorded cleanly, or false on invalid input or out-of-memory allocating a chain page.</returns>
+        internal static bool RegisterPermanentHardwareFrame(ulong framePhys)
         {
-            if (framePhys == 0 || _permanentFramesPhys == 0UL || PermanentHwFrameCount >= (uint)MaxPermanentHwFrames)
+            if (framePhys == 0UL || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0UL)
             {
-                return;
+                return false;
             }
-            ulong* frames = (ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys);
-            frames[PermanentHwFrameCount++] = framePhys;
+            if (_permListTailPhys == 0UL || _permListTailCount >= PermFrameEntriesPerPage)
+            {
+                ulong newPagePhys = PhysicalAllocator.AllocZeroFrame4K();
+                if (newPagePhys == 0UL)
+                {
+                    return false;
+                }
+                if (_permListHeadPhys == 0UL)
+                {
+                    _permListHeadPhys = newPagePhys;
+                }
+                else
+                {
+                    ulong* oldTail = (ulong*)PhysicalAllocator.PhysToVirt(_permListTailPhys);
+                    oldTail[PermFrameEntriesPerPage] = newPagePhys;
+                }
+                _permListTailPhys = newPagePhys;
+                _permListTailCount = 0u;
+                AllocatedFrameCount++;
+            }
+            ulong* tail = (ulong*)PhysicalAllocator.PhysToVirt(_permListTailPhys);
+            tail[_permListTailCount++] = framePhys;
+            PermanentHwFrameCount++;
             AllocatedFrameCount++;
+            return true;
         }
 
-        /// <summary>Builds a permanent 1-to-1 VT-d or AMD-Vi SLPT hierarchy covering all firmware unity regions applicable to <paramref name="dev"/>.</summary>
+        /// <summary>Rolls back all permanent hardware frames and newly appended chain-list pages added after a saved checkpoint.</summary>
+        /// <param name="savedHeadPhys">Saved head chain page physical address prior to the failed operation.</param>
+        /// <param name="savedTailPhys">Saved tail chain page physical address prior to the failed operation.</param>
+        /// <param name="savedTailCount">Saved populated entry count inside <paramref name="savedTailPhys"/>.</param>
+        private static void RollbackPermanentHardwareFrames(ulong savedHeadPhys, ulong savedTailPhys, uint savedTailCount)
+        {
+            if (savedHeadPhys == 0UL)
+            {
+                ulong curPhys = _permListHeadPhys;
+                while (curPhys != 0UL)
+                {
+                    ulong* pg = (ulong*)PhysicalAllocator.PhysToVirt(curPhys);
+                    ulong nextPhys = pg[PermFrameEntriesPerPage];
+                    uint limit = curPhys == _permListTailPhys ? _permListTailCount : PermFrameEntriesPerPage;
+                    for (uint i = 0u; i < limit; i++)
+                    {
+                        if (pg[i] != 0UL)
+                        {
+                            PhysicalAllocator.FreeFrame4K(pg[i]);
+                            if (PermanentHwFrameCount > 0u)
+                            {
+                                PermanentHwFrameCount--;
+                            }
+                            if (AllocatedFrameCount > 0UL)
+                            {
+                                AllocatedFrameCount--;
+                            }
+                        }
+                    }
+                    PhysicalAllocator.FreeFrame4K(curPhys);
+                    if (AllocatedFrameCount > 0UL)
+                    {
+                        AllocatedFrameCount--;
+                    }
+                    curPhys = nextPhys;
+                }
+                _permListHeadPhys = 0UL;
+                _permListTailPhys = 0UL;
+                _permListTailCount = 0u;
+                return;
+            }
+
+            ulong* savedTail = (ulong*)PhysicalAllocator.PhysToVirt(savedTailPhys);
+            uint savedLimit = _permListTailPhys == savedTailPhys ? _permListTailCount : PermFrameEntriesPerPage;
+            for (uint i = savedTailCount; i < savedLimit; i++)
+            {
+                if (savedTail[i] != 0UL)
+                {
+                    PhysicalAllocator.FreeFrame4K(savedTail[i]);
+                    savedTail[i] = 0UL;
+                    if (PermanentHwFrameCount > 0u)
+                    {
+                        PermanentHwFrameCount--;
+                    }
+                    if (AllocatedFrameCount > 0UL)
+                    {
+                        AllocatedFrameCount--;
+                    }
+                }
+            }
+
+            ulong extraPhys = savedTail[PermFrameEntriesPerPage];
+            savedTail[PermFrameEntriesPerPage] = 0UL;
+            while (extraPhys != 0UL)
+            {
+                ulong* pg = (ulong*)PhysicalAllocator.PhysToVirt(extraPhys);
+                ulong nextPhys = pg[PermFrameEntriesPerPage];
+                uint limit = extraPhys == _permListTailPhys ? _permListTailCount : PermFrameEntriesPerPage;
+                for (uint i = 0u; i < limit; i++)
+                {
+                    if (pg[i] != 0UL)
+                    {
+                        PhysicalAllocator.FreeFrame4K(pg[i]);
+                        if (PermanentHwFrameCount > 0u)
+                        {
+                            PermanentHwFrameCount--;
+                        }
+                        if (AllocatedFrameCount > 0UL)
+                        {
+                            AllocatedFrameCount--;
+                        }
+                    }
+                }
+                PhysicalAllocator.FreeFrame4K(extraPhys);
+                if (AllocatedFrameCount > 0UL)
+                {
+                    AllocatedFrameCount--;
+                }
+                extraPhys = nextPhys;
+            }
+
+            _permListTailPhys = savedTailPhys;
+            _permListTailCount = savedTailCount;
+        }
+
+        /// <summary>Builds a permanent 1-to-1 VT-d or AMD-Vi SLPT hierarchy covering all firmware unity regions applicable to <paramref name="dev"/>, rolling back all allocated frames on failure.</summary>
         /// <param name="dev">Discovered device descriptor with <see cref="DeviceDescriptor.HasRmrr"/> set.</param>
         /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
         /// <param name="slptLevels">Number of SLPT page-table levels (3, 4, or 5).</param>
@@ -497,17 +663,35 @@ namespace Basalt.Kernel.Io
                 outRootPhys = dev->RmrrSlptRootPhys;
                 return true;
             }
-            if (PermanentHwFrameCount >= MaxPermanentHwFrames)
+
+            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
             {
-                return false;
+                DmarRmrrRegion* region = AcpiIommu.GetRmrrRegion(r);
+                if (!AcpiIommu.DoesRmrrApplyToBdf(region, dev->Segment, dev->Bdf))
+                {
+                    continue;
+                }
+                if (region->LimitPhys < region->BasePhys)
+                {
+                    return false;
+                }
             }
+
+            ulong savedHeadPhys = _permListHeadPhys;
+            ulong savedTailPhys = _permListTailPhys;
+            uint savedTailCount = _permListTailCount;
 
             ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
             if (rootPhys == 0UL)
             {
                 return false;
             }
-            RegisterPermanentHardwareFrame(rootPhys);
+            if (!RegisterPermanentHardwareFrame(rootPhys))
+            {
+                PhysicalAllocator.FreeFrame4K(rootPhys);
+                RollbackPermanentHardwareFrames(savedHeadPhys, savedTailPhys, savedTailCount);
+                return false;
+            }
 
             int levels = slptLevels == 3 ? 3 : (slptLevels == 5 ? 5 : 4);
             for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
@@ -519,20 +703,13 @@ namespace Basalt.Kernel.Io
                 }
                 ulong startPage = region->BasePhys & ~0xFFFUL;
                 ulong endPage = region->LimitPhys & ~0xFFFUL;
-                if (endPage < startPage)
-                {
-                    continue;
-                }
                 ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
-                if (pageCount > MaxRmrrPagesPerRegion)
-                {
-                    return false;
-                }
                 for (ulong p = 0; p < pageCount; p++)
                 {
                     ulong phys = startPage + (p << 12);
                     if (!MapPermanentRmrrPage4K(rootPhys, backendKind, levels, coherent, phys))
                     {
+                        RollbackPermanentHardwareFrames(savedHeadPhys, savedTailPhys, savedTailCount);
                         return false;
                     }
                 }
@@ -564,16 +741,16 @@ namespace Basalt.Kernel.Io
                     : (backendKind == IommuBackendKind.ArmSmmuV3 ? ((entry & 3UL) == 3UL) : ((entry & 3UL) != 0UL));
                 if (!present)
                 {
-                    if (PermanentHwFrameCount >= MaxPermanentHwFrames)
-                    {
-                        return false;
-                    }
                     ulong childPhys = PhysicalAllocator.AllocZeroFrame4K();
                     if (childPhys == 0UL)
                     {
                         return false;
                     }
-                    RegisterPermanentHardwareFrame(childPhys);
+                    if (!RegisterPermanentHardwareFrame(childPhys))
+                    {
+                        PhysicalAllocator.FreeFrame4K(childPhys);
+                        return false;
+                    }
                     int nextLevel = level - 1;
                     ulong dirBits = backendKind == IommuBackendKind.AmdVi
                         ? (1UL | ((ulong)(nextLevel & 7) << 9) | (1UL << 61) | (1UL << 62))
@@ -651,10 +828,6 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
                 ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
-                if (pageCount > MaxRmrrPagesPerRegion)
-                {
-                    return false;
-                }
                 for (ulong p = 0; p < pageCount; p++)
                 {
                     ulong phys = startPage + (p << 12);
@@ -957,9 +1130,9 @@ namespace Basalt.Kernel.Io
                 ulong pdEntry = pdTable[pdIdx];
                 if (IsSlpt2MLeaf(pdEntry))
                 {
-                    touched2MLeaf = true;
                     if ((curIova & (PageTables.Page2M - 1UL)) == 0UL && (pageCount - p) >= 512u)
                     {
+                        touched2MLeaf = true;
                         pdTable[pdIdx] = 0UL;
                         KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
                         anyCleared = true;
@@ -968,14 +1141,9 @@ namespace Basalt.Kernel.Io
                     }
                     if (!SplitSlpt2MTo4K(rootPhys, curIova, slptFrameCount, quotaGroupId))
                     {
-                        pdTable[pdIdx] = 0UL;
-                        KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
-                        anyCleared = true;
-                        uint pagesLeftIn2M = 512u - (uint)((curIova >> 12) & 0x1FFUL);
-                        uint skip = (pageCount - p) < pagesLeftIn2M ? (pageCount - p) : pagesLeftIn2M;
-                        p += skip;
-                        continue;
+                        return anyCleared;
                     }
+                    touched2MLeaf = true;
                 }
 
                 if (UnmapSlpt4K(rootPhys, curIova))
@@ -1426,24 +1594,18 @@ namespace Basalt.Kernel.Io
             int usedWords,
             ref ulong violations)
         {
-            if (phys == 0 || (phys & (PhysicalAllocator.Page4K - 1UL)) != 0)
+            if (!PhysicalAllocator.TryPhysToCompactBit(phys, out ulong bitIdx))
             {
                 violations++;
                 return;
             }
-            ulong frame = phys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
-            {
-                violations++;
-                return;
-            }
-            int wordIdx = (int)(frame >> 6);
+            int wordIdx = (int)(bitIdx >> 6);
             if (wordIdx >= usedWords)
             {
                 violations++;
                 return;
             }
-            ulong bit = 1UL << (int)(frame & 63UL);
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
             if ((freeWords[wordIdx] & bit) != 0 || (seenWords[wordIdx] & bit) != 0)
             {
                 violations++;

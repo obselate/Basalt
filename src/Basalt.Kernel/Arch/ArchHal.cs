@@ -34,11 +34,18 @@ namespace Basalt.Kernel.Arch
         /// <summary>Gets the cumulative count of hardware IOMMU translation or interrupt-remapping faults observed.</summary>
         internal static ulong TotalIommuHardwareFaults => ArchHalBackend.TotalIommuHardwareFaults;
 
+        /// <summary>Gets whether hardware interrupt remapping is active on the current platform.</summary>
+        internal static bool IsInterruptRemapActive => ArchHalBackend.IsInterruptRemapActive;
+
         /// <summary>Gets whether the early serial telemetry UART is present and initialized.</summary>
         internal static bool SerialIsPresent => ArchHalBackend.SerialIsPresent;
 
         /// <summary>Initializes the early boot serial output port.</summary>
         internal static void InitializeEarlySerial() => ArchHalBackend.InitializeEarlySerial();
+
+        /// <summary>Discovers firmware ACPI serial console and power-control defaults early prior to boot-set checks.</summary>
+        /// <param name="systemTable">Validated UEFI System Table pointer.</param>
+        internal static void InitializeEarlyAcpiConsole(EfiSystemTable* systemTable) => ArchHalBackend.InitializeEarlyAcpiConsole(systemTable);
 
         /// <summary>Returns a pointer to the shared serial telemetry ticket spinlock.</summary>
         /// <returns>Pointer to the serial output <see cref="TicketSpinLock"/>.</returns>

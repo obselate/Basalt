@@ -328,7 +328,7 @@ namespace Basalt.Kernel.Io
         /// <summary>True when a valid checksum-verified ACPI MCFG table with at least one segment was parsed.</summary>
         internal static bool McfgFound;
 
-        /// <summary>Number of validated PCIe ECAM segment entries in <see cref="_mcfgSegments"/>.</summary>
+        /// <summary>Number of validated PCIe ECAM segment entries in <see cref="_mcfgPhys"/>.</summary>
         internal static uint McfgSegmentCount;
 
         /// <summary>True when a valid checksum-verified ACPI DMAR table was parsed.</summary>
@@ -343,13 +343,13 @@ namespace Basalt.Kernel.Io
         /// <summary>True when DMAR explicitly advertises platform Interrupt Remapping support.</summary>
         internal static bool DmarIntrRemapSupported;
 
-        /// <summary>Number of validated Intel VT-d DRHD units in <see cref="_drhdUnits"/>.</summary>
+        /// <summary>Number of validated Intel VT-d DRHD units in <see cref="_drhdPhys"/>.</summary>
         internal static uint DrhdCount;
 
         /// <summary>Number of RMRR structures observed inside DMAR for diagnostic telemetry.</summary>
         internal static uint DmarRmrrCount;
 
-        /// <summary>Number of validated RMRR regions retained in <see cref="_rmrrRegions"/>.</summary>
+        /// <summary>Number of validated RMRR regions retained in <see cref="_rmrrPhys"/>.</summary>
         internal static uint RmrrRegionCount;
 
         /// <summary>True when a valid checksum-verified ACPI IVRS table was parsed.</summary>
@@ -358,39 +358,161 @@ namespace Basalt.Kernel.Io
         /// <summary>Raw IVRS IVinfo field reporting physical and virtual address sizes and EFR support.</summary>
         internal static uint IvrsIvInfo;
 
-        /// <summary>Number of validated AMD-Vi IVHD units in <see cref="_ivhdUnits"/>.</summary>
+        /// <summary>Number of validated AMD-Vi IVHD units in <see cref="_ivhdPhys"/>.</summary>
         internal static uint IvhdCount;
 
         /// <summary>True when a valid checksum-verified ACPI IORT table was parsed.</summary>
         internal static bool IortFound;
 
-        /// <summary>Number of validated ARM SMMUv3 units in <see cref="_smmuV3Units"/>.</summary>
+        /// <summary>Number of validated ARM SMMUv3 units in <see cref="_smmuV3Phys"/>.</summary>
         internal static uint SmmuV3Count;
 
-        /// <summary>Number of validated IORT PCI Root Complex ID mappings in <see cref="_iortPciMappings"/>.</summary>
+        /// <summary>Number of validated IORT PCI Root Complex ID mappings in <see cref="_iortPciMappingsPhys"/>.</summary>
         internal static uint IortPciMappingCount;
 
-        /// <summary>Static storage for parsed MCFG segments.</summary>
-        private static McfgStorage _mcfgSegments;
+        /// <summary>True when MCFG parsing failed to grow dynamic segment storage and dropped entries.</summary>
+        internal static bool McfgOverflowed;
 
-        /// <summary>Static storage for parsed DMAR DRHD units.</summary>
-        private static DmarDrhdStorage _drhdUnits;
+        /// <summary>True when DMAR DRHD parsing failed to grow dynamic unit storage and dropped entries.</summary>
+        internal static bool DrhdOverflowed;
 
-        /// <summary>Static storage for parsed DMAR RMRR regions.</summary>
-        private static DmarRmrrStorage _rmrrRegions;
+        /// <summary>True when DMAR RMRR, IVRS IVMD, or synthetic RMRR insertion failed to grow dynamic region storage.</summary>
+        internal static bool RmrrOverflowed;
 
-        /// <summary>Static storage for parsed IVRS IVHD units.</summary>
-        private static IvrsIvhdStorage _ivhdUnits;
+        /// <summary>True when IVRS IVHD parsing failed to grow dynamic unit storage and dropped entries.</summary>
+        internal static bool IvhdOverflowed;
 
-        /// <summary>Static storage for parsed IORT SMMUv3 units.</summary>
-        private static IortSmmuV3Storage _smmuV3Units;
+        /// <summary>True when IORT SMMUv3 parsing failed to grow dynamic unit storage and dropped entries.</summary>
+        internal static bool SmmuV3Overflowed;
 
-        /// <summary>Static storage for parsed IORT PCI Root Complex ID mappings.</summary>
-        private static IortPciMappingStorage _iortPciMappings;
+        /// <summary>True when IORT PCI mapping parsing failed to grow dynamic mapping storage and dropped entries.</summary>
+        internal static bool IortPciMappingOverflowed;
+
+        /// <summary>Gets whether any ACPI IOMMU table overflowed dynamic arena allocation and must fail closed.</summary>
+        internal static bool AnyOverflowed =>
+            McfgOverflowed || DrhdOverflowed || RmrrOverflowed || IvhdOverflowed || SmmuV3Overflowed || IortPciMappingOverflowed;
+
+        /// <summary>PhysicalAllocator epoch for which dynamic ACPI IOMMU buffers were carved.</summary>
+        private static ulong _arenaEpoch;
+
+        /// <summary>Dynamic physical backing buffer for parsed MCFG segments.</summary>
+        private static ulong _mcfgPhys;
+
+        /// <summary>Allocated element capacity of <see cref="_mcfgPhys"/>.</summary>
+        private static uint _mcfgCap;
+
+        /// <summary>Dynamic physical backing buffer for parsed DMAR DRHD units.</summary>
+        private static ulong _drhdPhys;
+
+        /// <summary>Allocated element capacity of <see cref="_drhdPhys"/>.</summary>
+        private static uint _drhdCap;
+
+        /// <summary>Dynamic physical backing buffer for parsed DMAR RMRR and IVRS IVMD regions.</summary>
+        private static ulong _rmrrPhys;
+
+        /// <summary>Allocated element capacity of <see cref="_rmrrPhys"/>.</summary>
+        private static uint _rmrrCap;
+
+        /// <summary>Dynamic physical backing buffer for parsed IVRS IVHD units.</summary>
+        private static ulong _ivhdPhys;
+
+        /// <summary>Allocated element capacity of <see cref="_ivhdPhys"/>.</summary>
+        private static uint _ivhdCap;
+
+        /// <summary>Dynamic physical backing buffer for parsed IORT SMMUv3 units.</summary>
+        private static ulong _smmuV3Phys;
+
+        /// <summary>Allocated element capacity of <see cref="_smmuV3Phys"/>.</summary>
+        private static uint _smmuV3Cap;
+
+        /// <summary>Dynamic physical backing buffer for parsed IORT PCI Root Complex ID mappings.</summary>
+        private static ulong _iortPciMappingsPhys;
+
+        /// <summary>Allocated element capacity of <see cref="_iortPciMappingsPhys"/>.</summary>
+        private static uint _iortPciMappingsCap;
+
+        /// <summary>Discards cached dynamic buffer pointers whenever <see cref="Memory.PhysicalAllocator.InitEpoch"/> advances.</summary>
+        private static void SyncArenaEpoch()
+        {
+            ulong epoch = Memory.PhysicalAllocator.InitEpoch;
+            if (_arenaEpoch != epoch)
+            {
+                _arenaEpoch = epoch;
+                _mcfgPhys = 0UL;
+                _mcfgCap = 0u;
+                _drhdPhys = 0UL;
+                _drhdCap = 0u;
+                _rmrrPhys = 0UL;
+                _rmrrCap = 0u;
+                _ivhdPhys = 0UL;
+                _ivhdCap = 0u;
+                _smmuV3Phys = 0UL;
+                _smmuV3Cap = 0u;
+                _iortPciMappingsPhys = 0UL;
+                _iortPciMappingsCap = 0u;
+            }
+        }
+
+        /// <summary>Ensures a dynamic ACPI table buffer holds at least <paramref name="neededCount"/> elements, growing geometrically via <see cref="Memory.PhysicalAllocator.CarvePermanentArenaBytes"/>.</summary>
+        /// <param name="bufPhys">Dynamic physical buffer address updated on growth.</param>
+        /// <param name="bufCap">Current element capacity updated on growth.</param>
+        /// <param name="existingCount">Number of live elements to copy when growing.</param>
+        /// <param name="neededCount">Total elements required.</param>
+        /// <param name="elemSize">Byte size of one element struct.</param>
+        /// <param name="overflowFlag">Fail-closed overflow flag set when permanent arena carving fails.</param>
+        /// <returns>True when the buffer can hold <paramref name="neededCount"/> elements.</returns>
+        private static bool EnsureDynamicCapacity(
+            ref ulong bufPhys,
+            ref uint bufCap,
+            uint existingCount,
+            uint neededCount,
+            ulong elemSize,
+            ref bool overflowFlag)
+        {
+            SyncArenaEpoch();
+            if (neededCount == 0u)
+            {
+                return true;
+            }
+            if (bufPhys != 0UL && neededCount <= bufCap)
+            {
+                return true;
+            }
+            if (Memory.PhysicalAllocator.FreeBitmapPhys == 0UL)
+            {
+                overflowFlag = true;
+                return false;
+            }
+            ulong newCap = neededCount;
+            if (bufCap != 0u && ((ulong)bufCap * 2UL) > newCap)
+            {
+                newCap = (ulong)bufCap * 2UL;
+            }
+            ulong newPhys = Memory.PhysicalAllocator.CarvePermanentArenaBytes(newCap * elemSize);
+            if (newPhys == 0UL)
+            {
+                overflowFlag = true;
+                return false;
+            }
+            if (existingCount > 0u && bufPhys != 0UL)
+            {
+                byte* src = (byte*)Memory.PhysicalAllocator.PhysToVirt(bufPhys);
+                byte* dst = (byte*)Memory.PhysicalAllocator.PhysToVirt(newPhys);
+                ulong copyBytes = (ulong)existingCount * elemSize;
+                for (ulong i = 0UL; i < copyBytes; i++)
+                {
+                    dst[i] = src[i];
+                }
+            }
+            bufPhys = newPhys;
+            bufCap = (uint)newCap;
+            return true;
+        }
 
         /// <summary>Resets all parsed ACPI MCFG, DMAR, IVRS, and IORT state to empty defaults.</summary>
         internal static void Reset()
         {
+            SyncArenaEpoch();
             McfgFound = false;
             McfgSegmentCount = 0;
             DmarFound = false;
@@ -406,82 +528,48 @@ namespace Basalt.Kernel.Io
             IortFound = false;
             SmmuV3Count = 0;
             IortPciMappingCount = 0;
-
-            fixed (McfgStorage* m = &_mcfgSegments)
-            {
-                for (int i = 0; i < sizeof(McfgStorage); i++)
-                {
-                    m->Bytes[i] = 0;
-                }
-            }
-            fixed (DmarDrhdStorage* d = &_drhdUnits)
-            {
-                for (int i = 0; i < sizeof(DmarDrhdStorage); i++)
-                {
-                    d->Bytes[i] = 0;
-                }
-            }
-            fixed (DmarRmrrStorage* r = &_rmrrRegions)
-            {
-                for (int i = 0; i < sizeof(DmarRmrrStorage); i++)
-                {
-                    r->Bytes[i] = 0;
-                }
-            }
-            fixed (IvrsIvhdStorage* v = &_ivhdUnits)
-            {
-                for (int i = 0; i < sizeof(IvrsIvhdStorage); i++)
-                {
-                    v->Bytes[i] = 0;
-                }
-            }
-            fixed (IortSmmuV3Storage* s = &_smmuV3Units)
-            {
-                for (int i = 0; i < sizeof(IortSmmuV3Storage); i++)
-                {
-                    s->Bytes[i] = 0;
-                }
-            }
-            fixed (IortPciMappingStorage* p = &_iortPciMappings)
-            {
-                for (int i = 0; i < sizeof(IortPciMappingStorage); i++)
-                {
-                    p->Bytes[i] = 0;
-                }
-            }
+            McfgOverflowed = false;
+            DrhdOverflowed = false;
+            RmrrOverflowed = false;
+            IvhdOverflowed = false;
+            SmmuV3Overflowed = false;
+            IortPciMappingOverflowed = false;
         }
 
         /// <summary>Returns a pointer to the parsed MCFG segment entry at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based segment index below <see cref="McfgSegmentCount"/>.</param>
-        /// <returns>Pointer to the <see cref="McfgSegmentEntry"/> record.</returns>
+        /// <returns>Pointer to the <see cref="McfgSegmentEntry"/> record, or null if unavailable.</returns>
         internal static McfgSegmentEntry* GetMcfgSegment(uint index)
         {
-            fixed (McfgStorage* m = &_mcfgSegments)
+            if (_mcfgPhys == 0UL || index >= _mcfgCap)
             {
-                return ((McfgSegmentEntry*)m->Bytes) + index;
+                return null;
             }
+            return ((McfgSegmentEntry*)Memory.PhysicalAllocator.PhysToVirt(_mcfgPhys)) + index;
         }
 
         /// <summary>Returns a pointer to the parsed DMAR DRHD unit at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based unit index below <see cref="DrhdCount"/>.</param>
-        /// <returns>Pointer to the <see cref="DmarDrhdUnit"/> record.</returns>
+        /// <returns>Pointer to the <see cref="DmarDrhdUnit"/> record, or null if unavailable.</returns>
         internal static DmarDrhdUnit* GetDrhdUnit(uint index)
         {
-            fixed (DmarDrhdStorage* d = &_drhdUnits)
+            if (_drhdPhys == 0UL || index >= _drhdCap)
             {
-                return ((DmarDrhdUnit*)d->Bytes) + index;
+                return null;
             }
+            return ((DmarDrhdUnit*)Memory.PhysicalAllocator.PhysToVirt(_drhdPhys)) + index;
         }
 
         /// <summary>Returns a pointer to the parsed DMAR RMRR region at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based region index below <see cref="RmrrRegionCount"/>.</param>
-        /// <returns>Pointer to the <see cref="DmarRmrrRegion"/> record.</returns>
+        /// <returns>Pointer to the <see cref="DmarRmrrRegion"/> record, or null if unavailable.</returns>
         internal static DmarRmrrRegion* GetRmrrRegion(uint index)
         {
-            fixed (DmarRmrrStorage* r = &_rmrrRegions)
+            if (_rmrrPhys == 0UL || index >= _rmrrCap)
             {
-                return ((DmarRmrrRegion*)r->Bytes) + index;
+                return null;
             }
+            return ((DmarRmrrRegion*)Memory.PhysicalAllocator.PhysToVirt(_rmrrPhys)) + index;
         }
 
         /// <summary>Checks whether <paramref name="region"/> governs PCI endpoint <paramref name="bdf"/> on <paramref name="segment"/>.</summary>
@@ -565,35 +653,38 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Returns a pointer to the parsed IVRS IVHD unit at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based unit index below <see cref="IvhdCount"/>.</param>
-        /// <returns>Pointer to the <see cref="IvrsIvhdUnit"/> record.</returns>
+        /// <returns>Pointer to the <see cref="IvrsIvhdUnit"/> record, or null if unavailable.</returns>
         internal static IvrsIvhdUnit* GetIvhdUnit(uint index)
         {
-            fixed (IvrsIvhdStorage* v = &_ivhdUnits)
+            if (_ivhdPhys == 0UL || index >= _ivhdCap)
             {
-                return ((IvrsIvhdUnit*)v->Bytes) + index;
+                return null;
             }
+            return ((IvrsIvhdUnit*)Memory.PhysicalAllocator.PhysToVirt(_ivhdPhys)) + index;
         }
 
         /// <summary>Returns a pointer to the parsed IORT SMMUv3 unit at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based unit index below <see cref="SmmuV3Count"/>.</param>
-        /// <returns>Pointer to the <see cref="IortSmmuV3Unit"/> record.</returns>
+        /// <returns>Pointer to the <see cref="IortSmmuV3Unit"/> record, or null if unavailable.</returns>
         internal static IortSmmuV3Unit* GetSmmuV3Unit(uint index)
         {
-            fixed (IortSmmuV3Storage* s = &_smmuV3Units)
+            if (_smmuV3Phys == 0UL || index >= _smmuV3Cap)
             {
-                return ((IortSmmuV3Unit*)s->Bytes) + index;
+                return null;
             }
+            return ((IortSmmuV3Unit*)Memory.PhysicalAllocator.PhysToVirt(_smmuV3Phys)) + index;
         }
 
         /// <summary>Returns a pointer to the parsed IORT PCI Root Complex mapping at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based mapping index below <see cref="IortPciMappingCount"/>.</param>
-        /// <returns>Pointer to the <see cref="IortPciMapping"/> record.</returns>
+        /// <returns>Pointer to the <see cref="IortPciMapping"/> record, or null if unavailable.</returns>
         internal static IortPciMapping* GetIortPciMapping(uint index)
         {
-            fixed (IortPciMappingStorage* p = &_iortPciMappings)
+            if (_iortPciMappingsPhys == 0UL || index >= _iortPciMappingsCap)
             {
-                return ((IortPciMapping*)p->Bytes) + index;
+                return null;
             }
+            return ((IortPciMapping*)Memory.PhysicalAllocator.PhysToVirt(_iortPciMappingsPhys)) + index;
         }
 
         /// <summary>Matches a PCI segment and BDF through ACPI IORT to its owning ARM SMMUv3 unit, StreamID, and downstream ITS DeviceID.</summary>
@@ -697,10 +788,14 @@ namespace Basalt.Kernel.Io
         /// <param name="bdf">16-bit PCI Bus/Device/Function identifier governed by the region.</param>
         /// <param name="basePhys">Inclusive physical base address.</param>
         /// <param name="limitPhys">Inclusive physical limit address.</param>
-        /// <returns>True when the region was recorded in <see cref="_rmrrRegions"/>.</returns>
+        /// <returns>True when the region was recorded dynamically.</returns>
         internal static bool TryRegisterSyntheticRmrr(ushort segment, ushort bdf, ulong basePhys, ulong limitPhys)
         {
-            if (basePhys > limitPhys || RmrrRegionCount >= MaxRmrrRegions)
+            if (basePhys > limitPhys)
+            {
+                return false;
+            }
+            if (!EnsureDynamicCapacity(ref _rmrrPhys, ref _rmrrCap, RmrrRegionCount, RmrrRegionCount + 1u, (ulong)sizeof(DmarRmrrRegion), ref RmrrOverflowed))
             {
                 return false;
             }
@@ -936,7 +1031,7 @@ namespace Basalt.Kernel.Io
             return false;
         }
 
-        /// <summary>Parses a validated ACPI MCFG table body into <see cref="_mcfgSegments"/>.</summary>
+        /// <summary>Parses a validated ACPI MCFG table body into dynamic segment storage using two-pass count-then-carve allocation.</summary>
         /// <param name="table">Pointer to the MCFG header.</param>
         /// <param name="length">Total MCFG table byte length.</param>
         internal static void ParseMcfgTable(byte* table, uint length)
@@ -946,8 +1041,27 @@ namespace Basalt.Kernel.Io
                 return;
             }
 
+            uint validCount = 0u;
             uint offset = 44u;
-            while (offset + 16u <= length && McfgSegmentCount < MaxMcfgSegments)
+            while (offset + 16u <= length)
+            {
+                ulong basePhys = *(ulong*)(table + offset + 0u);
+                byte startBus = table[offset + 10u];
+                byte endBus = table[offset + 11u];
+                if (basePhys != 0 && (basePhys & 0xFFFUL) == 0 && startBus <= endBus)
+                {
+                    validCount++;
+                }
+                offset += 16u;
+            }
+
+            if (!EnsureDynamicCapacity(ref _mcfgPhys, ref _mcfgCap, McfgSegmentCount, McfgSegmentCount + validCount, (ulong)sizeof(McfgSegmentEntry), ref McfgOverflowed))
+            {
+                return;
+            }
+
+            offset = 44u;
+            while (offset + 16u <= length)
             {
                 ulong basePhys = *(ulong*)(table + offset + 0u);
                 ushort segment = *(ushort*)(table + offset + 8u);
@@ -969,7 +1083,7 @@ namespace Basalt.Kernel.Io
             McfgFound = McfgSegmentCount > 0;
         }
 
-        /// <summary>Parses a validated ACPI DMAR table body into <see cref="_drhdUnits"/>.</summary>
+        /// <summary>Parses a validated ACPI DMAR table body into dynamic DRHD and RMRR storage using two-pass count-then-carve allocation.</summary>
         /// <param name="table">Pointer to the DMAR header.</param>
         /// <param name="length">Total DMAR table byte length.</param>
         internal static void ParseDmarTable(byte* table, uint length)
@@ -983,6 +1097,8 @@ namespace Basalt.Kernel.Io
             DmarFlags = table[37];
             DmarIntrRemapSupported = (DmarFlags & DmarFlagIntrRemap) != 0;
 
+            uint validDrhd = 0u;
+            uint validRmrr = 0u;
             uint offset = 48u;
             while (offset + 4u <= length)
             {
@@ -992,8 +1108,40 @@ namespace Basalt.Kernel.Io
                 {
                     break;
                 }
+                if (structType == 0u && structLen >= 16u)
+                {
+                    ulong regBase = *(ulong*)(table + offset + 8u);
+                    if (regBase != 0 && (regBase & 0xFFFUL) == 0)
+                    {
+                        validDrhd++;
+                    }
+                }
+                else if (structType == 1u && structLen >= 24u)
+                {
+                    ulong rawBase = *(ulong*)(table + offset + 8u);
+                    ulong rawLimit = *(ulong*)(table + offset + 16u);
+                    if (rawBase <= rawLimit)
+                    {
+                        validRmrr++;
+                    }
+                }
+                offset += structLen;
+            }
 
-                if (structType == 0u && structLen >= 16u && DrhdCount < MaxDrhdUnits)
+            bool drhdReady = EnsureDynamicCapacity(ref _drhdPhys, ref _drhdCap, DrhdCount, DrhdCount + validDrhd, (ulong)sizeof(DmarDrhdUnit), ref DrhdOverflowed);
+            bool rmrrReady = EnsureDynamicCapacity(ref _rmrrPhys, ref _rmrrCap, RmrrRegionCount, RmrrRegionCount + validRmrr, (ulong)sizeof(DmarRmrrRegion), ref RmrrOverflowed);
+
+            offset = 48u;
+            while (offset + 4u <= length)
+            {
+                ushort structType = *(ushort*)(table + offset + 0u);
+                ushort structLen = *(ushort*)(table + offset + 2u);
+                if (structLen < 4u || offset + structLen > length)
+                {
+                    break;
+                }
+
+                if (structType == 0u && structLen >= 16u && drhdReady)
                 {
                     byte flags = table[offset + 4u];
                     byte sizeEnc = table[offset + 5u];
@@ -1040,7 +1188,7 @@ namespace Basalt.Kernel.Io
                 else if (structType == 1u)
                 {
                     DmarRmrrCount++;
-                    if (structLen >= 24u && RmrrRegionCount < MaxRmrrRegions)
+                    if (structLen >= 24u && rmrrReady)
                     {
                         ushort seg = *(ushort*)(table + offset + 6u);
                         ulong rawBase = *(ulong*)(table + offset + 8u);
@@ -1175,7 +1323,7 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Parses a validated ACPI IVRS table body into <see cref="_ivhdUnits"/>.</summary>
+        /// <summary>Parses a validated ACPI IVRS table body into dynamic IVHD and IVMD storage using two-pass count-then-carve allocation, allowing upgrades regardless of unit count.</summary>
         /// <param name="table">Pointer to the IVRS header.</param>
         /// <param name="length">Total IVRS table byte length.</param>
         internal static void ParseIvrsTable(byte* table, uint length)
@@ -1187,6 +1335,8 @@ namespace Basalt.Kernel.Io
 
             IvrsIvInfo = *(uint*)(table + 36u);
 
+            uint validIvhd = 0u;
+            uint validIvmd = 0u;
             uint offset = 48u;
             while (offset + 4u <= length)
             {
@@ -1197,8 +1347,43 @@ namespace Basalt.Kernel.Io
                 {
                     break;
                 }
+                if ((blockType == 0x10u || blockType == 0x11u || blockType == 0x40u) && blockLen >= 24u)
+                {
+                    ulong iommuBase = *(ulong*)(table + offset + 8u);
+                    if (iommuBase != 0 && (iommuBase & 0xFFFUL) == 0)
+                    {
+                        validIvhd++;
+                    }
+                }
+                else if ((blockType == 0x20u || blockType == 0x21u || blockType == 0x22u) && blockLen >= 32u && (flags & 0x01u) != 0u)
+                {
+                    ushort devId = *(ushort*)(table + offset + 4u);
+                    ushort auxData = *(ushort*)(table + offset + 6u);
+                    ulong startPhys = *(ulong*)(table + offset + 16u);
+                    ulong byteLen = *(ulong*)(table + offset + 24u);
+                    if (byteLen != 0UL && startPhys <= (0xFFFF_FFFF_FFFF_FFFFUL - (byteLen - 1UL)) && (blockType != 0x22u || auxData >= devId))
+                    {
+                        validIvmd++;
+                    }
+                }
+                offset += blockLen;
+            }
 
-                if ((blockType == 0x10u || blockType == 0x11u || blockType == 0x40u) && blockLen >= 24u && IvhdCount < MaxIvhdUnits)
+            bool ivhdReady = EnsureDynamicCapacity(ref _ivhdPhys, ref _ivhdCap, IvhdCount, IvhdCount + validIvhd, (ulong)sizeof(IvrsIvhdUnit), ref IvhdOverflowed);
+            bool rmrrReady = EnsureDynamicCapacity(ref _rmrrPhys, ref _rmrrCap, RmrrRegionCount, RmrrRegionCount + validIvmd, (ulong)sizeof(DmarRmrrRegion), ref RmrrOverflowed);
+
+            offset = 48u;
+            while (offset + 4u <= length)
+            {
+                byte blockType = table[offset + 0u];
+                byte flags = table[offset + 1u];
+                ushort blockLen = *(ushort*)(table + offset + 2u);
+                if (blockLen < 4u || offset + blockLen > length)
+                {
+                    break;
+                }
+
+                if ((blockType == 0x10u || blockType == 0x11u || blockType == 0x40u) && blockLen >= 24u && ivhdReady)
                 {
                     ushort devId = *(ushort*)(table + offset + 4u);
                     ushort capOff = *(ushort*)(table + offset + 6u);
@@ -1233,11 +1418,6 @@ namespace Basalt.Kernel.Io
                         }
                         if (unit == null)
                         {
-                            if (IvhdCount >= MaxIvhdUnits)
-                            {
-                                offset += blockLen;
-                                continue;
-                            }
                             unit = GetIvhdUnit(IvhdCount++);
                         }
                         *unit = default;
@@ -1329,7 +1509,7 @@ namespace Basalt.Kernel.Io
                 else if ((blockType == 0x20u || blockType == 0x21u || blockType == 0x22u) &&
                     blockLen >= 32u &&
                     (flags & 0x01u) != 0u &&
-                    RmrrRegionCount < MaxRmrrRegions)
+                    rmrrReady)
                 {
                     ushort devId = *(ushort*)(table + offset + 4u);
                     ushort auxData = *(ushort*)(table + offset + 6u);
@@ -1371,7 +1551,56 @@ namespace Basalt.Kernel.Io
             IvrsFound = IvhdCount > 0;
         }
 
-        /// <summary>Parses a validated ACPI IORT table body into SMMUv3 units and PCI Root Complex ID mappings.</summary>
+        /// <summary>Validates that <paramref name="targetOffset"/> identifies an IORT ITS Group node inside <paramref name="table"/> and returns its primary ITS ID without any fixed cap.</summary>
+        /// <param name="table">Pointer to the validated IORT table.</param>
+        /// <param name="length">Total IORT table byte length.</param>
+        /// <param name="firstNodeOff">Byte offset of the first IORT node.</param>
+        /// <param name="nodeCount">Declared IORT node count.</param>
+        /// <param name="targetOffset">Referenced byte offset of the target ITS Group node.</param>
+        /// <param name="primaryItsId">Receives the first ITS identifier inside the target group.</param>
+        /// <returns>True when <paramref name="targetOffset"/> points to a valid non-empty ITS Group node.</returns>
+        private static bool TryResolveIortItsGroupByOffset(
+            byte* table,
+            uint length,
+            uint firstNodeOff,
+            uint nodeCount,
+            uint targetOffset,
+            out uint primaryItsId)
+        {
+            primaryItsId = 0xFFFF_FFFFu;
+            if (targetOffset < firstNodeOff || targetOffset + 24u > length)
+            {
+                return false;
+            }
+            uint cursor = firstNodeOff;
+            for (uint n = 0u; n < nodeCount && cursor + 16u <= length; n++)
+            {
+                byte nodeType = table[cursor + 0u];
+                ushort nodeLen = *(ushort*)(table + cursor + 1u);
+                if (nodeLen < 16u || cursor + nodeLen > length)
+                {
+                    break;
+                }
+                if (cursor == targetOffset)
+                {
+                    if (nodeType != 0u || nodeLen < 24u)
+                    {
+                        return false;
+                    }
+                    uint itsCount = *(uint*)(table + cursor + 16u);
+                    if (itsCount == 0u)
+                    {
+                        return false;
+                    }
+                    primaryItsId = *(uint*)(table + cursor + 20u);
+                    return true;
+                }
+                cursor += nodeLen;
+            }
+            return false;
+        }
+
+        /// <summary>Parses a validated ACPI IORT table body into dynamic SMMUv3 units and PCI Root Complex ID mappings, resolving ITS targets directly by validated node offset.</summary>
         /// <param name="table">Pointer to the IORT header.</param>
         /// <param name="length">Total IORT table byte length.</param>
         internal static void ParseIortTable(byte* table, uint length)
@@ -1388,10 +1617,8 @@ namespace Basalt.Kernel.Io
                 return;
             }
 
-            uint* itsNodeOffsets = stackalloc uint[16];
-            uint* itsPrimaryIds = stackalloc uint[16];
-            uint itsGroupCount = 0u;
-
+            uint validSmmu = 0u;
+            uint validPciMaps = 0u;
             uint cursor = firstNodeOff;
             for (uint n = 0; n < nodeCount && cursor + 16u <= length; n++)
             {
@@ -1401,18 +1628,45 @@ namespace Basalt.Kernel.Io
                 {
                     break;
                 }
-
-                if (nodeType == 0u && nodeLen >= 24u && itsGroupCount < 16u)
+                if (nodeType == 4u && nodeLen >= 60u)
                 {
-                    uint itsCount = *(uint*)(table + cursor + 16u);
-                    if (itsCount > 0u && cursor + 24u <= cursor + nodeLen)
+                    ulong basePhys = *(ulong*)(table + cursor + 16u);
+                    if (basePhys != 0UL && (basePhys & 0xFFFUL) == 0UL)
                     {
-                        itsNodeOffsets[itsGroupCount] = cursor;
-                        itsPrimaryIds[itsGroupCount] = *(uint*)(table + cursor + 20u);
-                        itsGroupCount++;
+                        validSmmu++;
                     }
                 }
-                else if (nodeType == 4u && nodeLen >= 60u && SmmuV3Count < MaxSmmuV3Units)
+                else if (nodeType == 2u && nodeLen >= 32u)
+                {
+                    uint mapCount = *(uint*)(table + cursor + 8u);
+                    uint mapOff = *(uint*)(table + cursor + 12u);
+                    for (uint m = 0; m < mapCount; m++)
+                    {
+                        uint entryOff = cursor + mapOff + (m * 20u);
+                        if (entryOff + 20u > cursor + nodeLen || entryOff + 20u > length)
+                        {
+                            break;
+                        }
+                        validPciMaps++;
+                    }
+                }
+                cursor += nodeLen;
+            }
+
+            bool smmuReady = EnsureDynamicCapacity(ref _smmuV3Phys, ref _smmuV3Cap, SmmuV3Count, SmmuV3Count + validSmmu, (ulong)sizeof(IortSmmuV3Unit), ref SmmuV3Overflowed);
+            bool mapReady = EnsureDynamicCapacity(ref _iortPciMappingsPhys, ref _iortPciMappingsCap, IortPciMappingCount, IortPciMappingCount + validPciMaps, (ulong)sizeof(IortPciMapping), ref IortPciMappingOverflowed);
+
+            cursor = firstNodeOff;
+            for (uint n = 0; n < nodeCount && cursor + 16u <= length; n++)
+            {
+                byte nodeType = table[cursor + 0u];
+                ushort nodeLen = *(ushort*)(table + cursor + 1u);
+                if (nodeLen < 16u || cursor + nodeLen > length)
+                {
+                    break;
+                }
+
+                if (nodeType == 4u && nodeLen >= 60u && smmuReady)
                 {
                     ulong basePhys = *(ulong*)(table + cursor + 16u);
                     if (basePhys != 0UL && (basePhys & 0xFFFUL) == 0UL)
@@ -1449,20 +1703,16 @@ namespace Basalt.Kernel.Io
                     }
                     uint outRef = *(uint*)(table + entryOff + 12u);
                     uint mapFlags = *(uint*)(table + entryOff + 16u);
-                    for (uint g = 0; g < itsGroupCount; g++)
+                    if (TryResolveIortItsGroupByOffset(table, length, firstNodeOff, nodeCount, outRef, out uint itsId))
                     {
-                        if (itsNodeOffsets[g] == outRef)
+                        bool isRange = (mapFlags & IortMapFlagSingle) == 0u;
+                        if (unit->TargetItsId == 0xFFFF_FFFFu || (isRange && (unit->ItsMappingFlags & IortMapFlagSingle) != 0u))
                         {
-                            bool isRange = (mapFlags & IortMapFlagSingle) == 0u;
-                            if (unit->TargetItsId == 0xFFFF_FFFFu || (isRange && (unit->ItsMappingFlags & IortMapFlagSingle) != 0u))
-                            {
-                                unit->TargetItsId = itsPrimaryIds[g];
-                                unit->ItsInputBase = *(uint*)(table + entryOff + 0u);
-                                unit->ItsIdCount = *(uint*)(table + entryOff + 4u);
-                                unit->ItsOutputBase = *(uint*)(table + entryOff + 8u);
-                                unit->ItsMappingFlags = mapFlags;
-                            }
-                            break;
+                            unit->TargetItsId = itsId;
+                            unit->ItsInputBase = *(uint*)(table + entryOff + 0u);
+                            unit->ItsIdCount = *(uint*)(table + entryOff + 4u);
+                            unit->ItsOutputBase = *(uint*)(table + entryOff + 8u);
+                            unit->ItsMappingFlags = mapFlags;
                         }
                     }
                     if (unit->TargetItsId != 0xFFFF_FFFFu && (unit->ItsMappingFlags & IortMapFlagSingle) == 0u)
@@ -1482,12 +1732,12 @@ namespace Basalt.Kernel.Io
                     break;
                 }
 
-                if (nodeType == 2u && nodeLen >= 32u)
+                if (nodeType == 2u && nodeLen >= 32u && mapReady)
                 {
                     uint mapCount = *(uint*)(table + cursor + 8u);
                     uint mapOff = *(uint*)(table + cursor + 12u);
                     ushort pciSegment = (ushort)*(uint*)(table + cursor + 28u);
-                    for (uint m = 0; m < mapCount && IortPciMappingCount < MaxIortPciMappings; m++)
+                    for (uint m = 0; m < mapCount; m++)
                     {
                         uint entryOff = cursor + mapOff + (m * 20u);
                         if (entryOff + 20u > cursor + nodeLen || entryOff + 20u > length)
@@ -1507,22 +1757,20 @@ namespace Basalt.Kernel.Io
                         {
                             if (GetSmmuV3Unit(s)->NodeOffset == outRef)
                             {
+                                if (s >= 256u)
+                                {
+                                    IortPciMappingOverflowed = true;
+                                    break;
+                                }
                                 targetKind = 1;
                                 targetIndex = (byte)s;
                                 break;
                             }
                         }
-                        if (targetKind == 0)
+                        if (targetKind == 0 && TryResolveIortItsGroupByOffset(table, length, firstNodeOff, nodeCount, outRef, out uint itsId))
                         {
-                            for (uint g = 0; g < itsGroupCount; g++)
-                            {
-                                if (itsNodeOffsets[g] == outRef)
-                                {
-                                    targetKind = 2;
-                                    directIts = itsPrimaryIds[g];
-                                    break;
-                                }
-                            }
+                            targetKind = 2;
+                            directIts = itsId;
                         }
 
                         if (targetKind != 0)

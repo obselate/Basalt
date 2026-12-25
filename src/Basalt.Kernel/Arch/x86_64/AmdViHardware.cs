@@ -55,6 +55,12 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>AMD-Vi Control Register x2APIC Extended Interrupt Mode Enable bit (bit 50).</summary>
         private const ulong CtrlXtEn = 1UL << 50;
 
+        /// <summary>AMD-Vi Control Register Extended Interrupt Capability Enable bit (bit 51).</summary>
+        private const ulong CtrlIntCapXtEn = 1UL << 51;
+
+        /// <summary>AMD-Vi Extended Interrupt Capability Event Log Interrupt Control Register MMIO offset.</summary>
+        private const uint RegIntCapXtEvt = 0x0170u;
+
         /// <summary>AMD-Vi Extended Feature Register x2APIC Support bit (bit 2).</summary>
         private const ulong EfrXtSup = 1UL << 2;
 
@@ -117,7 +123,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.FlushTlbGlobal();
 
                 ulong efr = KernelPlatform.ReadMmioU64(mmio + RegExtFeatures);
-                bool useGaXt = LocalApic.UseX2Apic && (efr & EfrGaSup) != 0UL && (efr & EfrXtSup) != 0UL;
+                bool useXt = LocalApic.UseX2Apic && (efr & EfrXtSup) != 0UL;
+                bool useGaXt = useXt && (efr & EfrGaSup) != 0UL;
+                if (bspApic >= 0x100u && !useXt)
+                {
+                    return false;
+                }
 
                 ulong devTabPhys = PhysicalAllocator.AllocZeroFrame2M();
                 ulong dummyRootPhys = PhysicalAllocator.AllocZeroFrame4K();
@@ -131,12 +142,18 @@ namespace Basalt.Kernel.Arch.X86_64
 
                 for (uint p = 0; p < 512u; p++)
                 {
-                    IommuDomainStore.RegisterPermanentHardwareFrame(devTabPhys + ((ulong)p * PageTables.Page4K));
+                    if (!IommuDomainStore.RegisterPermanentHardwareFrame(devTabPhys + ((ulong)p * PageTables.Page4K)))
+                    {
+                        return false;
+                    }
                 }
-                IommuDomainStore.RegisterPermanentHardwareFrame(dummyRootPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(cmdBufPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(evtLogPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(waitStatPhys);
+                if (!IommuDomainStore.RegisterPermanentHardwareFrame(dummyRootPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(cmdBufPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(evtLogPhys) ||
+                    !IommuDomainStore.RegisterPermanentHardwareFrame(waitStatPhys))
+                {
+                    return false;
+                }
 
                 HardwareIommuUnitState* st = IommuHardware.GetUnitPtr(IommuHardware.ActiveUnitCount);
                 *st = default;
@@ -188,7 +205,11 @@ namespace Basalt.Kernel.Arch.X86_64
                         {
                             return false;
                         }
-                        IommuDomainStore.RegisterPermanentHardwareFrame(intTabPage);
+                        if (!IommuDomainStore.RegisterPermanentHardwareFrame(intTabPage))
+                        {
+                            PhysicalAllocator.FreeFrame4K(intTabPage);
+                            return false;
+                        }
                         dev->AmdIntTabPhys = intTabPage;
                     }
                     if (dev->HasRmrr != 0)
@@ -203,6 +224,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                 }
 
+                bool useIntCapXtEvt = bspApic >= 0x100u && useXt;
                 if (AcpiIommu.TryResolveEcamAddress(
                     ivhd->Segment,
                     (byte)(ivhd->DeviceId >> 8),
@@ -215,8 +237,19 @@ namespace Basalt.Kernel.Arch.X86_64
                     byte msiCap = PciConfig.FindCapability(iommuEcamPhys, PciConfig.CapIdMsi);
                     if (msiCap >= 0x40)
                     {
-                        uint msiAddrLow = 0xFEE0_0000u | ((bspApic & 0xFFu) << 12);
-                        PciConfig.ProgramMsiCapability(iommuEcamPhys, msiCap, msiAddrLow, 0u, LocalApic.VectorIommuFault, enable: true);
+                        if (useIntCapXtEvt)
+                        {
+                            PciConfig.ProgramMsiCapability(iommuEcamPhys, msiCap, 0u, 0u, 0, enable: false);
+                        }
+                        else
+                        {
+                            uint msiAddrLow = 0xFEE0_0000u | ((bspApic & 0xFFu) << 12);
+                            PciConfig.ProgramMsiCapability(iommuEcamPhys, msiCap, msiAddrLow, 0u, LocalApic.VectorIommuFault, enable: true);
+                        }
+                    }
+                    else if (!useIntCapXtEvt && bspApic >= 0x100u)
+                    {
+                        return false;
                     }
                 }
 
@@ -231,6 +264,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.WriteMmioU64(mmio + RegStatus, 0xFFFF_FFFF_FFFF_FFFFUL);
 
                 ulong ctrl = CtrlIommuEn | CtrlEventLogEn | CtrlEventIntEn | CtrlCmdBufEn;
+                if (useIntCapXtEvt)
+                {
+                    ulong evtIntCap = ((ulong)(bspApic & 0x00FF_FFFFu) << 2)
+                        | ((ulong)LocalApic.VectorIommuFault << 32)
+                        | ((ulong)(bspApic >> 24) << 56);
+                    KernelPlatform.WriteMmioU64(mmio + RegIntCapXtEvt, evtIntCap);
+                    ctrl |= CtrlXtEn | CtrlIntCapXtEn;
+                }
                 if (useGaXt)
                 {
                     ctrl |= CtrlGaEn | CtrlXtEn;
@@ -460,8 +501,8 @@ namespace Basalt.Kernel.Arch.X86_64
             if (unit->UseEim != 0)
             {
                 ulong* irteGa = (ulong*)(intTabVirt + ((ulong)devSlot * 16UL));
-                irteGa[1] = (ulong)cpuVector | ((ulong)(apicId >> 8) << 40);
-                irteGa[0] = 1UL | ((ulong)(apicId & 0xFFu) << 8);
+                irteGa[1] = (ulong)cpuVector | ((ulong)(apicId >> 24) << 56);
+                irteGa[0] = 1UL | ((ulong)(apicId & 0x00FF_FFFFu) << 8);
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)irteGa, unit->Coherent != 0);
             }
             else

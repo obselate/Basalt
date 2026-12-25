@@ -315,6 +315,14 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmAtomicFetchAddU32")]
         internal static extern uint AtomicFetchAddU32(uint* target, uint value);
 
+        /// <summary>Atomically adds <paramref name="value"/> to <paramref name="target"/> using LDXR/STLXR and returns the prior 64-bit value.</summary>
+        /// <param name="target">Pointer to the 64-bit target.</param>
+        /// <param name="value">Addend.</param>
+        /// <returns>Previous 64-bit value.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmAtomicFetchAddU64")]
+        internal static extern ulong AtomicFetchAddU64(ulong* target, ulong value);
+
         /// <summary>Atomically compares and exchanges a 32-bit value using LDAXR/STLXR.</summary>
         /// <param name="target">Pointer to the 32-bit target.</param>
         /// <param name="newValue">Replacement value.</param>

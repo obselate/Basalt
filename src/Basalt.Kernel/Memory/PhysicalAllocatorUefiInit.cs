@@ -30,11 +30,8 @@ namespace Basalt.Kernel.Memory
             ulong fbBase = GopConsole.FrameBufferBase;
             ulong fbEnd = (fbBase != 0UL && GopConsole.FrameBufferSize != 0UL) ? (fbBase + GopConsole.FrameBufferSize) : 0UL;
 
-            ulong maxRamPhys = imageEnd > (PhysicalAllocator.MinUsablePhys + PhysicalAllocator.Page2M)
-                ? imageEnd
-                : (PhysicalAllocator.MinUsablePhys + PhysicalAllocator.Page2M);
             ulong maxObservedPhys = 0x1_0000_0000UL;
-
+            ulong maxUsableEnd = 0UL;
             nuint descCount = memMapSize / descriptorSize;
             for (nuint i = 0; i < descCount; i++)
             {
@@ -54,27 +51,42 @@ namespace Basalt.Kernel.Memory
                 {
                     regionEnd = PhysicalAllocator.MaxSupportedPhysBytes;
                 }
-
                 if (desc->Type != 11u && desc->Type != 12u && regionEnd > maxObservedPhys)
                 {
                     maxObservedPhys = regionEnd;
                 }
-                if ((desc->Type == 1u || desc->Type == 2u || desc->Type == 3u || desc->Type == 4u || desc->Type == 7u) &&
-                    regionEnd > maxRamPhys)
+                if (TryGetUsableConventionalRange(memMapBuffer, i, descriptorSize, out _, out ulong usableEnd) && usableEnd > maxUsableEnd)
                 {
-                    maxRamPhys = regionEnd;
+                    maxUsableEnd = usableEnd;
                 }
             }
 
-            int wordCount = PhysicalAllocator.ComputeBitmapWordCount(maxRamPhys);
+            uint regionCount = CollectMergedRegions(memMapBuffer, descCount, descriptorSize, null, out ulong totalCompactFrames);
+            if (regionCount == 0u || totalCompactFrames == 0UL)
+            {
+                Telemetry.Begin("early_boot", "phys_alloc", "fail");
+                Telemetry.FieldDec("free", 0UL);
+                Telemetry.End();
+                ArchHal.SerialWriteLine("[FAIL] No usable conventional RAM regions found");
+                return false;
+            }
+
+            bool useDenseIdentity = maxUsableEnd <= (16UL << 30) &&
+                (maxUsableEnd >> 12) <= ((totalCompactFrames * 2UL) + 4096UL);
+            int wordCount = useDenseIdentity
+                ? PhysicalAllocator.ComputeBitmapWordCount(maxUsableEnd)
+                : PhysicalAllocator.ComputeCompactBitmapWordCount(totalCompactFrames);
             ulong bytesPerBitmap = (((ulong)(uint)wordCount * 8UL) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
-            ulong totalBitmapBytes = bytesPerBitmap * 3UL;
+            ulong regionsBytes = useDenseIdentity
+                ? 0UL
+                : ((((ulong)regionCount * (ulong)sizeof(PhysRamRegion)) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL));
+            ulong totalMetaBytes = (bytesPerBitmap * 4UL) + regionsBytes;
 
             ulong bmpBase = FindBitmapPlacement(
                 memMapBuffer,
                 descCount,
                 descriptorSize,
-                totalBitmapBytes,
+                totalMetaBytes,
                 imageBase,
                 imageEnd,
                 stackLow,
@@ -88,7 +100,7 @@ namespace Basalt.Kernel.Memory
                     memMapBuffer,
                     descCount,
                     descriptorSize,
-                    totalBitmapBytes,
+                    totalMetaBytes,
                     imageBase,
                     imageEnd,
                     stackLow,
@@ -106,38 +118,48 @@ namespace Basalt.Kernel.Memory
                 return false;
             }
 
+            ulong freePhys = bmpBase;
+            ulong seenPhys = freePhys + bytesPerBitmap;
+            ulong qPhys = seenPhys + bytesPerBitmap;
+            ulong allocPhys = qPhys + bytesPerBitmap;
+
             PhysicalAllocator.BindDynamicBitmaps(
-                bmpBase,
-                bmpBase + bytesPerBitmap,
-                bmpBase + (bytesPerBitmap * 2UL),
+                freePhys,
+                seenPhys,
+                qPhys,
+                allocPhys,
                 wordCount,
                 maxObservedPhys);
 
-            for (nuint i = 0; i < descCount; i++)
+            if (useDenseIdentity)
             {
-                EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
-                if (desc->Type != 7u || desc->NumberOfPages == 0UL)
+                for (nuint i = 0; i < descCount; i++)
                 {
-                    continue;
+                    if (TryGetUsableConventionalRange(memMapBuffer, i, descriptorSize, out ulong rStart, out ulong rEnd))
+                    {
+                        PhysicalAllocator.MarkRangeFree(rStart, rEnd);
+                    }
                 }
-                ulong regionStart = desc->PhysicalStart;
-                ulong byteLen = desc->NumberOfPages * PhysicalAllocator.Page4K;
-                if (byteLen / PhysicalAllocator.Page4K != desc->NumberOfPages || regionStart >= PhysicalAllocator.MaxSupportedPhysBytes)
+            }
+            else
+            {
+                ulong regionsPhys = allocPhys + bytesPerBitmap;
+                PhysRamRegion* regionsOut = (PhysRamRegion*)KernelPlatform.PhysToVirt(regionsPhys);
+                _ = CollectMergedRegions(memMapBuffer, descCount, descriptorSize, regionsOut, out _);
+                PhysicalAllocator.BindRamRegions(regionsPhys, regionCount);
+
+                for (uint r = 0u; r < regionCount; r++)
                 {
-                    continue;
+                    ulong rStart = regionsOut[r].BaseFrame << 12;
+                    ulong rEnd = (regionsOut[r].BaseFrame + regionsOut[r].FrameCount) << 12;
+                    PhysicalAllocator.MarkRangeFree(rStart, rEnd);
                 }
-                ulong regionEnd = regionStart + byteLen;
-                if (regionEnd < regionStart || regionEnd > PhysicalAllocator.MaxSupportedPhysBytes)
-                {
-                    regionEnd = PhysicalAllocator.MaxSupportedPhysBytes;
-                }
-                PhysicalAllocator.MarkRangeFree(regionStart, regionEnd);
             }
 
             PhysicalAllocator.MarkRangeReserved(0UL, PhysicalAllocator.MinUsablePhys);
             PhysicalAllocator.MarkRangeReserved(imageBase, imageEnd);
             PhysicalAllocator.MarkRangeReserved(stackLow, stackHigh);
-            PhysicalAllocator.MarkRangeReserved(bmpBase, bmpBase + totalBitmapBytes);
+            PhysicalAllocator.MarkRangeReserved(bmpBase, bmpBase + totalMetaBytes);
 
             if (fbBase != 0UL && fbEnd > fbBase)
             {
@@ -171,11 +193,142 @@ namespace Basalt.Kernel.Memory
             return true;
         }
 
+        /// <summary>Merges all conventional RAM descriptors in sorted non-overlapping order without heap allocation, optionally populating <paramref name="regionsOut"/>.</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
+        /// <param name="descCount">Number of memory descriptors.</param>
+        /// <param name="descriptorSize">Stride in bytes between descriptors.</param>
+        /// <param name="regionsOut">Optional destination array receiving sorted merged <see cref="PhysRamRegion"/> entries.</param>
+        /// <param name="totalFrames">Receives the exact count of merged usable 4 KB physical frames.</param>
+        /// <returns>Exact number of sorted merged <see cref="PhysRamRegion"/> entries.</returns>
+        private static uint CollectMergedRegions(
+            byte* memMapBuffer,
+            nuint descCount,
+            nuint descriptorSize,
+            PhysRamRegion* regionsOut,
+            out ulong totalFrames)
+        {
+            totalFrames = 0UL;
+            uint count = 0u;
+            ulong prevEnd = PhysicalAllocator.MinUsablePhys;
+            while (true)
+            {
+                ulong bestStart = 0xFFFF_FFFF_FFFF_FFFFUL;
+                ulong bestEnd = 0UL;
+                for (nuint i = 0; i < descCount; i++)
+                {
+                    if (!TryGetUsableConventionalRange(memMapBuffer, i, descriptorSize, out ulong s, out ulong e))
+                    {
+                        continue;
+                    }
+                    if (e <= prevEnd)
+                    {
+                        continue;
+                    }
+                    if (s < prevEnd)
+                    {
+                        s = prevEnd;
+                    }
+                    if (s < bestStart || (s == bestStart && e > bestEnd))
+                    {
+                        bestStart = s;
+                        bestEnd = e;
+                    }
+                }
+                if (bestStart == 0xFFFF_FFFF_FFFF_FFFFUL)
+                {
+                    break;
+                }
+
+                bool extended = true;
+                while (extended)
+                {
+                    extended = false;
+                    for (nuint i = 0; i < descCount; i++)
+                    {
+                        if (!TryGetUsableConventionalRange(memMapBuffer, i, descriptorSize, out ulong s, out ulong e))
+                        {
+                            continue;
+                        }
+                        if (s <= bestEnd && e > bestEnd)
+                        {
+                            bestEnd = e;
+                            extended = true;
+                        }
+                    }
+                }
+
+                ulong frames = (bestEnd - bestStart) >> 12;
+                if (frames > 0UL)
+                {
+                    if (regionsOut != null)
+                    {
+                        regionsOut[count] = new PhysRamRegion
+                        {
+                            BaseFrame = bestStart >> 12,
+                            FrameCount = frames,
+                            BitmapBaseBit = totalFrames
+                        };
+                    }
+                    totalFrames += frames;
+                    count++;
+                }
+                prevEnd = bestEnd;
+            }
+            return count;
+        }
+
+        /// <summary>Extracts a page-aligned conventional RAM interval clamped to [MinUsablePhys, MaxSupportedPhysBytes).</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
+        /// <param name="index">Descriptor index.</param>
+        /// <param name="descriptorSize">Stride in bytes between descriptors.</param>
+        /// <param name="startPhys">Receives inclusive page-aligned start address.</param>
+        /// <param name="endPhys">Receives exclusive page-aligned end address.</param>
+        /// <returns>True when the descriptor yields at least one usable 4 KB frame.</returns>
+        private static bool TryGetUsableConventionalRange(
+            byte* memMapBuffer,
+            nuint index,
+            nuint descriptorSize,
+            out ulong startPhys,
+            out ulong endPhys)
+        {
+            startPhys = 0UL;
+            endPhys = 0UL;
+            EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (index * descriptorSize));
+            if (desc->Type != 7u || desc->NumberOfPages == 0UL)
+            {
+                return false;
+            }
+            ulong start = desc->PhysicalStart;
+            ulong byteLen = desc->NumberOfPages * PhysicalAllocator.Page4K;
+            if (byteLen / PhysicalAllocator.Page4K != desc->NumberOfPages || start >= PhysicalAllocator.MaxSupportedPhysBytes)
+            {
+                return false;
+            }
+            ulong end = start + byteLen;
+            if (end < start || end > PhysicalAllocator.MaxSupportedPhysBytes)
+            {
+                end = PhysicalAllocator.MaxSupportedPhysBytes;
+            }
+            if (start < PhysicalAllocator.MinUsablePhys)
+            {
+                start = PhysicalAllocator.MinUsablePhys;
+            }
+            start = (start + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
+            end &= ~(PhysicalAllocator.Page4K - 1UL);
+            if (end <= start)
+            {
+                return false;
+            }
+            startPhys = start;
+            endPhys = end;
+            return true;
+        }
+
         /// <summary>Finds a 4 KB-aligned contiguous conventional RAM span of <paramref name="requiredBytes"/> disjoint from the kernel image, boot stack, and framebuffer.</summary>
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="descCount">Number of memory descriptors.</param>
         /// <param name="descriptorSize">Stride in bytes between descriptors.</param>
-        /// <param name="requiredBytes">Contiguous byte length required for all three dynamic bitmaps.</param>
+        /// <param name="requiredBytes">Contiguous byte length required for all four dynamic bitmaps and the region table.</param>
         /// <param name="imageBase">Kernel image inclusive start physical address.</param>
         /// <param name="imageEnd">Kernel image exclusive end physical address.</param>
         /// <param name="stackLow">Boot stack inclusive start physical address.</param>
@@ -200,38 +353,21 @@ namespace Basalt.Kernel.Memory
             ulong ceiling = preferBelow4GB ? 0x1_0000_0000UL : PhysicalAllocator.MaxSupportedPhysBytes;
             for (nuint i = 0; i < descCount; i++)
             {
-                EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
-                if (desc->Type != 7u || desc->NumberOfPages == 0UL)
+                if (!TryGetUsableConventionalRange(memMapBuffer, i, descriptorSize, out ulong start, out ulong end))
                 {
                     continue;
-                }
-                ulong start = desc->PhysicalStart;
-                ulong byteLen = desc->NumberOfPages * PhysicalAllocator.Page4K;
-                if (byteLen / PhysicalAllocator.Page4K != desc->NumberOfPages)
-                {
-                    continue;
-                }
-                ulong end = start + byteLen;
-                if (end < start)
-                {
-                    continue;
-                }
-                if (start < PhysicalAllocator.MinUsablePhys)
-                {
-                    start = PhysicalAllocator.MinUsablePhys;
                 }
                 if (end > ceiling)
                 {
                     end = ceiling;
                 }
-                start = (start + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
                 if (end <= start || (end - start) < requiredBytes)
                 {
                     continue;
                 }
 
                 ulong candidate = start;
-                while (candidate + requiredBytes <= end)
+                while (candidate <= end && (end - candidate) >= requiredBytes)
                 {
                     ulong candEnd = candidate + requiredBytes;
                     if (RangesOverlap(candidate, candEnd, imageBase, imageEnd))
