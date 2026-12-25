@@ -87,7 +87,7 @@ namespace Basalt.Kernel.Sync
             uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
             {
-                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
 
@@ -114,7 +114,7 @@ namespace Basalt.Kernel.Sync
             uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
             {
-                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
 
@@ -140,7 +140,7 @@ namespace Basalt.Kernel.Sync
             uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
             {
-                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
 
@@ -216,7 +216,7 @@ namespace Basalt.Kernel.Sync
             uint firstTicket = KernelPlatform.AtomicFetchAddU32(&first->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&first->NowServing) != firstTicket)
             {
-                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
 
@@ -225,7 +225,7 @@ namespace Basalt.Kernel.Sync
                 uint secondTicket = KernelPlatform.AtomicFetchAddU32(&second->NextTicket, 1u);
                 while (KernelPlatform.AtomicLoadAcquireU32(&second->NowServing) != secondTicket)
                 {
-                    KernelPlatform.PollIpiWhileSpinning();
+                    KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                     KernelPlatform.SpinPause();
                 }
             }
@@ -264,7 +264,7 @@ namespace Basalt.Kernel.Sync
             uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
             {
-                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
             return savedFlags;

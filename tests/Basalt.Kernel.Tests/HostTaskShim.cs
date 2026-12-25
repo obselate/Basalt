@@ -114,6 +114,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>One-based hierarchical <see cref="TaskQuotaGroup"/> identifier bounding this task subtree, or 0 if unconstrained.</summary>
         internal uint QuotaGroupId;
 
+        /// <summary>Count of synchronous TLB shootdowns currently executing outside locks against this task address space.</summary>
+        internal uint InFlightShootdowns;
+
         /// <summary>Non-zero when handle slots require a full reset before task slot reuse.</summary>
         internal byte SlotsDirty;
 
@@ -478,6 +481,7 @@ namespace Basalt.Kernel.Tasks
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
             task->QuotaGroupId = 0;
+            task->InFlightShootdowns = 0;
             task->SlotsDirty = 0;
             task->TrampolineOnlyPt = 1;
             task->TaskMetaPad = 0;
@@ -1622,6 +1626,7 @@ namespace Basalt.Kernel.Tasks
                 TaskQuotaStore.RefundFramesLocked(qg, finalTaskFrames);
                 TaskQuotaStore.ReleaseReferenceLocked(qg);
                 task->QuotaGroupId = 0u;
+            task->InFlightShootdowns = 0u;
             }
 
             if (task->Pml4Physical != 0)

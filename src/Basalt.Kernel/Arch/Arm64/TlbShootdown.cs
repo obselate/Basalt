@@ -16,6 +16,11 @@ namespace Basalt.Kernel.Arch
         {
         }
 
+        /// <summary>No-op hook retained for IRQ-disabled spin-loop compatibility because ARMv8 TLBI IS broadcasts complete in hardware.</summary>
+        internal static void ServicePendingNoIrqToggle()
+        {
+        }
+
         /// <summary>No-op hook retained for interrupt dispatcher compatibility on ARM64.</summary>
         internal static void HandleIpi()
         {

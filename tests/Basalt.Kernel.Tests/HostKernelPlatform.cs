@@ -232,6 +232,11 @@ namespace Basalt.Kernel.Platform
         {
         }
 
+        /// <summary>No-op IRQ-disabled IPI spin-wait poll hook in host tests.</summary>
+        internal static void PollIpiWhileSpinningIrqsDisabled()
+        {
+        }
+
         /// <summary>Reads a 32-bit unsigned integer with acquire semantics.</summary>
         /// <param name="target">Pointer to the 32-bit value.</param>
         /// <returns>The loaded value.</returns>

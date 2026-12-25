@@ -172,6 +172,46 @@ namespace Basalt.Kernel.Arch
             }
         }
 
+        /// <summary>Copies <paramref name="wordCount"/> active words from <paramref name="src"/> into <paramref name="dst"/> using pure scalar loads and stores.</summary>
+        /// <param name="dst">Destination CPU bitmask.</param>
+        /// <param name="src">Source CPU bitmask.</param>
+        /// <param name="wordCount">Number of active 64-bit words to copy.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void Copy(CpuMask* dst, CpuMask* src, int wordCount)
+        {
+            int limit = wordCount > WordCount ? WordCount : wordCount;
+            for (int w = 0; w < limit; w++)
+            {
+                dst->Words[w] = src->Words[w];
+            }
+        }
+
+        /// <summary>Reports whether a local snapshot contains any set CPU bit other than <paramref name="localCpu"/>.</summary>
+        /// <param name="mask">Source CPU bitmask snapshot.</param>
+        /// <param name="localCpu">Logical processor index excluded from the check, or <see cref="MaxCpus"/> to exclude none.</param>
+        /// <param name="wordCount">Number of active words to inspect.</param>
+        /// <returns>True when at least one other logical processor bit is set.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool HasAnyOtherCpu(CpuMask* mask, uint localCpu, int wordCount)
+        {
+            int limit = wordCount > WordCount ? WordCount : wordCount;
+            int exWord = localCpu < (uint)MaxCpus ? (int)(localCpu >> 6) : -1;
+            ulong exBit = localCpu < (uint)MaxCpus ? (1UL << (int)(localCpu & 63u)) : 0UL;
+            for (int w = 0; w < limit; w++)
+            {
+                ulong v = mask->Words[w];
+                if (w == exWord)
+                {
+                    v &= ~exBit;
+                }
+                if (v != 0UL)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Performs a fenced read across <paramref name="wordCount"/> words and reports whether any CPU other than <paramref name="excludeCpuId"/> is set.</summary>
         /// <param name="mask">Source atomic CPU bitmask.</param>
         /// <param name="excludeCpuId">Logical processor index excluded from the check, or <see cref="MaxCpus"/> to exclude none.</param>

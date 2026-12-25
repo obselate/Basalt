@@ -161,11 +161,18 @@ namespace Basalt.Kernel.Platform
             CpuNative.VolatileWriteU64(target, value);
         }
 
-        /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning with IF=0.</summary>
+        /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void PollIpiWhileSpinning()
         {
             TlbShootdown.ServicePendingIfTargeted();
+        }
+
+        /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning with maskable interrupts already disabled.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void PollIpiWhileSpinningIrqsDisabled()
+        {
+            TlbShootdown.ServicePendingNoIrqToggle();
         }
 
         /// <summary>Atomically sets bits in a 64-bit unsigned integer.</summary>

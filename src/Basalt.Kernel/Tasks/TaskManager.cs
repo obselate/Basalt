@@ -118,6 +118,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>One-based hierarchical <see cref="TaskQuotaGroup"/> identifier bounding this task subtree, or 0 if unconstrained.</summary>
         internal uint QuotaGroupId;
 
+        /// <summary>Count of synchronous TLB shootdowns currently executing outside locks against this task address space.</summary>
+        internal uint InFlightShootdowns;
+
         /// <summary>Non-zero when handle slots require a full reset before task slot reuse.</summary>
         internal byte SlotsDirty;
 
@@ -451,7 +454,7 @@ namespace Basalt.Kernel.Tasks
             }
 
             uint userTableFrames = 0u;
-            bool mapped = PageTables.MapUser4K(pml4, TrampolineVirtAddr, trampPhys, writable: false, executable: true, flushLocalTlb: true, mutationEpoch: null, userTableFrameCount: &userTableFrames);
+            bool mapped = PageTables.MapUser4K(pml4, TrampolineVirtAddr, trampPhys, writable: false, executable: true, flushLocalTlb: false, mutationEpoch: null, userTableFrameCount: &userTableFrames);
             if (!mapped)
             {
                 PhysicalAllocator.FreeFrame4K(trampPhys);
@@ -504,6 +507,7 @@ namespace Basalt.Kernel.Tasks
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
             task->QuotaGroupId = 0;
+            task->InFlightShootdowns = 0;
             task->SlotsDirty = 0;
             task->TrampolineOnlyPt = 1;
             task->TaskMetaPad = 0;
@@ -2184,6 +2188,11 @@ namespace Basalt.Kernel.Tasks
 
             if (task->Pml4Physical != 0)
             {
+                while (KernelPlatform.AtomicLoadAcquireU32(&task->InFlightShootdowns) != 0u)
+                {
+                    KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                    KernelPlatform.SpinPause();
+                }
                 if (task->TrampolineOnlyPt != 0)
                 {
                     PageTables.DestroyTrampolineOnlyPml4(task->Pml4Physical, TrampolineVirtAddr);
@@ -2202,6 +2211,7 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.DestroyTable(&task->Handles);
 
             task->ThreadCount = 0;
+            task->InFlightShootdowns = 0;
             CpuMask.Clear(&task->ActiveCpuMask);
             CpuMask.Clear(&task->EverLoadedCpuMask);
             task->FrozenInspectorToken = 0;

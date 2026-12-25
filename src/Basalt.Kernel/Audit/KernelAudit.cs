@@ -113,6 +113,7 @@ namespace Basalt.Kernel.Audit
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                PhysicalAllocator.WaitInFlightDeferredFrees();
                 SpinLockToken aTok = IrqSpinLock.Acquire(alk, LockRank.PhysicalAllocator);
                 AuditReport report = VerifyAllLocked();
                 IrqSpinLock.Release(alk, aTok);
@@ -284,6 +285,13 @@ namespace Basalt.Kernel.Audit
                         ref report.HandleIntegrityViolations);
                 }
 
+                const int FastOwnerTallyLimit = 512;
+                ushort* taskManageOwners = stackalloc ushort[FastOwnerTallyLimit];
+                for (int i = 0; i < FastOwnerTallyLimit; i++)
+                {
+                    taskManageOwners[i] = 0;
+                }
+
                 for (int i = 0; i < TaskManager.MaxTasks; i++)
                 {
                     TaskControlBlock* task = TaskManager.GetTaskSlot(i);
@@ -329,7 +337,7 @@ namespace Basalt.Kernel.Audit
                         walkedHandlePages++;
                         MarkUniqueOwnedFrame(task->Handles.Leaf0Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                         CapabilitySlot* leaf0 = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(task->Handles.Leaf0Phys);
-                        AuditHandleLeafSlots(task, leaf0, 0u, ref report.HandleIntegrityViolations);
+                        AuditHandleLeafSlots(task, leaf0, 0u, taskManageOwners, FastOwnerTallyLimit, ref report.HandleIntegrityViolations);
                     }
                     for (int d = 0; d < CapabilityTableOps.MaxDirs; d++)
                     {
@@ -353,7 +361,7 @@ namespace Basalt.Kernel.Audit
                             MarkUniqueOwnedFrame(leafPhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                             CapabilitySlot* leafSlots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(leafPhys);
                             uint baseSlot = ((uint)d << 16) | ((uint)l << 8);
-                            AuditHandleLeafSlots(task, leafSlots, baseSlot, ref report.HandleIntegrityViolations);
+                            AuditHandleLeafSlots(task, leafSlots, baseSlot, taskManageOwners, FastOwnerTallyLimit, ref report.HandleIntegrityViolations);
                         }
                     }
                     if (walkedHandlePages != task->Handles.OwnedPageCount)
@@ -372,27 +380,40 @@ namespace Basalt.Kernel.Audit
                     {
                         continue;
                     }
-                    bool hasOwnerHandle = false;
-                    for (int p = 0; p < TaskManager.MaxTasks && !hasOwnerHandle; p++)
+                    bool hasOwnerHandle;
+                    if (i < FastOwnerTallyLimit)
                     {
-                        TaskControlBlock* holder = TaskManager.GetTaskSlot(p);
-                        if (holder->State == TaskState.Free || holder->LiveHandleCount == 0u)
+                        ushort tally = taskManageOwners[i];
+                        hasOwnerHandle = tally > 0;
+                        if (tally < 0xFFFFu && tally != child->ManageHandleRefCount)
                         {
-                            continue;
+                            report.HandleIntegrityViolations++;
                         }
-                        uint scanSlot = 0u;
-                        while (CapabilityTableOps.TryFindNextOccupiedSlot(&holder->Handles, scanSlot, out uint s))
+                    }
+                    else
+                    {
+                        hasOwnerHandle = false;
+                        for (int p = 0; p < TaskManager.MaxTasks && !hasOwnerHandle; p++)
                         {
-                            scanSlot = s + 1u;
-                            CapabilitySlot* hSlot = CapabilityTableOps.TryGetSlotPtr(&holder->Handles, s);
-                            if (hSlot != null &&
-                                hSlot->Kind == ObjectKind.Task &&
-                                (hSlot->Rights & RightsMask.Manage) != 0 &&
-                                hSlot->ObjectId == child->TaskId &&
-                                hSlot->TargetGeneration == child->ObjectGeneration)
+                            TaskControlBlock* holder = TaskManager.GetTaskSlot(p);
+                            if (holder->State == TaskState.Free || holder->LiveHandleCount == 0u)
                             {
-                                hasOwnerHandle = true;
-                                break;
+                                continue;
+                            }
+                            uint scanSlot = 0u;
+                            while (CapabilityTableOps.TryFindNextOccupiedSlot(&holder->Handles, scanSlot, out uint s))
+                            {
+                                scanSlot = s + 1u;
+                                CapabilitySlot* hSlot = CapabilityTableOps.TryGetSlotPtr(&holder->Handles, s);
+                                if (hSlot != null &&
+                                    hSlot->Kind == ObjectKind.Task &&
+                                    (hSlot->Rights & RightsMask.Manage) != 0 &&
+                                    hSlot->ObjectId == child->TaskId &&
+                                    hSlot->TargetGeneration == child->ObjectGeneration)
+                                {
+                                    hasOwnerHandle = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -661,8 +682,16 @@ namespace Basalt.Kernel.Audit
         /// <param name="task">Task owning the handle leaf.</param>
         /// <param name="slots">Pointer to the 256 <see cref="CapabilitySlot"/> entries in the leaf.</param>
         /// <param name="baseSlotIndex">Global zero-based slot index of <paramref name="slots"/>[0].</param>
+        /// <param name="taskManageOwners">Single-pass owner-handle count tally indexed by (TaskId - 1).</param>
+        /// <param name="tallyLimit">Number of entries in <paramref name="taskManageOwners"/>.</param>
         /// <param name="violations">Running integrity violation counter incremented on any inconsistency.</param>
-        private static void AuditHandleLeafSlots(TaskControlBlock* task, CapabilitySlot* slots, uint baseSlotIndex, ref ulong violations)
+        private static void AuditHandleLeafSlots(
+            TaskControlBlock* task,
+            CapabilitySlot* slots,
+            uint baseSlotIndex,
+            ushort* taskManageOwners,
+            int tallyLimit,
+            ref ulong violations)
         {
             for (uint i = 0; i < (uint)CapabilityTableOps.SlotsPerLeaf; i++)
             {
@@ -683,6 +712,18 @@ namespace Basalt.Kernel.Audit
                     if (slots[i].ObjectId == 0 || slots[i].ObjectId > (uint)TaskManager.MaxTasks || slots[i].TargetGeneration == 0)
                     {
                         violations++;
+                    }
+                    else if ((slots[i].Rights & RightsMask.Manage) != 0 && slots[i].ObjectId <= (uint)tallyLimit)
+                    {
+                        TaskControlBlock* target = TaskManager.GetTaskById(slots[i].ObjectId);
+                        if (target != null && target->State != TaskState.Free && target->ObjectGeneration == slots[i].TargetGeneration)
+                        {
+                            ushort prev = taskManageOwners[slots[i].ObjectId - 1u];
+                            if (prev < 0xFFFFu)
+                            {
+                                taskManageOwners[slots[i].ObjectId - 1u] = (ushort)(prev + 1u);
+                            }
+                        }
                     }
                 }
                 else if (slots[i].Kind == ObjectKind.Channel)

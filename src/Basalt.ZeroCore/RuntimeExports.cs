@@ -16,17 +16,71 @@ namespace System
         {
             byte* d = (byte*)Unsafe.AsPointer(ref dest);
             byte* s = (byte*)Unsafe.AsPointer(ref src);
+            if (len == 0 || d == s)
+            {
+                return;
+            }
             if (d > s && d < s + len)
             {
-                for (nuint i = len; i > 0; i--)
+                nuint rem = len;
+                if (rem >= 8 && ((((nuint)d) ^ ((nuint)s)) & (nuint)7) == 0)
                 {
-                    d[i - 1] = s[i - 1];
+                    while (rem > 0 && (((nuint)(d + rem)) & (nuint)7) != 0)
+                    {
+                        rem--;
+                        d[rem] = s[rem];
+                    }
+                    while (rem >= 32)
+                    {
+                        rem -= 32;
+                        ulong* dw = (ulong*)(d + rem);
+                        ulong* sw = (ulong*)(s + rem);
+                        dw[3] = sw[3];
+                        dw[2] = sw[2];
+                        dw[1] = sw[1];
+                        dw[0] = sw[0];
+                    }
+                    while (rem >= 8)
+                    {
+                        rem -= 8;
+                        *(ulong*)(d + rem) = *(ulong*)(s + rem);
+                    }
+                }
+                while (rem > 0)
+                {
+                    rem--;
+                    d[rem] = s[rem];
                 }
                 return;
             }
-            for (nuint i = 0; i < len; i++)
+            nuint i = 0;
+            if (len >= 8 && ((((nuint)d) ^ ((nuint)s)) & (nuint)7) == 0)
+            {
+                while (i < len && (((nuint)(d + i)) & (nuint)7) != 0)
+                {
+                    d[i] = s[i];
+                    i++;
+                }
+                while (len - i >= 32)
+                {
+                    ulong* dw = (ulong*)(d + i);
+                    ulong* sw = (ulong*)(s + i);
+                    dw[0] = sw[0];
+                    dw[1] = sw[1];
+                    dw[2] = sw[2];
+                    dw[3] = sw[3];
+                    i += 32;
+                }
+                while (len - i >= 8)
+                {
+                    *(ulong*)(d + i) = *(ulong*)(s + i);
+                    i += 8;
+                }
+            }
+            while (i < len)
             {
                 d[i] = s[i];
+                i++;
             }
         }
 
@@ -45,9 +99,33 @@ namespace System
         internal static void ZeroMemory(ref byte b, nuint byteLength)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref b);
-            for (nuint i = 0; i < byteLength; i++)
+            nuint i = 0;
+            if (byteLength >= 8)
+            {
+                while (i < byteLength && (((nuint)(d + i)) & (nuint)7) != 0)
+                {
+                    d[i] = 0;
+                    i++;
+                }
+                while (byteLength - i >= 32)
+                {
+                    ulong* dw = (ulong*)(d + i);
+                    dw[0] = 0UL;
+                    dw[1] = 0UL;
+                    dw[2] = 0UL;
+                    dw[3] = 0UL;
+                    i += 32;
+                }
+                while (byteLength - i >= 8)
+                {
+                    *(ulong*)(d + i) = 0UL;
+                    i += 8;
+                }
+            }
+            while (i < byteLength)
             {
                 d[i] = 0;
+                i++;
             }
         }
     }
@@ -70,9 +148,33 @@ namespace System
         internal static void ClearWithoutReferences(ref byte b, nuint byteLength)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref b);
-            for (nuint i = 0; i < byteLength; i++)
+            nuint i = 0;
+            if (byteLength >= 8)
+            {
+                while (i < byteLength && (((nuint)(d + i)) & (nuint)7) != 0)
+                {
+                    d[i] = 0;
+                    i++;
+                }
+                while (byteLength - i >= 32)
+                {
+                    ulong* dw = (ulong*)(d + i);
+                    dw[0] = 0UL;
+                    dw[1] = 0UL;
+                    dw[2] = 0UL;
+                    dw[3] = 0UL;
+                    i += 32;
+                }
+                while (byteLength - i >= 8)
+                {
+                    *(ulong*)(d + i) = 0UL;
+                    i += 8;
+                }
+            }
+            while (i < byteLength)
             {
                 d[i] = 0;
+                i++;
             }
         }
 
@@ -95,9 +197,34 @@ namespace System
         internal static void Fill(ref byte refData, nuint numBytes, byte value)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref refData);
-            for (nuint i = 0; i < numBytes; i++)
+            nuint i = 0;
+            if (numBytes >= 8)
+            {
+                ulong word = (ulong)value * 0x0101_0101_0101_0101UL;
+                while (i < numBytes && (((nuint)(d + i)) & (nuint)7) != 0)
+                {
+                    d[i] = value;
+                    i++;
+                }
+                while (numBytes - i >= 32)
+                {
+                    ulong* dw = (ulong*)(d + i);
+                    dw[0] = word;
+                    dw[1] = word;
+                    dw[2] = word;
+                    dw[3] = word;
+                    i += 32;
+                }
+                while (numBytes - i >= 8)
+                {
+                    *(ulong*)(d + i) = word;
+                    i += 8;
+                }
+            }
+            while (i < numBytes)
             {
                 d[i] = value;
+                i++;
             }
         }
     }

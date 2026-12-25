@@ -90,8 +90,12 @@ namespace Basalt.Kernel.Arch
         }
 
         /// <summary>Services a pending shootdown bit for this core assuming maskable interrupts are already disabled.</summary>
-        private static void ServicePendingNoIrqToggle()
+        internal static void ServicePendingNoIrqToggle()
         {
+            if (!CpuLocal.IsInitialized)
+            {
+                return;
+            }
             CpuLocalData* cpu = CpuLocal.Current();
             uint cpuId = cpu->CpuId;
             if (cpuId >= (uint)CpuMask.MaxCpus)

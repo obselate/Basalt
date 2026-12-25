@@ -112,6 +112,32 @@ namespace Basalt.Kernel.Tasks
 
             switch (frame->CallId)
             {
+                case 0UL:
+                {
+                    if (frame->Arg1 != 0UL || frame->Arg0 == 0UL || frame->Arg0 > PageTables.Page4K)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    ulong newVmo = 0UL;
+                    bool ok = caller->State < TaskState.Frozen &&
+                              VmoStore.TryCreateSinglePageFromMagazineFastLocked(caller, cpu->CpuId, out newVmo);
+                    ulong createdHandle = ok ? newVmo : 0UL;
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    if (!ok)
+                    {
+                        return 0;
+                    }
+                    frame->ReturnStatus = 0L;
+                    frame->OutValue0 = createdHandle;
+                    frame->OutValue1 = 0;
+                    return 1;
+                }
+
                 case 2UL:
                 {
                     if ((frame->Arg1 & ~0xFFUL) != 0UL || HandleCodec.GetKind(frame->Arg0) != ObjectKind.Vmo)
@@ -133,6 +159,38 @@ namespace Basalt.Kernel.Tasks
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? derivedHandle : 0UL;
+                    frame->OutValue1 = 0;
+                    return 1;
+                }
+
+                case 3UL:
+                {
+                    if (frame->Arg1 != 1UL || HandleCodec.GetKind(frame->Arg0) != ObjectKind.Vmo)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    ulong deferredFramePhys = 0UL;
+                    bool ok = caller->State < TaskState.Frozen &&
+                              VmoStore.TryFastCloseSimpleVmoLocked(caller, frame->Arg0, out deferredFramePhys);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    if (!ok)
+                    {
+                        return 0;
+                    }
+                    if (deferredFramePhys != 0UL)
+                    {
+                        KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                        PhysicalAllocator.FreeFrame4K(deferredFramePhys, alreadyDeferred: true);
+                        PhysicalAllocator.EndDeferredFree();
+                        KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                    }
+                    frame->ReturnStatus = 0L;
+                    frame->OutValue0 = 0;
                     frame->OutValue1 = 0;
                     return 1;
                 }
@@ -240,8 +298,18 @@ namespace Basalt.Kernel.Tasks
                     if (frame->Arg0 != 0UL ||
                         frame->Arg2 != 1UL ||
                         frame->Arg3 != 0UL ||
-                        frame->Arg4 != 0UL ||
-                        HandleCodec.GetKind(frame->Arg1) != ObjectKind.Channel)
+                        frame->Arg4 != 0UL)
+                    {
+                        return 0;
+                    }
+                    if (frame->Arg1 == 0UL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidHandle;
+                        frame->OutValue0 = 0;
+                        frame->OutValue1 = 0;
+                        return 1;
+                    }
+                    if (HandleCodec.GetKind(frame->Arg1) != ObjectKind.Channel)
                     {
                         return 0;
                     }

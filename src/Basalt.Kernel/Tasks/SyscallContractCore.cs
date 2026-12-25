@@ -58,127 +58,182 @@ namespace Basalt.Kernel.Tasks
             uint* closeRegIndices = stackalloc uint[TaskManager.MaxWorklistRegs];
             int closeRegCount = 0;
             bool needWake = false;
-            KernelStatus status;
+            DeferredVmoRelease deferred = default;
+            KernelStatus status = KernelStatus.InvalidHandle;
+            ObjectKind handleKind = HandleCodec.GetKind(handle);
+            bool needBarrier = !((handleKind == ObjectKind.Vmo && flags == 1UL) ||
+                                 handleKind == ObjectKind.Thread ||
+                                 handleKind == ObjectKind.IrqEvent);
+            bool retryWithBarrier = false;
 
-            ShardedLockTable.AcquireSubtreeRevokeBarrier();
-            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
-            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            if (!needBarrier)
             {
-                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-
-                if (!TaskManager.IsTaskAliveLocked(caller) || !TaskManager.TryResolveAnyHandleLocked(caller, handle, out CapabilitySlot* slot))
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
-                    status = KernelStatus.InvalidHandle;
-                }
-                else
-                {
-                    uint slotIdx = HandleCodec.GetSlotIndex(handle);
-                    switch (slot->Kind)
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    if (!TaskManager.IsTaskAliveLocked(caller) || !TaskManager.TryResolveAnyHandleLocked(caller, handle, out CapabilitySlot* slot))
                     {
-                        case ObjectKind.Vmo:
-                            status = flags == 0UL
-                                ? VmoStore.RevokeLocked(caller, handle)
-                                : VmoStore.CloseVmoHandleLocked(caller, slot, slotIdx);
-                            break;
+                        status = KernelStatus.InvalidHandle;
+                    }
+                    else if (slot->Kind == ObjectKind.Vmo && flags == 1UL)
+                    {
+                        VmoObject* vmo = slot->ObjectId < (uint)VmoStore.MaxVmos ? VmoStore.GetVmoPtr(slot->ObjectId) : null;
+                        if (slot->IsDerivedGrant != 0 || vmo == null || vmo->Active == 0 || vmo->ActiveDerivedCount == 0u)
+                        {
+                            uint slotIdx = HandleCodec.GetSlotIndex(handle);
+                            status = VmoStore.CloseVmoHandleLocked(caller, slot, slotIdx, &deferred);
+                        }
+                        else
+                        {
+                            retryWithBarrier = true;
+                        }
+                    }
+                    else if (slot->Kind == ObjectKind.Thread || slot->Kind == ObjectKind.IrqEvent)
+                    {
+                        uint slotIdx = HandleCodec.GetSlotIndex(handle);
+                        bool slotSynced = TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                        needWake = true;
+                        status = slotSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
+                    }
+                    else
+                    {
+                        retryWithBarrier = true;
+                    }
+                    IrqSpinLock.Release(vlk, vTok);
+                    if (needWake && !retryWithBarrier)
+                    {
+                        ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
+                    }
+                    IrqSpinLock.Release(tlk, tTok);
+                }
+            }
 
-                        case ObjectKind.Channel:
-                            bool chSynced = TaskManager.InvalidateHandleSlotLocked(
-                                caller,
-                                slotIdx,
-                                caller,
-                                closeRegIndices,
-                                ref closeRegCount,
-                                TaskManager.MaxWorklistRegs);
-                            needWake = true;
-                            status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
-                            break;
+            if (needBarrier || retryWithBarrier)
+            {
+                needWake = false;
+                ShardedLockTable.AcquireSubtreeRevokeBarrier();
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
-                        case ObjectKind.Thread:
-                        case ObjectKind.IrqEvent:
-                            bool slotSynced = TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
-                            needWake = true;
-                            status = slotSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
-                            break;
+                    if (!TaskManager.IsTaskAliveLocked(caller) || !TaskManager.TryResolveAnyHandleLocked(caller, handle, out CapabilitySlot* slot))
+                    {
+                        status = KernelStatus.InvalidHandle;
+                    }
+                    else
+                    {
+                        uint slotIdx = HandleCodec.GetSlotIndex(handle);
+                        switch (slot->Kind)
+                        {
+                            case ObjectKind.Vmo:
+                                status = flags == 0UL
+                                    ? VmoStore.RevokeLocked(caller, handle, &deferred)
+                                    : VmoStore.CloseVmoHandleLocked(caller, slot, slotIdx, &deferred);
+                                break;
 
-                        case ObjectKind.DeviceCap:
-                            if (slot->IsDerivedGrant == 0 && flags == 0UL)
-                            {
-                                status = IommuDomainStore.RevokeDeviceLeaseLocked(caller, slot->ObjectId, slot->TargetGeneration);
+                            case ObjectKind.Channel:
+                                bool chSynced = TaskManager.InvalidateHandleSlotLocked(
+                                    caller,
+                                    slotIdx,
+                                    caller,
+                                    closeRegIndices,
+                                    ref closeRegCount,
+                                    TaskManager.MaxWorklistRegs);
                                 needWake = true;
-                            }
-                            else
-                            {
-                                bool devSynced = IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration, slot->IsDerivedGrant);
-                                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                                needWake = true;
-                                status = devSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
-                            }
-                            break;
+                                status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
+                                break;
 
-                        case ObjectKind.Task:
-                            if ((slot->Rights & RightsMask.Manage) == 0)
-                            {
-                                status = KernelStatus.AccessDenied;
+                            case ObjectKind.Thread:
+                            case ObjectKind.IrqEvent:
+                                bool slotSynced = TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                                needWake = true;
+                                status = slotSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                                 break;
-                            }
-                            TaskControlBlock* targetTask = TaskManager.GetTaskById(slot->ObjectId);
-                            uint expectedGen = slot->TargetGeneration;
-                            if (targetTask == null ||
-                                targetTask->ObjectGeneration != expectedGen ||
-                                targetTask->State == TaskState.Free)
-                            {
-                                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                                status = KernelStatus.InvalidHandle;
-                                break;
-                            }
-                            if (targetTask == caller)
-                            {
-                                status = KernelStatus.InvalidArgument;
-                                break;
-                            }
-                            if (targetTask->State == TaskState.Killed &&
-                                (targetTask->TeardownFlags & TaskManager.FlagTeardownInProgress) == 0u)
-                            {
-                                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                                if (!TaskManager.HasLiveManageHandleLocked(targetTask->TaskId, expectedGen) &&
-                                    !TaskManager.HasUncompletedCloseRegistrationLocked(targetTask->TaskId, expectedGen))
+
+                            case ObjectKind.DeviceCap:
+                                if (slot->IsDerivedGrant == 0 && flags == 0UL)
                                 {
-                                    TaskManager.ReleaseKilledTombstoneLocked(targetTask, expectedGen);
+                                    status = IommuDomainStore.RevokeDeviceLeaseLocked(caller, slot->ObjectId, slot->TargetGeneration);
+                                    needWake = true;
                                 }
+                                else
+                                {
+                                    bool devSynced = IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration, slot->IsDerivedGrant);
+                                    TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                                    needWake = true;
+                                    status = devSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
+                                }
+                                break;
+
+                            case ObjectKind.Task:
+                                if ((slot->Rights & RightsMask.Manage) == 0)
+                                {
+                                    status = KernelStatus.AccessDenied;
+                                    break;
+                                }
+                                TaskControlBlock* targetTask = TaskManager.GetTaskById(slot->ObjectId);
+                                uint expectedGen = slot->TargetGeneration;
+                                if (targetTask == null ||
+                                    targetTask->ObjectGeneration != expectedGen ||
+                                    targetTask->State == TaskState.Free)
+                                {
+                                    TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                                    status = KernelStatus.InvalidHandle;
+                                    break;
+                                }
+                                if (targetTask == caller)
+                                {
+                                    status = KernelStatus.InvalidArgument;
+                                    break;
+                                }
+                                if (targetTask->State == TaskState.Killed &&
+                                    (targetTask->TeardownFlags & TaskManager.FlagTeardownInProgress) == 0u)
+                                {
+                                    TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                                    if (!TaskManager.HasLiveManageHandleLocked(targetTask->TaskId, expectedGen) &&
+                                        !TaskManager.HasUncompletedCloseRegistrationLocked(targetTask->TaskId, expectedGen))
+                                    {
+                                        TaskManager.ReleaseKilledTombstoneLocked(targetTask, expectedGen);
+                                    }
+                                    status = KernelStatus.Ok;
+                                    break;
+                                }
+                                if (!TaskManager.QueueManagedTaskCloseLocked(
+                                    targetTask->TaskId,
+                                    expectedGen,
+                                    caller,
+                                    closeRegIndices,
+                                    ref closeRegCount,
+                                    TaskManager.MaxWorklistRegs))
+                                {
+                                    status = KernelStatus.OutOfMemory;
+                                    break;
+                                }
+                                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                                 status = KernelStatus.Ok;
                                 break;
-                            }
-                            if (!TaskManager.QueueManagedTaskCloseLocked(
-                                targetTask->TaskId,
-                                expectedGen,
-                                caller,
-                                closeRegIndices,
-                                ref closeRegCount,
-                                TaskManager.MaxWorklistRegs))
-                            {
-                                status = KernelStatus.OutOfMemory;
+
+                            default:
+                                status = KernelStatus.InvalidHandle;
                                 break;
-                            }
-                            TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                            status = KernelStatus.Ok;
-                            break;
-
-                        default:
-                            status = KernelStatus.InvalidHandle;
-                            break;
+                        }
                     }
-                }
 
-                IrqSpinLock.Release(vlk, vTok);
-                if (needWake)
-                {
-                    ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
+                    IrqSpinLock.Release(vlk, vTok);
+                    if (needWake)
+                    {
+                        ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
+                    }
+                    IrqSpinLock.Release(tlk, tTok);
                 }
-                IrqSpinLock.Release(tlk, tTok);
+                ShardedLockTable.ReleaseSubtreeRevokeBarrier();
             }
-            ShardedLockTable.ReleaseSubtreeRevokeBarrier();
 
+            VmoStore.ExecuteDeferredRelease(ref deferred);
             bool tasksSynced = TaskManager.DrainCallerCloseBatch(caller, closeRegIndices, closeRegCount);
             if (!tasksSynced && status == KernelStatus.Ok)
             {
