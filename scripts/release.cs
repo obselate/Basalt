@@ -116,7 +116,14 @@ static partial class ReleaseScript
     private static int RunBuild(string repoRoot, Options opts)
     {
         string version = NormalizeVersion(opts.Version);
+        string sdkVersion = string.IsNullOrWhiteSpace(opts.SdkVersion) ? version : NormalizeVersion(opts.SdkVersion);
         string arch = NormalizeArch(opts.Arch);
+        if (string.IsNullOrWhiteSpace(opts.UpgradeFrom) != string.IsNullOrWhiteSpace(opts.PrevVersion))
+        {
+            throw new InvalidOperationException("--upgrade-from and --prev-version must be specified together.");
+        }
+        string? upgradeFromDir = string.IsNullOrWhiteSpace(opts.UpgradeFrom) ? null : Path.GetFullPath(opts.UpgradeFrom);
+        string? prevVersion = string.IsNullOrWhiteSpace(opts.PrevVersion) ? null : NormalizeVersion(opts.PrevVersion);
         string keysDir = RequireOutsideRepo(opts.KeysDir, "--keys-dir", repoRoot);
         if (!Directory.Exists(keysDir))
         {
@@ -234,17 +241,17 @@ static partial class ReleaseScript
 
             CopyAsset(Path.Combine(repoRoot, "LICENSE"), releaseDir, "LICENSE", assets);
             CopyAsset(Path.Combine(repoRoot, "THIRD-PARTY-NOTICES.txt"), releaseDir, "THIRD-PARTY-NOTICES.txt", assets);
-            List<string> sdkPackArgs = ["run", Path.Combine("scripts", "release-sdk.cs"), "--", "pack", "--version", version, "--out-dir", releaseDir, "--no-sums", "--allow-dirty"];
+            List<string> sdkPackArgs = ["run", Path.Combine("scripts", "release-sdk.cs"), "--", "pack", "--version", sdkVersion, "--out-dir", releaseDir, "--no-sums", "--allow-dirty"];
             if (opts.SkipVerify)
             {
                 sdkPackArgs.Add("--skip-verify");
             }
             RunChecked("dotnet", sdkPackArgs, repoRoot);
-            assets.Add($"Basalt.Sdk.{version}.nupkg");
-            assets.Add($"Basalt.Sdk.Cli.{version}.nupkg");
+            assets.Add($"Basalt.Sdk.{sdkVersion}.nupkg");
+            assets.Add($"Basalt.Sdk.Cli.{sdkVersion}.nupkg");
 
             string notesPath = Path.Combine(releaseDir, "RELEASE-NOTES.md");
-            WriteReleaseNotes(notesPath, version, commitSha, arch, assets, changelogBody);
+            WriteReleaseNotes(notesPath, version, sdkVersion, commitSha, arch, assets, changelogBody);
             assets.Add("RELEASE-NOTES.md");
 
             AssertNoPrivateFiles(releaseDir);
@@ -254,10 +261,18 @@ static partial class ReleaseScript
 
             if (!opts.SkipVerify && arch == "all")
             {
-                RunChecked(
-                    "bash",
-                    ["scripts/verify.sh", "release-iso", "--release-dir", releaseDir, "--version", version, "--commit", shortCommit],
-                    repoRoot);
+                List<string> verifyArgs =
+                [
+                    "scripts/verify.sh", "release-iso",
+                    "--release-dir", releaseDir,
+                    "--version", version,
+                    "--commit", shortCommit
+                ];
+                if (upgradeFromDir != null && prevVersion != null)
+                {
+                    verifyArgs.AddRange(["--upgrade-from", upgradeFromDir, "--prev-version", prevVersion]);
+                }
+                RunChecked("bash", verifyArgs, repoRoot);
             }
 
             Console.WriteLine($"[RELEASE] Staged Basalt v{version} in {releaseDir}");
@@ -325,9 +340,10 @@ static partial class ReleaseScript
             .OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal)
             .ToList();
 
-        if (!IsToolAvailable("gh", ["--version"]))
+        string ghExe = ResolveGhExecutable();
+        if (!IsToolAvailable(ghExe, ["--version"]))
         {
-            Console.Error.WriteLine("[FAIL] GitHub CLI (gh) is not installed or not on PATH.");
+            Console.Error.WriteLine($"[FAIL] GitHub CLI ({ghExe}) is not installed or not executable.");
             Console.Error.WriteLine($"Install gh and run: gh release create {tag} <assets> --title \"Basalt {tag}\" --notes-file \"{notesPath}\"");
             return 1;
         }
@@ -344,12 +360,16 @@ static partial class ReleaseScript
         {
             ghArgs.Add("--prerelease");
         }
+        else if (!opts.Draft)
+        {
+            ghArgs.Add(opts.NoLatest ? "--latest=false" : "--latest");
+        }
         if (opts.Draft)
         {
             ghArgs.Add("--draft");
         }
 
-        RunChecked("gh", ghArgs, releaseDir);
+        RunChecked(ghExe, ghArgs, releaseDir);
         Console.WriteLine($"[PUBLISH] Published GitHub Release {tag}");
         return 0;
     }
@@ -441,18 +461,19 @@ static partial class ReleaseScript
         File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
     }
 
-    private static void WriteReleaseNotes(string notesPath, string version, string commitSha, string arch, List<string> assets, string changelogBody)
+    private static void WriteReleaseNotes(string notesPath, string version, string sdkVersion, string commitSha, string arch, List<string> assets, string changelogBody)
     {
         string tag = $"v{version}";
         string isoX64 = $"basalt-v{version}-x64.iso";
         string isoArm64 = $"basalt-v{version}-arm64.iso";
         string secBootZip = $"basalt-v{version}-secboot.zip";
+        string normalizedChangelog = NormalizeChangelogBody(changelogBody);
         StringBuilder sb = new();
         sb.Append($"# Basalt {tag}\n\n");
         sb.Append($"- Commit: `{commitSha}`\n");
         sb.Append($"- Architectures: `{arch}`\n\n");
         sb.Append("## What Changed\n\n");
-        sb.Append(changelogBody).Append("\n\n");
+        sb.Append(normalizedChangelog).Append("\n\n");
         sb.Append("## Assets\n\n");
         foreach (string asset in assets.OrderBy(a => a, StringComparer.Ordinal))
         {
@@ -476,8 +497,40 @@ static partial class ReleaseScript
         sb.Append($"- **VirtualBox.** Create a 64-bit VM with EFI enabled and attach `{isoX64}`. Basalt runs from a RAM disk because the tested setup has no virtual IOMMU.\n");
         sb.Append($"- **VMware.** Not tested yet. Use [basalt-vmware-x64.vmx](https://github.com/obselate/Basalt/raw/{tag}/scripts/basalt-vmware-x64.vmx) as a starting profile, create an NVMe virtual disk named `basalt-x64.vmdk` next to it, and point the CD-ROM drive at `{isoX64}`.\n");
         sb.Append($"- **Secure Boot (optional).** Enroll the files in `{secBootZip}` only in VM firmware. Enrolling them on a physical machine can replace its Secure Boot keys.\n");
-        sb.Append($"- **SDK (optional).** Install `dotnet tool install -g Basalt.Sdk.Cli --version {version}` and reference `Basalt.Sdk` `{version}` for building Basalt packages.\n");
+        sb.Append($"- **SDK (optional).** Install `dotnet tool install -g Basalt.Sdk.Cli --version {sdkVersion}` and reference `Basalt.Sdk` `{sdkVersion}` for building Basalt packages.\n");
         File.WriteAllText(notesPath, sb.ToString(), new UTF8Encoding(false));
+    }
+
+    private static string NormalizeChangelogBody(string changelogBody)
+    {
+        string[] lines = changelogBody.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        int start = 0;
+        if (start < lines.Length && lines[start].StartsWith("# ", StringComparison.Ordinal))
+        {
+            start++;
+            while (start < lines.Length && string.IsNullOrWhiteSpace(lines[start]))
+            {
+                start++;
+            }
+        }
+        StringBuilder sb = new();
+        for (int i = start; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (line.StartsWith("## ", StringComparison.Ordinal))
+            {
+                sb.Append('#').Append(line);
+            }
+            else
+            {
+                sb.Append(line);
+            }
+            if (i + 1 < lines.Length)
+            {
+                sb.Append('\n');
+            }
+        }
+        return sb.ToString().Trim();
     }
 
     private static void WriteSha256Sums(string releaseDir, string sumsPath)
@@ -753,6 +806,12 @@ static partial class ReleaseScript
         return stdout.Trim();
     }
 
+    private static string ResolveGhExecutable()
+    {
+        string? overridePath = Environment.GetEnvironmentVariable("BASALT_GH_PATH");
+        return string.IsNullOrWhiteSpace(overridePath) ? "gh" : overridePath.Trim();
+    }
+
     private static bool IsToolAvailable(string fileName, IReadOnlyList<string> args)
     {
         try
@@ -796,21 +855,24 @@ static partial class ReleaseScript
             Commands:
               keygen    --keys-dir <dir>
               unsigned  --version <ver> --anchors-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--allow-dirty]
-              build     --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--skip-verify] [--allow-dirty]
+              build     --version <ver> --keys-dir <dir> --out-dir <dir> [--sdk-version <ver>] [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--upgrade-from <dir> --prev-version <ver>] [--skip-verify] [--allow-dirty]
               tag       --version <ver> [--remote <name>] [--sign] [--push] [--allow-dirty]
-              publish   --version <ver> --release-dir <dir> [--repo <owner/repo>] [--prerelease] [--draft]
-              all       --version <ver> --keys-dir <dir> --out-dir <dir> [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--skip-verify] [--allow-dirty] [--remote <name>] [--sign] [--push] [--publish] [--repo <owner/repo>] [--prerelease] [--draft]
+              publish   --version <ver> --release-dir <dir> [--repo <owner/repo>] [--prerelease] [--draft] [--no-latest]
+              all       --version <ver> --keys-dir <dir> --out-dir <dir> [--sdk-version <ver>] [--arch all|x64|arm64] [--expected-anchors <file>] [--allow-anchor-change] [--upgrade-from <dir> --prev-version <ver>] [--skip-verify] [--allow-dirty] [--remote <name>] [--sign] [--push] [--publish] [--repo <owner/repo>] [--prerelease] [--draft] [--no-latest]
             """);
     }
 
     private static bool TryParseOptions(ReadOnlySpan<string> args, out Options opts, out string? error)
     {
         string? version = null;
+        string? sdkVersion = null;
         string? keysDir = null;
         string? anchorsDir = null;
         string? expectedAnchors = null;
         string? outDir = null;
         string? releaseDir = null;
+        string? upgradeFrom = null;
+        string? prevVersion = null;
         string? arch = null;
         string? remote = null;
         string? repo = null;
@@ -822,6 +884,7 @@ static partial class ReleaseScript
         bool publish = false;
         bool prerelease = false;
         bool draft = false;
+        bool noLatest = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -830,6 +893,9 @@ static partial class ReleaseScript
             {
                 case "--version" when i + 1 < args.Length:
                     version = args[++i];
+                    break;
+                case "--sdk-version" when i + 1 < args.Length:
+                    sdkVersion = args[++i];
                     break;
                 case "--keys-dir" when i + 1 < args.Length:
                     keysDir = args[++i];
@@ -845,6 +911,12 @@ static partial class ReleaseScript
                     break;
                 case "--release-dir" when i + 1 < args.Length:
                     releaseDir = args[++i];
+                    break;
+                case "--upgrade-from" when i + 1 < args.Length:
+                    upgradeFrom = args[++i];
+                    break;
+                case "--prev-version" when i + 1 < args.Length:
+                    prevVersion = args[++i];
                     break;
                 case "--arch" when i + 1 < args.Length:
                     arch = args[++i];
@@ -879,6 +951,9 @@ static partial class ReleaseScript
                 case "--draft":
                     draft = true;
                     break;
+                case "--no-latest":
+                    noLatest = true;
+                    break;
                 default:
                     opts = default;
                     error = $"Unknown or incomplete option: {arg}";
@@ -888,11 +963,14 @@ static partial class ReleaseScript
 
         opts = new Options(
             version,
+            sdkVersion,
             keysDir,
             anchorsDir,
             expectedAnchors,
             outDir,
             releaseDir,
+            upgradeFrom,
+            prevVersion,
             arch,
             remote,
             repo,
@@ -903,7 +981,8 @@ static partial class ReleaseScript
             push,
             publish,
             prerelease,
-            draft);
+            draft,
+            noLatest);
         error = null;
         return true;
     }
@@ -913,11 +992,14 @@ static partial class ReleaseScript
 
     private readonly record struct Options(
         string? Version,
+        string? SdkVersion,
         string? KeysDir,
         string? AnchorsDir,
         string? ExpectedAnchors,
         string? OutDir,
         string? ReleaseDir,
+        string? UpgradeFrom,
+        string? PrevVersion,
         string? Arch,
         string? Remote,
         string? Repo,
@@ -928,5 +1010,6 @@ static partial class ReleaseScript
         bool Push,
         bool Publish,
         bool Prerelease,
-        bool Draft);
+        bool Draft,
+        bool NoLatest);
 }

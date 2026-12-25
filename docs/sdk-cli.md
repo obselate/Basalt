@@ -28,24 +28,26 @@ Replace `--help` with a command and its arguments. For `build`, `pack` and `run`
 ## Packing NuGet artifacts from the Base OS repository
 
 ```sh
-dotnet pack user/Sdk/Basalt.Sdk/Basalt.Sdk.csproj -c Release -p:Version=0.1.2 -o artifacts/nuget
-dotnet pack tools/Basalt.Sdk.Cli/Basalt.Sdk.Cli.csproj -c Release -p:Version=0.1.2 -o artifacts/nuget
+dotnet pack user/Sdk/Basalt.Sdk/Basalt.Sdk.csproj -c Release -p:Version=0.1.3 -o artifacts/nuget
+dotnet pack tools/Basalt.Sdk.Cli/Basalt.Sdk.Cli.csproj -c Release -p:Version=0.1.3 -o artifacts/nuget
 ```
 
 `Basalt.Sdk` bundles `Basalt.Sdk.dll`, `Basalt.Sdk.Abi.dll`, `Basalt.Sip.Heap.dll`, XML documentation and transitive MSBuild defaults. `Basalt.Sdk.Cli` bundles the precompiled Ring-3 `x64` and `arm64` runtime substrate so packages build with `dotnet` and `lld-link` (`clang` is only required when `extra_asm_*` is declared).
 
 ## Publishing releases to GitHub and NuGet.org
 
-SDK packing, verification and publishing live in [release-sdk.cs](../scripts/release-sdk.cs).
+SDK packing, verification, tagging and publishing live in [release-sdk.cs](../scripts/release-sdk.cs).
 
 ```sh
-dotnet run scripts/release-sdk.cs -- pack --version 0.1.2 --out-dir ../basalt-release/sdk-v0.1.2
-dotnet run scripts/release-sdk.cs -- publish --version 0.1.2 --sdk-dir ../basalt-release/sdk-v0.1.2 --github-tag v0.1.2
+dotnet run scripts/release-sdk.cs -- pack --version 0.1.3 --out-dir ../basalt-release/sdk-v0.1.3
+dotnet run scripts/release-sdk.cs -- tag --version 0.1.3 --remote origin --push
+dotnet run scripts/release-sdk.cs -- publish --version 0.1.3 --sdk-dir ../basalt-release/sdk-v0.1.3 --github-tag sdk-v0.1.3 --create-release --not-latest --os-version 0.1.2 --skip-nuget
 ```
 
 - `release-sdk.cs pack` packs `Basalt.Sdk.<ver>.nupkg` and `Basalt.Sdk.Cli.<ver>.nupkg`, verifies archive entries plus a dual-arch `/Brepro` and `W^X` build, and writes `SDK-SHA256SUMS`.
-- `release-sdk.cs publish` verifies checksums (`SDK-SHA256SUMS` or `SHA256SUMS`), optionally uploads the `.nupkg` assets to a GitHub Release (`--github-tag`), and pushes both packages to NuGet.org using `NUGET_API_KEY` (or `--nuget-api-key`). Pass `--skip-nuget` when delegating NuGet.org publishing to Trusted Publishing.
-- Full Base OS releases (`dotnet run scripts/release.cs -- build`) delegate to `release-sdk.cs pack` so both `.nupkg` files are staged, checksummed in `SHA256SUMS`, and uploaded with the OS release.
-- [publish-nuget.yml](../.github/workflows/publish-nuget.yml) publishes verified `.nupkg` assets from a GitHub Release to NuGet.org via NuGet Trusted Publishing (`NuGet/login@v1` with repository variable `NUGET_USER`) after verifying `SDK-SHA256SUMS` or `SHA256SUMS`.
+- `release-sdk.cs tag` creates an annotated (or `--sign`) `sdk-v<ver>` tag and optionally pushes it with `--push --remote <name>`.
+- `release-sdk.cs publish` verifies checksums (`SDK-SHA256SUMS` or `SHA256SUMS`), uploads `.nupkg` assets to an existing GitHub Release (or creates one with `--create-release`, `--not-latest`, `--os-version`, and `--notes-file`), and pushes both packages to NuGet.org using `NUGET_API_KEY` (or `--nuget-api-key`). Pass `--skip-nuget` when delegating NuGet.org publishing to Trusted Publishing.
+- Full Base OS releases (`dotnet run scripts/release.cs -- build`) delegate to `release-sdk.cs pack` (honoring `--sdk-version <ver>` when the SDK version differs from the OS version) so both `.nupkg` files are staged, checksummed in `SHA256SUMS`, and uploaded with the OS release.
+- [publish-nuget.yml](../.github/workflows/publish-nuget.yml) detects the attached `Basalt.Sdk.<ver>.nupkg` and `Basalt.Sdk.Cli.<ver>.nupkg` pair on a published GitHub Release, verifies `SDK-SHA256SUMS` or `SHA256SUMS`, and pushes to NuGet.org via NuGet Trusted Publishing (`NuGet/login@v1` with repository variable `NUGET_USER`).
 
 See [build requirements](verification.md) and the [SDK source](../user/Sdk/).

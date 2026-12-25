@@ -68,13 +68,13 @@ Use the single-file .NET 11 script [release.cs](../scripts/release.cs) on a trus
 | Goal | Command |
 | --- | --- |
 | Generate external release keys and public anchors once | `dotnet run scripts/release.cs -- keygen --keys-dir <external-keys-dir>` |
-| Verify and build signed release ISOs, OTA bundles and `SHA256SUMS` | `dotnet run scripts/release.cs -- build --version <ver> --keys-dir <external-keys-dir> --out-dir <external-out-dir> --expected-anchors <prev-anchors.txt>` |
+| Verify and build signed release ISOs, OTA bundles and `SHA256SUMS` | `dotnet run scripts/release.cs -- build --version <ver> --sdk-version <sdk-ver> --keys-dir <external-keys-dir> --out-dir <external-out-dir> --expected-anchors <prev-anchors.txt> --upgrade-from <prev-release-dir> --prev-version <prev-ver>` |
 | Verify staged release ISOs and OTA bundles offline and in live QEMU | `bash scripts/verify.sh release-iso --release-dir <external-out-dir>/release-v<ver> --version <ver> --commit <12-hex>` |
 | Reproduce unsigned Base OS hashes using public anchors only | `dotnet run scripts/release.cs -- unsigned --version <ver> --anchors-dir <public-anchors-dir> --out-dir <external-out-dir>` |
 | Create and push a release tag | `dotnet run scripts/release.cs -- tag --version <ver> --remote <remote> --sign --push` |
 | Verify `SHA256SUMS` and publish a GitHub Release | `dotnet run scripts/release.cs -- publish --version <ver> --release-dir <external-out-dir>/release-v<ver>` |
 
-Base OS OTA bundles derive monotonic anti-rollback timestamps from the semantic version (`1800000000 + major*10000000 + minor*10000 + patch*10`, giving `1800010010` for `v0.1.1`). Release builds read required release notes from `docs/releases/v<ver>.md` and run `verify.sh release-iso` automatically after staging.
+Base OS OTA bundles derive monotonic anti-rollback timestamps from the semantic version (`1800000000 + major*10000000 + minor*10000 + patch*10`, giving `1800010010` for `v0.1.1` and `1800010020` for `v0.1.2`). Release builds read required release notes from `docs/releases/v<ver>.md` and run `verify.sh release-iso` automatically after staging. Pass `--upgrade-from` and `--prev-version` together to run live cross-version OTA upgrade, downgrade refusal and `BASALT.PREV` rollback checks during the release build.
 
 UEFI Secure Boot is optional. Public enrollment certificates and `.auth` files are bundled in `basalt-v<ver>-secboot.zip` for users who choose to enroll them.
 

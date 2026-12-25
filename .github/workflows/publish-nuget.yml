@@ -52,16 +52,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          TAG_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          SDK_PKG="Basalt.Sdk.${VERSION}.nupkg"
-          CLI_PKG="Basalt.Sdk.Cli.${VERSION}.nupkg"
           OUT_DIR="/tmp/basalt-sdk-push"
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
           ASSETS="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          SDK_MATCHES="$(printf '%s\n' "$ASSETS" | grep -E '^Basalt\.Sdk\.[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\.nupkg$' || true)"
+          MATCH_COUNT="$(printf '%s\n' "$SDK_MATCHES" | sed '/^$/d' | wc -l | tr -d ' ')"
+          VERSION="$TAG_VERSION"
+          if [ "$MATCH_COUNT" -eq 1 ]; then
+            DETECTED="${SDK_MATCHES#Basalt.Sdk.}"
+            DETECTED="${DETECTED%.nupkg}"
+            if printf '%s\n' "$ASSETS" | grep -Fxq "Basalt.Sdk.Cli.${DETECTED}.nupkg"; then
+              VERSION="$DETECTED"
+            fi
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver resolved for release '$TAG': '$VERSION'" >&2
+            exit 1
+          fi
+          SDK_PKG="Basalt.Sdk.${VERSION}.nupkg"
+          CLI_PKG="Basalt.Sdk.Cli.${VERSION}.nupkg"
           if ! printf '%s\n' "$ASSETS" | grep -Fxq "$SDK_PKG" || ! printf '%s\n' "$ASSETS" | grep -Fxq "$CLI_PKG"; then
             if [ "$EVENT_NAME" = "release" ]; then
               echo "Release $TAG does not contain both $SDK_PKG and $CLI_PKG; skipping NuGet push."
@@ -94,6 +108,7 @@ jobs:
             fi
             sha256sum -c VERIFY.sha256
           )
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "has_packages=true" >> "$GITHUB_OUTPUT"
 
       - name: NuGet Login (Trusted Publishing)
@@ -106,7 +121,7 @@ jobs:
       - name: Push verified packages to NuGet.org
         if: steps.download.outputs.has_packages == 'true'
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.download.outputs.version }}
           OIDC_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
           SECRET_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |

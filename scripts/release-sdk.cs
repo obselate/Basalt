@@ -73,6 +73,7 @@ static partial class ReleaseSdkScript
             {
                 "pack" => RunPack(repoRoot, opts),
                 "verify" => RunVerify(opts),
+                "tag" => RunTag(repoRoot, opts),
                 "publish" => RunPublish(opts),
                 _ => FailUnknownCommand(command)
             };
@@ -123,6 +124,33 @@ static partial class ReleaseSdkScript
         return 0;
     }
 
+    private static int RunTag(string repoRoot, Options opts)
+    {
+        string version = NormalizeVersion(opts.Version);
+        string tag = $"sdk-v{version}";
+        EnsureCleanWorktree(repoRoot, opts.AllowDirty);
+
+        string existing = CaptureGitOutput(repoRoot, ["tag", "--list", tag]);
+        if (!string.IsNullOrEmpty(existing))
+        {
+            throw new InvalidOperationException($"Tag already exists locally: {tag}");
+        }
+
+        string tagFlag = opts.Sign ? "-s" : "-a";
+        RunChecked("git", ["tag", tagFlag, tag, "-m", $"Basalt SDK v{version}"], repoRoot);
+        Console.WriteLine($"[SDK] Created tag {tag}");
+
+        if (opts.Push)
+        {
+            string remote = RequireOption(opts.Remote, "--remote");
+            RunChecked("git", ["remote", "get-url", remote], repoRoot);
+            RunChecked("git", ["push", remote, $"refs/tags/{tag}"], repoRoot);
+            Console.WriteLine($"[SDK] Pushed {tag} to {remote}");
+        }
+
+        return 0;
+    }
+
     private static int RunPublish(Options opts)
     {
         string version = NormalizeVersion(opts.Version);
@@ -141,23 +169,103 @@ static partial class ReleaseSdkScript
 
         string sdkPkg = Path.Combine(sdkDir, $"Basalt.Sdk.{version}.nupkg");
         string cliPkg = Path.Combine(sdkDir, $"Basalt.Sdk.Cli.{version}.nupkg");
+        string ghExe = ResolveGhExecutable();
 
         if (!string.IsNullOrWhiteSpace(opts.GitHubTag))
         {
             string tag = opts.GitHubTag.Trim();
-            List<string> ghArgs = ["release", "upload", tag, sdkPkg, cliPkg];
             string sdkSums = Path.Combine(sdkDir, "SDK-SHA256SUMS");
-            if (File.Exists(sdkSums))
+            if (opts.CreateRelease)
             {
-                ghArgs.Add(sdkSums);
+                if (!File.Exists(sdkSums))
+                {
+                    WriteSdkSums(sdkDir, version, sdkSums);
+                }
+
+                string? tempNotesPath = null;
+                string notesPath;
+                if (!string.IsNullOrWhiteSpace(opts.NotesFile))
+                {
+                    notesPath = Path.GetFullPath(opts.NotesFile);
+                    if (!File.Exists(notesPath))
+                    {
+                        throw new InvalidOperationException($"Release notes file does not exist: {notesPath}");
+                    }
+                }
+                else
+                {
+                    tempNotesPath = Path.Combine(Path.GetTempPath(), $"basalt-sdk-notes-{Guid.NewGuid():N}.md");
+                    string osLine = string.IsNullOrWhiteSpace(opts.OsVersion)
+                        ? string.Empty
+                        : $" matching Basalt Base OS v{NormalizeVersion(opts.OsVersion)}";
+                    string notes = $"""
+                        # Basalt SDK v{version}
+
+                        Out-of-tree Ring-3 SDK library and self-contained CLI tool{osLine}.
+
+                        - `Basalt.Sdk.{version}.nupkg`: Ring-3 SDK library bundling `Basalt.Sdk`, `Basalt.Sdk.Abi`, `Basalt.Sip.Heap`, XML docs, and transitive build defaults.
+                        - `Basalt.Sdk.Cli.{version}.nupkg`: Self-contained `basalt-sdk` .NET tool bundling precompiled `x64` and `arm64` Ring-3 substrate binaries.
+                        - `SDK-SHA256SUMS`: SHA-256 checksums for both packages.
+
+                        Install from NuGet.org:
+
+                        ```sh
+                        dotnet tool install -g Basalt.Sdk.Cli --version {version}
+                        ```
+                        """;
+                    File.WriteAllText(tempNotesPath, notes.Replace("\r\n", "\n", StringComparison.Ordinal) + "\n", new UTF8Encoding(false));
+                    notesPath = tempNotesPath;
+                }
+
+                try
+                {
+                    List<string> ghArgs = ["release", "create", tag, sdkPkg, cliPkg, sdkSums, "--verify-tag", "--title", $"Basalt SDK v{version}", "--notes-file", notesPath];
+                    if (!string.IsNullOrWhiteSpace(opts.Repo))
+                    {
+                        ghArgs.AddRange(["--repo", opts.Repo]);
+                    }
+                    if (opts.Prerelease || version.Contains('-', StringComparison.Ordinal))
+                    {
+                        ghArgs.Add("--prerelease");
+                    }
+                    else if (!opts.Draft && opts.NotLatest)
+                    {
+                        ghArgs.Add("--latest=false");
+                    }
+                    if (opts.Draft)
+                    {
+                        ghArgs.Add("--draft");
+                    }
+                    RunChecked(ghExe, ghArgs, sdkDir);
+                    Console.WriteLine($"[SDK] Created GitHub Release {tag} for Basalt SDK v{version}");
+                }
+                finally
+                {
+                    if (tempNotesPath != null && File.Exists(tempNotesPath))
+                    {
+                        File.Delete(tempNotesPath);
+                    }
+                }
             }
-            ghArgs.Add("--clobber");
-            if (!string.IsNullOrWhiteSpace(opts.Repo))
+            else
             {
-                ghArgs.AddRange(["--repo", opts.Repo]);
+                List<string> ghArgs = ["release", "upload", tag, sdkPkg, cliPkg];
+                if (File.Exists(sdkSums))
+                {
+                    ghArgs.Add(sdkSums);
+                }
+                ghArgs.Add("--clobber");
+                if (!string.IsNullOrWhiteSpace(opts.Repo))
+                {
+                    ghArgs.AddRange(["--repo", opts.Repo]);
+                }
+                RunChecked(ghExe, ghArgs, sdkDir);
+                Console.WriteLine($"[SDK] Uploaded SDK .nupkg assets to GitHub Release {tag}");
             }
-            RunChecked("gh", ghArgs, sdkDir);
-            Console.WriteLine($"[SDK] Uploaded SDK .nupkg assets to GitHub Release {tag}");
+        }
+        else if (opts.CreateRelease)
+        {
+            throw new InvalidOperationException("--create-release requires --github-tag <tag>.");
         }
 
         if (!opts.SkipNuGet)
@@ -390,6 +498,36 @@ static partial class ReleaseSdkScript
         }
     }
 
+    private static string ResolveGhExecutable()
+    {
+        string? overridePath = Environment.GetEnvironmentVariable("BASALT_GH_PATH");
+        return string.IsNullOrWhiteSpace(overridePath) ? "gh" : overridePath.Trim();
+    }
+
+    private static string CaptureGitOutput(string workingDir, IReadOnlyList<string> args)
+    {
+        ProcessStartInfo psi = new("git")
+        {
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start git.");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({proc.ExitCode}): {stderr.Trim()}");
+        }
+        return stdout.Trim();
+    }
+
     private static string ResolveOnPath(string exeName)
     {
         string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
@@ -556,7 +694,8 @@ static partial class ReleaseSdkScript
             Commands:
               pack     --version <ver> --out-dir <dir> [--skip-verify] [--no-sums] [--allow-dirty]
               verify   --version <ver> --sdk-dir <dir>
-              publish  --version <ver> --sdk-dir <dir> [--nuget-api-key <key>] [--github-tag <tag>] [--repo <owner/repo>] [--skip-nuget] [--skip-verify]
+              tag      --version <ver> [--remote <name>] [--sign] [--push] [--allow-dirty]
+              publish  --version <ver> --sdk-dir <dir> [--nuget-api-key <key>] [--github-tag <tag>] [--create-release] [--not-latest] [--os-version <ver>] [--notes-file <path>] [--repo <owner/repo>] [--prerelease] [--draft] [--skip-nuget] [--skip-verify]
             """);
     }
 
@@ -567,7 +706,16 @@ static partial class ReleaseSdkScript
         string? sdkDir = null;
         string? nugetApiKey = null;
         string? githubTag = null;
+        string? osVersion = null;
+        string? notesFile = null;
         string? repo = null;
+        string? remote = null;
+        bool createRelease = false;
+        bool notLatest = false;
+        bool prerelease = false;
+        bool draft = false;
+        bool sign = false;
+        bool push = false;
         bool skipVerify = false;
         bool skipNuGet = false;
         bool noSums = false;
@@ -593,8 +741,35 @@ static partial class ReleaseSdkScript
                 case "--github-tag" when i + 1 < args.Length:
                     githubTag = args[++i];
                     break;
+                case "--os-version" when i + 1 < args.Length:
+                    osVersion = args[++i];
+                    break;
+                case "--notes-file" when i + 1 < args.Length:
+                    notesFile = args[++i];
+                    break;
                 case "--repo" when i + 1 < args.Length:
                     repo = args[++i];
+                    break;
+                case "--remote" when i + 1 < args.Length:
+                    remote = args[++i];
+                    break;
+                case "--create-release":
+                    createRelease = true;
+                    break;
+                case "--not-latest":
+                    notLatest = true;
+                    break;
+                case "--prerelease":
+                    prerelease = true;
+                    break;
+                case "--draft":
+                    draft = true;
+                    break;
+                case "--sign":
+                    sign = true;
+                    break;
+                case "--push":
+                    push = true;
                     break;
                 case "--skip-verify":
                     skipVerify = true;
@@ -615,7 +790,7 @@ static partial class ReleaseSdkScript
             }
         }
 
-        opts = new Options(version, outDir, sdkDir, nugetApiKey, githubTag, repo, skipVerify, skipNuGet, noSums, allowDirty);
+        opts = new Options(version, outDir, sdkDir, nugetApiKey, githubTag, osVersion, notesFile, repo, remote, createRelease, notLatest, prerelease, draft, sign, push, skipVerify, skipNuGet, noSums, allowDirty);
         error = null;
         return true;
     }
@@ -629,7 +804,16 @@ static partial class ReleaseSdkScript
         string? SdkDir,
         string? NuGetApiKey,
         string? GitHubTag,
+        string? OsVersion,
+        string? NotesFile,
         string? Repo,
+        string? Remote,
+        bool CreateRelease,
+        bool NotLatest,
+        bool Prerelease,
+        bool Draft,
+        bool Sign,
+        bool Push,
         bool SkipVerify,
         bool SkipNuGet,
         bool NoSums,
