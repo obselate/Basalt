@@ -16,8 +16,11 @@ public class ConsolePagerEditor {
     /// Maximum editable or viewable UTF-8/ASCII file size in bytes (64 KB).
     public const MaxBufferBytes int32 = 65536
 
-    /// Maximum indexed visual line entries for navigation.
+    /// Initial capacity of the indexed visual line arrays (grown dynamically as needed).
     private const MaxLineEntries int32 = 2048
+
+    /// Current allocated capacity of <see cref="_lineOffs"/> and <see cref="_lineLens"/>.
+    private var _lineCap int32 = 2048
 
     /// Current active modal state (`ModeNone`, `ModeView`, or `ModeEdit`).
     public var Mode uint32 = 0U
@@ -662,13 +665,42 @@ public class ConsolePagerEditor {
         return w
     }
 
+    /// Ensures <see cref="_lineOffs"/> and <see cref="_lineLens"/> hold at least <paramref name="needed"/> entries.
+    /// @param needed Minimum number of line index entries required.
+    private func EnsureLineCapacity(needed int32) void {
+        if needed <= _lineCap {
+            return
+        }
+        var newCap = _lineCap
+        if newCap <= 0 {
+            newCap = MaxLineEntries
+        }
+        while newCap < needed {
+            newCap = newCap * 2
+        }
+        let nextOffs = [newCap]int32{}
+        let nextLens = [newCap]int32{}
+        var j int32 = 0
+        while j < _lineCount {
+            nextOffs[j] = _lineOffs[j]
+            nextLens[j] = _lineLens[j]
+            j = j + 1
+        }
+        SipHeap.Release(_lineOffs)
+        SipHeap.Release(_lineLens)
+        _lineOffs = nextOffs
+        _lineLens = nextLens
+        _lineCap = newCap
+    }
+
     /// Recomputes line offsets, line lengths, and caret line/column coordinates from <see cref="_buf"/>.
     private func RebuildLineIndex() void {
         _lineCount = 0
         var lineStart int32 = 0
         var i int32 = 0
-        while i < _len && _lineCount < MaxLineEntries - 1 {
+        while i < _len {
             if _buf[i] == 10U {
+                EnsureLineCapacity(_lineCount + 2)
                 _lineOffs[_lineCount] = lineStart
                 _lineLens[_lineCount] = i - lineStart
                 _lineCount = _lineCount + 1
@@ -676,6 +708,7 @@ public class ConsolePagerEditor {
             }
             i = i + 1
         }
+        EnsureLineCapacity(_lineCount + 1)
         _lineOffs[_lineCount] = lineStart
         _lineLens[_lineCount] = _len - lineStart
         _lineCount = _lineCount + 1

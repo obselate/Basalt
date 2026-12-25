@@ -16,6 +16,9 @@ public class UartAnsiDecoder {
     /// Inside `ESC O` SS3 sequence awaiting final command byte (`H` or `F`).
     private const StateSs3 uint32 = 3U
 
+    /// Discarding remaining bytes of an overlong or unsupported CSI sequence until a final byte (0x40..0x7E) returns to ground.
+    private const StateCsiIgnore uint32 = 4U
+
     /// Active finite-state-machine parser state.
     private var _state uint32 = 0U
 
@@ -107,6 +110,19 @@ public class UartAnsiDecoder {
             return 0U
         }
 
+        if _state == StateCsiIgnore {
+            if b == 0x1BU {
+                _state = StateEsc
+                _csiParam = 0U
+                _csiLen = 0U
+                return 0U
+            }
+            if b >= 0x40U && b <= 0x7EU {
+                Reset()
+            }
+            return 0U
+        }
+
         if b == 0x1BU {
             _state = StateEsc
             _csiParam = 0U
@@ -116,7 +132,9 @@ public class UartAnsiDecoder {
         if b >= 48U && b <= 57U {
             _csiLen = _csiLen + 1U
             if _csiLen > 16U {
-                Reset()
+                _state = StateCsiIgnore
+                _csiParam = 0U
+                _csiLen = 0U
                 return 0U
             }
             if _csiParam < 100U {
@@ -127,8 +145,16 @@ public class UartAnsiDecoder {
         if b == 59U {
             _csiLen = _csiLen + 1U
             if _csiLen > 16U {
-                Reset()
+                _state = StateCsiIgnore
+                _csiParam = 0U
+                _csiLen = 0U
             }
+            return 0U
+        }
+        if b >= 0x20U && b <= 0x3FU {
+            _state = StateCsiIgnore
+            _csiParam = 0U
+            _csiLen = 0U
             return 0U
         }
 

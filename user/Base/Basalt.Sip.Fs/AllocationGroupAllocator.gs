@@ -17,8 +17,8 @@ public class AllocationGroupAllocator {
     /// Maximum addressable allocation groups (131,072 groups = 16 TB).
     public const MaxGroups uint64 = 131072UL
 
-    /// Maximum deferred-free extents tracked inside a single uncommitted CoW transaction.
-    private const DeferredCap int32 = 4096
+    /// Initial capacity of the dynamically growable deferred-free extent arrays.
+    private const InitialDeferredCap int32 = 256
 
     /// Shared Copy-on-Write metadata block cache.
     private let _cache MetadataBlockCache
@@ -39,10 +39,13 @@ public class AllocationGroupAllocator {
     private var _nextGroup uint64
 
     /// Starting 4 KB disk block indices of extents deferred for freeing at commit time.
-    private let _deferStart[]uint64
+    private var _deferStart[]uint64
 
     /// Block lengths of extents deferred for freeing at commit time.
-    private let _deferCount[]uint64
+    private var _deferCount[]uint64
+
+    /// Current allocated capacity of <see cref="_deferStart"/> and <see cref="_deferCount"/>.
+    private var _deferCap int32
 
     /// Current entry count stored in <see cref="_deferStart"/> and <see cref="_deferCount"/>.
     private var _deferLen int32
@@ -59,8 +62,9 @@ public class AllocationGroupAllocator {
         GroupDescRootBlk = 0UL
         AllocatedBlocks4K = 0UL
         _nextGroup = 0UL
-        _deferStart = [4096]uint64{}
-        _deferCount = [4096]uint64{}
+        _deferCap = InitialDeferredCap
+        _deferStart = [256]uint64{}
+        _deferCount = [256]uint64{}
         _deferLen = 0
         _tmpPickedBits = [4]uint64{}
     }
@@ -156,7 +160,7 @@ public class AllocationGroupAllocator {
         _deferLen = 0
     }
 
-    /// Records a freed disk extent so its bits are cleared only inside new CoW bitmaps at transaction commit time.
+    /// Records a freed disk extent so its bits are cleared only inside new CoW bitmaps at transaction commit time, growing storage dynamically with zero drops.
     /// @param startBlk Starting 4 KB disk block index (must be >= 2).
     /// @param count Number of contiguous 4 KB blocks to free on commit.
     public func DeferFreeExtent(startBlk uint64, count uint64) void {
@@ -170,11 +174,70 @@ public class AllocationGroupAllocator {
                 return
             }
         }
-        if _deferLen < DeferredCap {
-            _deferStart[_deferLen] = startBlk
-            _deferCount[_deferLen] = count
-            _deferLen = _deferLen + 1
+        if _deferLen >= _deferCap {
+            let nextCap = _deferCap * 2
+            let nextStart = [nextCap]uint64{}
+            let nextCount = [nextCap]uint64{}
+            var i int32 = 0
+            while i < _deferLen {
+                nextStart[i] = _deferStart[i]
+                nextCount[i] = _deferCount[i]
+                i = i + 1
+            }
+            let oldStart = _deferStart
+            let oldCount = _deferCount
+            _deferStart = nextStart
+            _deferCount = nextCount
+            _deferCap = nextCap
+            SipHeap.Release(oldStart)
+            SipHeap.Release(oldCount)
         }
+        _deferStart[_deferLen] = startBlk
+        _deferCount[_deferLen] = count
+        _deferLen = _deferLen + 1
+    }
+
+    /// Sorts deferred-free extents by starting block using iterative Shell sort and merges adjacent or overlapping ranges in place.
+    private func SortAndCoalesceDeferred() void {
+        if _deferLen <= 1 {
+            return
+        }
+        var gap = _deferLen >> 1
+        while gap > 0 {
+            var i = gap
+            while i < _deferLen {
+                let s = _deferStart[i]
+                let c = _deferCount[i]
+                var j = i
+                while j >= gap && _deferStart[j - gap] > s {
+                    _deferStart[j] = _deferStart[j - gap]
+                    _deferCount[j] = _deferCount[j - gap]
+                    j = j - gap
+                }
+                _deferStart[j] = s
+                _deferCount[j] = c
+                i = i + 1
+            }
+            gap = gap >> 1
+        }
+        var outIdx int32 = 0
+        var k int32 = 1
+        while k < _deferLen {
+            let curEnd = _deferStart[outIdx] + _deferCount[outIdx]
+            let nextStart = _deferStart[k]
+            let nextEnd = nextStart + _deferCount[k]
+            if nextStart <= curEnd {
+                if nextEnd > curEnd {
+                    _deferCount[outIdx] = nextEnd - _deferStart[outIdx]
+                }
+            } else {
+                outIdx = outIdx + 1
+                _deferStart[outIdx] = nextStart
+                _deferCount[outIdx] = _deferCount[k]
+            }
+            k = k + 1
+        }
+        _deferLen = outIdx + 1
     }
 
     /// Returns true when the transaction deferred-free list is approaching capacity and should commit at the RPC boundary.
@@ -313,6 +376,7 @@ public class AllocationGroupAllocator {
             }
             i = i + 1
         }
+        SortAndCoalesceDeferred()
 
         i = 0
         while i < _deferLen {

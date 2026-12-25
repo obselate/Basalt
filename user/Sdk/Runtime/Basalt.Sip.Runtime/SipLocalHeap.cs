@@ -50,6 +50,26 @@ namespace Basalt.Sip.Runtime
         internal ulong Length;
     }
 
+    /// <summary>Header and sorted free-interval entries packed inside one 4 KB large-VMO metadata page.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct LargeFreeMetaPage
+    {
+        /// <summary>Virtual address of the next 4 KB metadata page in sorted order, or 0 at the tail.</summary>
+        internal ulong NextPage;
+
+        /// <summary>Dedicated VMO capability handle backing this 4 KB metadata page.</summary>
+        internal ulong VmoHandle;
+
+        /// <summary>Number of active sorted entries stored inside this page.</summary>
+        internal int Count;
+
+        /// <summary>Reserved alignment padding.</summary>
+        internal int Reserved;
+
+        /// <summary>Raw storage for 254 sorted non-adjacent virtual address free intervals.</summary>
+        internal fixed byte EntryBytes[254 * 16];
+    }
+
     /// <summary>VMO-backed per-SIP arena and segregated free-list allocator with zero background GC threads and O(1) task-restart reclamation.</summary>
     internal static unsafe class SipLocalHeap
     {
@@ -65,8 +85,8 @@ namespace Basalt.Sip.Runtime
         /// <summary>Size class code for large (&gt; 64 KB) dedicated-VMO blocks.</summary>
         private const uint ClassLargeVmo = 0xFFu;
 
-        /// <summary>Maximum number of coalesced free VA intervals stored in the 4 KB large-VMO metadata page.</summary>
-        private const int MaxLargeFreeEntries = 256;
+        /// <summary>Maximum number of coalesced free VA intervals stored in each 4 KB large-VMO metadata page.</summary>
+        private const int MaxEntriesPerMetaPage = 254;
 
         /// <summary>Virtual base address reserved for 256 KB per-SIP heap VMO segments.</summary>
         private const ulong SegmentArenaBase = 0x0000_0040_0000_0000UL;
@@ -77,8 +97,14 @@ namespace Basalt.Sip.Runtime
         /// <summary>Maximum number of lazily mapped 256 KB segments per SIP matching the 16 GB arena (0x40_0000_0000..0x44_0000_0000).</summary>
         private const ulong MaxSegments = 65536UL;
 
-        /// <summary>Virtual base address reserved for the 4 KB large-VMO free-interval metadata page.</summary>
+        /// <summary>Virtual base address reserved for the primary 4 KB large-VMO free-interval metadata page.</summary>
         private const ulong LargeMetaBase = 0x0000_0044_0000_0000UL;
+
+        /// <summary>Virtual base address reserved for additional demand-grown 4 KB large-VMO free-interval metadata pages.</summary>
+        private const ulong LargeMetaExtraBase = 0x0000_0048_0000_0000UL;
+
+        /// <summary>Exclusive upper virtual address bound for additional large-VMO free-interval metadata pages (16 MB).</summary>
+        private const ulong LargeMetaExtraLimit = 0x0000_0049_0000_0000UL;
 
         /// <summary>Virtual base address reserved for large (&gt; 64 KB) dedicated-VMO heap blocks.</summary>
         private const ulong LargeArenaBase = 0x0000_0044_0000_1000UL;
@@ -104,11 +130,14 @@ namespace Basalt.Sip.Runtime
         /// <summary>Next virtual address for large (&gt; 64 KB) dedicated VMO mappings.</summary>
         private static ulong _largeCursor;
 
-        /// <summary>Mapped virtual base address of the 4 KB large-VMO free-interval table, or 0 until initialized.</summary>
+        /// <summary>Mapped virtual base address of the head 4 KB large-VMO free-interval page, or 0 when empty.</summary>
         private static ulong _largeFreeTable;
 
-        /// <summary>Number of active sorted entries inside <see cref="_largeFreeTable"/>.</summary>
+        /// <summary>Total number of active sorted entries across all chained large-VMO free-interval metadata pages.</summary>
         private static int _largeFreeCount;
+
+        /// <summary>True while the primary <see cref="LargeMetaBase"/> virtual page slot is mapped.</summary>
+        private static bool _headMetaBaseInUse;
 
         /// <summary>Current live allocated bytes tracked across active heap blocks.</summary>
         private static ulong _liveBytes;
@@ -203,6 +232,7 @@ namespace Basalt.Sip.Runtime
             _largeCursor = LargeArenaBase;
             _largeFreeTable = 0UL;
             _largeFreeCount = 0;
+            _headMetaBaseInUse = false;
             _liveBytes = 0UL;
             fixed (FreeListHeads12* fl = &_freeLists)
             {
@@ -218,6 +248,10 @@ namespace Basalt.Sip.Runtime
         /// <returns>Pointer to zero-initialized payload storage, or null on out-of-memory.</returns>
         internal static byte* AllocZeroed(ulong payloadBytes)
         {
+            if (payloadBytes > (LargeArenaLimit - LargeArenaBase))
+            {
+                return null;
+            }
             if (payloadBytes < 16UL)
             {
                 payloadBytes = 16UL;
@@ -269,17 +303,10 @@ namespace Basalt.Sip.Runtime
             hdr->Magic = FreeMagic;
             ulong blockSize = hdr->BlockSize;
             uint sizeClass = hdr->SizeClass;
-            if (_liveBytes >= blockSize)
-            {
-                _liveBytes -= blockSize;
-            }
-            else
-            {
-                _liveBytes = 0UL;
-            }
 
             if (sizeClass < (uint)SegregatedClassCount)
             {
+                DecrementLiveBytesLocked(blockSize);
                 fixed (FreeListHeads12* fl = &_freeLists)
                 {
                     *(ulong*)ptr = fl->Heads[sizeClass];
@@ -293,13 +320,31 @@ namespace Basalt.Sip.Runtime
                 ulong vaddr = (ulong)lhdr;
                 if (vmo != 0UL && blockSize >= Page4K)
                 {
-                    Syscall6(1UL, 0UL, vmo, vaddr, 0UL, blockSize, 0UL, out _, out _);
-                    Syscall6(3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
-                    ReleaseLargeVaIntervalLocked(vaddr, blockSize);
+                    long unmapSt = Syscall6(1UL, 0UL, vmo, vaddr, 0UL, blockSize, 0UL, out _, out _);
+                    if (unmapSt == 0L)
+                    {
+                        DecrementLiveBytesLocked(blockSize);
+                        Syscall6(3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                        ReleaseLargeVaIntervalLocked(vaddr, blockSize);
+                    }
                 }
             }
 
             ReleaseLock();
+        }
+
+        /// <summary>Subtracts <paramref name="blockSize"/> from <see cref="_liveBytes"/> with saturation at zero.</summary>
+        /// <param name="blockSize">Byte length released.</param>
+        private static void DecrementLiveBytesLocked(ulong blockSize)
+        {
+            if (_liveBytes >= blockSize)
+            {
+                _liveBytes -= blockSize;
+            }
+            else
+            {
+                _liveBytes = 0UL;
+            }
         }
 
         /// <summary>Returns the current count of live allocated bytes across the per-SIP heap.</summary>
@@ -370,7 +415,123 @@ namespace Basalt.Sip.Runtime
             return (byte*)(blockBase + (ulong)sizeof(HeapBlockHeader));
         }
 
-        /// <summary>Maps the 4 KB large-VMO free-interval metadata page lazily while holding <see cref="_heapLock"/>.</summary>
+        /// <summary>Returns a typed pointer to the sorted interval entry array inside <paramref name="page"/>.</summary>
+        /// <param name="page">Mapped 4 KB large-VMO metadata page.</param>
+        /// <returns>Pointer to the first <see cref="LargeVaFreeEntry"/> slot.</returns>
+        private static LargeVaFreeEntry* GetMetaEntries(LargeFreeMetaPage* page) => (LargeVaFreeEntry*)page->EntryBytes;
+
+        /// <summary>Checks whether <paramref name="va"/> is currently mapped in the chained metadata page list.</summary>
+        /// <param name="va">Candidate page-aligned virtual address.</param>
+        /// <returns>True when an active metadata page already owns <paramref name="va"/>.</returns>
+        private static bool IsMetaVaInUseLocked(ulong va)
+        {
+            ulong cur = _largeFreeTable;
+            while (cur != 0UL)
+            {
+                if (cur == va)
+                {
+                    return true;
+                }
+                cur = ((LargeFreeMetaPage*)cur)->NextPage;
+            }
+            return false;
+        }
+
+        /// <summary>Allocates and maps one fresh 4 KB large-VMO free-interval metadata page while holding <see cref="_heapLock"/>.</summary>
+        /// <returns>Pointer to the initialized metadata page, or null on OOM.</returns>
+        private static LargeFreeMetaPage* AllocMetaPageLocked()
+        {
+            ulong targetVa = 0UL;
+            bool useHeadSlot = !_headMetaBaseInUse;
+            if (useHeadSlot)
+            {
+                targetVa = LargeMetaBase;
+            }
+            else
+            {
+                ulong cand = LargeMetaExtraBase;
+                while (cand < LargeMetaExtraLimit)
+                {
+                    if (!IsMetaVaInUseLocked(cand))
+                    {
+                        targetVa = cand;
+                        break;
+                    }
+                    cand += Page4K;
+                }
+            }
+            if (targetVa == 0UL)
+            {
+                return null;
+            }
+            if (Syscall6(0UL, Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, out ulong vmoHandle, out _) != 0L || vmoHandle == 0UL)
+            {
+                return null;
+            }
+            if (Syscall6(1UL, 0UL, vmoHandle, targetVa, 0UL, Page4K, 3UL, out ulong mapped, out _) != 0L)
+            {
+                Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                return null;
+            }
+            if (useHeadSlot)
+            {
+                _headMetaBaseInUse = true;
+            }
+            LargeFreeMetaPage* page = (LargeFreeMetaPage*)mapped;
+            page->NextPage = 0UL;
+            page->VmoHandle = vmoHandle;
+            page->Count = 0;
+            page->Reserved = 0;
+            return page;
+        }
+
+        /// <summary>Unmaps and releases an empty 4 KB metadata page if unmapping succeeds.</summary>
+        /// <param name="prevPage">Preceding page in the linked list, or null when unlinking the head.</param>
+        /// <param name="page">Empty metadata page to unlink and release.</param>
+        private static void UnlinkAndFreeMetaPageLocked(LargeFreeMetaPage* prevPage, LargeFreeMetaPage* page)
+        {
+            ulong next = page->NextPage;
+            ulong vaddr = (ulong)page;
+            ulong vmo = page->VmoHandle;
+            if (Syscall6(1UL, 0UL, vmo, vaddr, 0UL, Page4K, 0UL, out _, out _) != 0L)
+            {
+                return;
+            }
+            if (prevPage == null)
+            {
+                _largeFreeTable = next;
+            }
+            else
+            {
+                prevPage->NextPage = next;
+            }
+            Syscall6(3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+            if (vaddr == LargeMetaBase)
+            {
+                _headMetaBaseInUse = false;
+            }
+        }
+
+        /// <summary>Removes entry <paramref name="idx"/> from <paramref name="page"/>, decrementing total count and freeing empty pages.</summary>
+        /// <param name="prevPage">Preceding metadata page, or null when <paramref name="page"/> is head.</param>
+        /// <param name="page">Target metadata page owning <paramref name="idx"/>.</param>
+        /// <param name="idx">Zero-based entry index to remove.</param>
+        private static void RemoveMetaEntryLocked(LargeFreeMetaPage* prevPage, LargeFreeMetaPage* page, int idx)
+        {
+            LargeVaFreeEntry* entries = GetMetaEntries(page);
+            page->Count--;
+            _largeFreeCount--;
+            for (int j = idx; j < page->Count; j++)
+            {
+                entries[j] = entries[j + 1];
+            }
+            if (page->Count == 0)
+            {
+                UnlinkAndFreeMetaPageLocked(prevPage, page);
+            }
+        }
+
+        /// <summary>Ensures the head 4 KB large-VMO free-interval metadata page is mapped while holding <see cref="_heapLock"/>.</summary>
         /// <returns>True when <see cref="_largeFreeTable"/> is mapped and ready.</returns>
         private static bool EnsureLargeFreeTableLocked()
         {
@@ -378,40 +539,108 @@ namespace Basalt.Sip.Runtime
             {
                 return true;
             }
-            if (Syscall6(0UL, Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, out ulong vmoHandle, out _) != 0L || vmoHandle == 0UL)
+            LargeFreeMetaPage* head = AllocMetaPageLocked();
+            if (head == null)
             {
                 return false;
             }
-            if (Syscall6(1UL, 0UL, vmoHandle, LargeMetaBase, 0UL, Page4K, 3UL, out ulong mapped, out _) != 0L)
-            {
-                Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
-                return false;
-            }
-            _largeFreeTable = mapped;
+            _largeFreeTable = (ulong)head;
             _largeFreeCount = 0;
             return true;
         }
 
-        /// <summary>Reserves a page-aligned virtual address window from the coalesced free-interval table or tail cursor.</summary>
+        /// <summary>Inserts one sorted interval into <paramref name="page"/> at <paramref name="idx"/>, splitting the page into two when full.</summary>
+        /// <param name="page">Target metadata page.</param>
+        /// <param name="idx">Insertion index in [0, page-&gt;Count].</param>
+        /// <param name="baseVa">Page-aligned interval start.</param>
+        /// <param name="length">Page-aligned interval length.</param>
+        /// <returns>True when the interval was inserted without exhausting metadata memory.</returns>
+        private static bool InsertMetaEntryLocked(LargeFreeMetaPage* page, int idx, ulong baseVa, ulong length)
+        {
+            if (page->Count >= MaxEntriesPerMetaPage)
+            {
+                LargeFreeMetaPage* right = AllocMetaPageLocked();
+                if (right == null)
+                {
+                    return false;
+                }
+                int half = MaxEntriesPerMetaPage / 2;
+                int rightCount = page->Count - half;
+                LargeVaFreeEntry* leftEntries = GetMetaEntries(page);
+                LargeVaFreeEntry* rightEntries = GetMetaEntries(right);
+                for (int j = 0; j < rightCount; j++)
+                {
+                    rightEntries[j] = leftEntries[half + j];
+                }
+                page->Count = half;
+                right->Count = rightCount;
+                right->NextPage = page->NextPage;
+                page->NextPage = (ulong)right;
+                if (idx > half)
+                {
+                    page = right;
+                    idx -= half;
+                }
+            }
+            LargeVaFreeEntry* entries = GetMetaEntries(page);
+            for (int j = page->Count; j > idx; j--)
+            {
+                entries[j] = entries[j - 1];
+            }
+            entries[idx].Base = baseVa;
+            entries[idx].Length = length;
+            page->Count++;
+            _largeFreeCount++;
+            return true;
+        }
+
+        /// <summary>Collapses any trailing free intervals adjacent to <see cref="_largeCursor"/> across chained metadata pages.</summary>
+        private static void CollapseTailIntervalsLocked()
+        {
+            while (_largeFreeTable != 0UL)
+            {
+                LargeFreeMetaPage* prev = null;
+                LargeFreeMetaPage* cur = (LargeFreeMetaPage*)_largeFreeTable;
+                while (cur->NextPage != 0UL)
+                {
+                    prev = cur;
+                    cur = (LargeFreeMetaPage*)cur->NextPage;
+                }
+                if (cur->Count <= 0)
+                {
+                    UnlinkAndFreeMetaPageLocked(prev, cur);
+                    continue;
+                }
+                LargeVaFreeEntry* entries = GetMetaEntries(cur);
+                int last = cur->Count - 1;
+                if ((entries[last].Base + entries[last].Length) != _largeCursor)
+                {
+                    return;
+                }
+                _largeCursor = entries[last].Base;
+                RemoveMetaEntryLocked(prev, cur, last);
+            }
+        }
+
+        /// <summary>Reserves a page-aligned virtual address window from the coalesced free-interval list or tail cursor.</summary>
         /// <param name="vmoBytes">Page-aligned byte length required.</param>
         /// <returns>Reserved virtual base address, or 0 when the 16 GB arena is exhausted.</returns>
         private static ulong ReserveLargeVaIntervalLocked(ulong vmoBytes)
         {
-            if (_largeFreeTable != 0UL && _largeFreeCount > 0)
+            LargeFreeMetaPage* prev = null;
+            ulong curAddr = _largeFreeTable;
+            while (curAddr != 0UL)
             {
-                LargeVaFreeEntry* entries = (LargeVaFreeEntry*)_largeFreeTable;
-                for (int i = 0; i < _largeFreeCount; i++)
+                LargeFreeMetaPage* page = (LargeFreeMetaPage*)curAddr;
+                LargeVaFreeEntry* entries = GetMetaEntries(page);
+                for (int i = 0; i < page->Count; i++)
                 {
                     if (entries[i].Length >= vmoBytes)
                     {
                         ulong baseVa = entries[i].Base;
                         if (entries[i].Length == vmoBytes)
                         {
-                            _largeFreeCount--;
-                            for (int j = i; j < _largeFreeCount; j++)
-                            {
-                                entries[j] = entries[j + 1];
-                            }
+                            RemoveMetaEntryLocked(prev, page, i);
                         }
                         else
                         {
@@ -421,6 +650,8 @@ namespace Basalt.Sip.Runtime
                         return baseVa;
                     }
                 }
+                prev = page;
+                curAddr = page->NextPage;
             }
 
             ulong targetVaddr = _largeCursor;
@@ -432,7 +663,7 @@ namespace Basalt.Sip.Runtime
             return targetVaddr;
         }
 
-        /// <summary>Returns an unmapped large-VMO virtual address range to the tail cursor or coalesced free-interval table.</summary>
+        /// <summary>Returns an unmapped large-VMO virtual address range to the tail cursor or chained coalesced free-interval list.</summary>
         /// <param name="baseVa">Page-aligned starting virtual address.</param>
         /// <param name="length">Page-aligned byte length released.</param>
         private static void ReleaseLargeVaIntervalLocked(ulong baseVa, ulong length)
@@ -444,23 +675,7 @@ namespace Basalt.Sip.Runtime
             if ((baseVa + length) == _largeCursor)
             {
                 _largeCursor = baseVa;
-                if (_largeFreeTable != 0UL)
-                {
-                    LargeVaFreeEntry* tailEntries = (LargeVaFreeEntry*)_largeFreeTable;
-                    while (_largeFreeCount > 0)
-                    {
-                        int last = _largeFreeCount - 1;
-                        if ((tailEntries[last].Base + tailEntries[last].Length) == _largeCursor)
-                        {
-                            _largeCursor = tailEntries[last].Base;
-                            _largeFreeCount--;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                }
+                CollapseTailIntervalsLocked();
                 return;
             }
             if (!EnsureLargeFreeTableLocked())
@@ -468,47 +683,93 @@ namespace Basalt.Sip.Runtime
                 return;
             }
 
-            LargeVaFreeEntry* entries = (LargeVaFreeEntry*)_largeFreeTable;
+            LargeFreeMetaPage* prevPage = null;
+            LargeFreeMetaPage* curPage = (LargeFreeMetaPage*)_largeFreeTable;
+            while (curPage->NextPage != 0UL)
+            {
+                LargeFreeMetaPage* nextCandidate = (LargeFreeMetaPage*)curPage->NextPage;
+                if (nextCandidate->Count > 0 && GetMetaEntries(nextCandidate)[0].Base > baseVa)
+                {
+                    break;
+                }
+                prevPage = curPage;
+                curPage = nextCandidate;
+            }
+
+            LargeVaFreeEntry* entries = GetMetaEntries(curPage);
             int idx = 0;
-            while (idx < _largeFreeCount && entries[idx].Base < baseVa)
+            while (idx < curPage->Count && entries[idx].Base < baseVa)
             {
                 idx++;
             }
 
-            bool mergePrev = idx > 0 && (entries[idx - 1].Base + entries[idx - 1].Length) == baseVa;
-            bool mergeNext = idx < _largeFreeCount && (baseVa + length) == entries[idx].Base;
+            LargeFreeMetaPage* leftPage = null;
+            int leftIdx = -1;
+            if (idx > 0)
+            {
+                leftPage = curPage;
+                leftIdx = idx - 1;
+            }
+            else if (prevPage != null && prevPage->Count > 0)
+            {
+                leftPage = prevPage;
+                leftIdx = prevPage->Count - 1;
+            }
+
+            LargeFreeMetaPage* rightPrevPage = null;
+            LargeFreeMetaPage* rightPage = null;
+            int rightIdx = -1;
+            if (idx < curPage->Count)
+            {
+                rightPrevPage = prevPage;
+                rightPage = curPage;
+                rightIdx = idx;
+            }
+            else if (curPage->NextPage != 0UL)
+            {
+                LargeFreeMetaPage* nextP = (LargeFreeMetaPage*)curPage->NextPage;
+                if (nextP->Count > 0)
+                {
+                    rightPrevPage = curPage;
+                    rightPage = nextP;
+                    rightIdx = 0;
+                }
+            }
+
+            bool mergePrev = false;
+            if (leftPage != null)
+            {
+                LargeVaFreeEntry* le = GetMetaEntries(leftPage);
+                mergePrev = (le[leftIdx].Base + le[leftIdx].Length) == baseVa;
+            }
+            bool mergeNext = false;
+            if (rightPage != null)
+            {
+                LargeVaFreeEntry* re = GetMetaEntries(rightPage);
+                mergeNext = (baseVa + length) == re[rightIdx].Base;
+            }
+
             if (mergePrev && mergeNext)
             {
-                entries[idx - 1].Length += length + entries[idx].Length;
-                _largeFreeCount--;
-                for (int j = idx; j < _largeFreeCount; j++)
-                {
-                    entries[j] = entries[j + 1];
-                }
+                LargeVaFreeEntry* le = GetMetaEntries(leftPage);
+                LargeVaFreeEntry* re = GetMetaEntries(rightPage);
+                le[leftIdx].Length += length + re[rightIdx].Length;
+                RemoveMetaEntryLocked(rightPrevPage, rightPage, rightIdx);
                 return;
             }
             if (mergePrev)
             {
-                entries[idx - 1].Length += length;
+                GetMetaEntries(leftPage)[leftIdx].Length += length;
                 return;
             }
             if (mergeNext)
             {
-                entries[idx].Base = baseVa;
-                entries[idx].Length += length;
+                LargeVaFreeEntry* re = GetMetaEntries(rightPage);
+                re[rightIdx].Base = baseVa;
+                re[rightIdx].Length += length;
                 return;
             }
-            if (_largeFreeCount >= MaxLargeFreeEntries)
-            {
-                return;
-            }
-            for (int j = _largeFreeCount; j > idx; j--)
-            {
-                entries[j] = entries[j - 1];
-            }
-            entries[idx].Base = baseVa;
-            entries[idx].Length = length;
-            _largeFreeCount++;
+            _ = InsertMetaEntryLocked(curPage, idx, baseVa, length);
         }
 
         /// <summary>Allocates a large (&gt; 64 KB) zeroed block backed by a dedicated VMO while holding <see cref="_heapLock"/>.</summary>

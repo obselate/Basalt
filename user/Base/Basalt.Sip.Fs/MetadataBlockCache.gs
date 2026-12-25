@@ -47,6 +47,15 @@ public class MetadataBlockCache {
     /// Open-addressed hash table mapping disk block numbers to (slot + 1), 0 for empty, or -1 for tombstone.
     private let _hashBuckets[]int32
 
+    /// Sorted dynamically growing list of current-transaction CoW blocks evicted before commit so reload preserves BornCurrentTx status.
+    private var _evictedCow[]uint64
+
+    /// Active entry count inside <see cref="_evictedCow"/>.
+    private var _evictedCowCount int32
+
+    /// Allocated capacity of <see cref="_evictedCow"/> (0 until a CoW block is evicted).
+    private var _evictedCowCap int32
+
     /// Monotonic access clock counter.
     private var _clock uint64
 
@@ -65,6 +74,9 @@ public class MetadataBlockCache {
         _slotPinDepth = [382]uint16{}
         _slotLastTick = [382]uint64{}
         _hashBuckets = [1024]int32{}
+        _evictedCow = [1]uint64{}
+        _evictedCowCount = 0
+        _evictedCowCap = 0
         _clock = 1UL
         DirtyCount = 0
     }
@@ -85,6 +97,7 @@ public class MetadataBlockCache {
             _hashBuckets[i] = 0
             i = i + 1
         }
+        _evictedCowCount = 0
         _clock = 1UL
         DirtyCount = 0
     }
@@ -115,12 +128,15 @@ public class MetadataBlockCache {
         }
     }
 
-    /// Returns true when <paramref name="diskBlk"/> was allocated during the current uncommitted CoW transaction.
+    /// Returns true when <paramref name="diskBlk"/> was allocated during the current uncommitted CoW transaction (including blocks flushed and evicted early).
     /// @param diskBlk On-disk 4 KB block index.
-    /// @returns True when <paramref name="diskBlk"/> is resident and safe for in-place CoW mutation within the active transaction.
+    /// @returns True when <paramref name="diskBlk"/> is safe for in-place CoW mutation within the active transaction.
     public func IsBornInCurrentTx(diskBlk uint64) bool {
         let slot = FindSlot(diskBlk)
-        return slot >= 0 && _slotBornCurrentTx[slot] != 0U
+        if slot >= 0 {
+            return _slotBornCurrentTx[slot] != 0U
+        }
+        return IsEvictedCowBlock(diskBlk)
     }
 
     /// Marks cache slot <paramref name="slot"/> dirty so it will be flushed before the next superblock commit.
@@ -153,6 +169,9 @@ public class MetadataBlockCache {
             return false
         }
         if _slotDiskBlk[slot] != 0UL {
+            if _slotBornCurrentTx[slot] != 0U {
+                RecordEvictedCow(_slotDiskBlk[slot])
+            }
             HashRemove(_slotDiskBlk[slot], slot)
         }
         _slotDiskBlk[slot] = 0UL
@@ -162,6 +181,11 @@ public class MetadataBlockCache {
             return false
         }
         _slotDiskBlk[slot] = diskBlk
+        _slotBornCurrentTx[slot] = if IsEvictedCowBlock(diskBlk) {
+            1U
+        } else {
+            0U
+        }
         _clock = _clock + 1UL
         _slotLastTick[slot] = _clock
         HashInsert(diskBlk, slot)
@@ -185,6 +209,9 @@ public class MetadataBlockCache {
                 return false
             }
             if _slotDiskBlk[slot] != 0UL {
+                if _slotBornCurrentTx[slot] != 0U {
+                    RecordEvictedCow(_slotDiskBlk[slot])
+                }
                 HashRemove(_slotDiskBlk[slot], slot)
             }
             _slotDiskBlk[slot] = newDiskBlk
@@ -220,6 +247,9 @@ public class MetadataBlockCache {
                 return false
             }
             if _slotDiskBlk[slot] != 0UL {
+                if _slotBornCurrentTx[slot] != 0U {
+                    RecordEvictedCow(_slotDiskBlk[slot])
+                }
                 HashRemove(_slotDiskBlk[slot], slot)
             }
             _slotDiskBlk[slot] = newDiskBlk
@@ -276,6 +306,7 @@ public class MetadataBlockCache {
             _slotBornCurrentTx[i] = 0U
             i = i + 1
         }
+        _evictedCowCount = 0
         DirtyCount = 0
     }
 
@@ -287,6 +318,7 @@ public class MetadataBlockCache {
         SipHeap.Release(_slotPinDepth)
         SipHeap.Release(_slotLastTick)
         SipHeap.Release(_hashBuckets)
+        SipHeap.Release(_evictedCow)
     }
 
     /// Looks up the resident slot index for <paramref name="diskBlk"/> in O(1) expected time.
@@ -312,23 +344,110 @@ public class MetadataBlockCache {
         return -1
     }
 
-    /// Selects an unused slot or the least-recently-used clean unpinned slot for eviction.
-    /// @returns Zero-based slot index, or -1 if every slot is dirty or pinned.
+    /// Selects an unused slot, LRU clean unpinned slot, or incrementally flushes and reuses an LRU dirty unpinned current-tx CoW slot.
+    /// @returns Zero-based slot index, or -1 if every slot is pinned or dirty writeback failed.
     private func SelectVictimSlot() int32 {
-        var bestSlot int32 = -1
-        var bestTick uint64 = 0xFFFFFFFFFFFFFFFFUL
+        var bestCleanSlot int32 = -1
+        var bestCleanTick uint64 = 0xFFFFFFFFFFFFFFFFUL
+        var bestDirtyCowSlot int32 = -1
+        var bestDirtyCowTick uint64 = 0xFFFFFFFFFFFFFFFFUL
         var i int32 = 0
         while i < SlotCapacity {
             if _slotDiskBlk[i] == 0UL && _slotPinDepth[i] == 0U {
                 return i
             }
-            if _slotDirty[i] == 0U && _slotPinDepth[i] == 0U && _slotLastTick[i] < bestTick {
-                bestTick = _slotLastTick[i]
-                bestSlot = i
+            if _slotPinDepth[i] == 0U {
+                if _slotDirty[i] == 0U {
+                    if _slotLastTick[i] < bestCleanTick {
+                        bestCleanTick = _slotLastTick[i]
+                        bestCleanSlot = i
+                    }
+                } else if _slotBornCurrentTx[i] != 0U && _slotLastTick[i] < bestDirtyCowTick {
+                    bestDirtyCowTick = _slotLastTick[i]
+                    bestDirtyCowSlot = i
+                }
             }
             i = i + 1
         }
-        return bestSlot
+        if bestCleanSlot >= 0 {
+            return bestCleanSlot
+        }
+        if bestDirtyCowSlot >= 0 {
+            SipAbi.MemoryFence()
+            if !_volume.WriteBlocks4K(SlotStagingPage(bestDirtyCowSlot), _slotDiskBlk[bestDirtyCowSlot], 1U) {
+                return -1
+            }
+            _slotDirty[bestDirtyCowSlot] = 0U
+            if DirtyCount > 0 {
+                DirtyCount = DirtyCount - 1
+            }
+            return bestDirtyCowSlot
+        }
+        return -1
+    }
+
+    /// Checks whether <paramref name="diskBlk"/> was recorded as an evicted current-transaction CoW block.
+    /// @param diskBlk On-disk 4 KB block index.
+    /// @returns True when <paramref name="diskBlk"/> belongs to the active uncommitted CoW transaction.
+    private func IsEvictedCowBlock(diskBlk uint64) bool {
+        var lo int32 = 0
+        var hi = _evictedCowCount - 1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            let v = _evictedCow[mid]
+            if v == diskBlk {
+                return true
+            }
+            if v < diskBlk {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return false
+    }
+
+    /// Inserts <paramref name="diskBlk"/> into the sorted evicted-CoW tracking array, growing capacity dynamically.
+    /// @param diskBlk On-disk 4 KB block index born in the current transaction.
+    private func RecordEvictedCow(diskBlk uint64) void {
+        var lo int32 = 0
+        var hi = _evictedCowCount - 1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            let v = _evictedCow[mid]
+            if v == diskBlk {
+                return
+            }
+            if v < diskBlk {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if _evictedCowCount >= _evictedCowCap {
+            let nextCap = if _evictedCowCap == 0 {
+                64
+            } else {
+                _evictedCowCap * 2
+            }
+            let next = [nextCap]uint64{}
+            var i int32 = 0
+            while i < _evictedCowCount {
+                next[i] = _evictedCow[i]
+                i = i + 1
+            }
+            let old = _evictedCow
+            _evictedCow = next
+            _evictedCowCap = nextCap
+            SipHeap.Release(old)
+        }
+        var j = _evictedCowCount
+        while j > lo {
+            _evictedCow[j] = _evictedCow[j - 1]
+            j = j - 1
+        }
+        _evictedCow[lo] = diskBlk
+        _evictedCowCount = _evictedCowCount + 1
     }
 
     /// Inserts (<paramref name="diskBlk"/>, <paramref name="slot"/>) into the open-addressed lookup table.

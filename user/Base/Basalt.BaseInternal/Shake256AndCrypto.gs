@@ -1,5 +1,56 @@
 package Basalt.Sip.Common
 
+import Basalt.Sip.Heap
+
+/// Per-call mutable Keccak-f[1600] sponge state ensuring thread-safe zero-contention SHAKE128 and SHAKE256 evaluation.
+public class ShakeSpongeState {
+    /// Active 25-lane Keccak-f[1600] sponge state.
+    public var St[]uint64 = [25]uint64{}
+
+    /// Keccak Theta column parity scratch array.
+    public var Bc[]uint64 = [5]uint64{}
+
+    /// Active sponge block staging buffer (up to 168-byte SHAKE128 rate).
+    public var Buf[]uint8 = [168]uint8{}
+
+    /// Active sponge rate in bytes (136 for SHAKE256, 168 for SHAKE128).
+    public var Rate int32 = 136
+
+    /// Current byte index within <see cref="Buf"/>.
+    public var Pos int32 = 0
+
+    /// Initializes a zeroed Keccak sponge state instance.
+    public init() { }
+
+    /// Zeroes all sponge lanes, parity scratch, and staging bytes.
+    public func Zero() void {
+        var i int32 = 0
+        while i < 25 {
+            St[i] = 0UL
+            i = i + 1
+        }
+        i = 0
+        while i < 5 {
+            Bc[i] = 0UL
+            i = i + 1
+        }
+        i = 0
+        while i < 168 {
+            Buf[i] = 0U
+            i = i + 1
+        }
+        Pos = 0
+    }
+
+    /// Zeroes sensitive sponge contents and releases owned heap buffers.
+    public func Release() void {
+        Zero()
+        SipHeap.Release(St)
+        SipHeap.Release(Bc)
+        SipHeap.Release(Buf)
+    }
+}
+
 /// Shared constant-time Ring-3 cryptographic primitives (FIPS 202 SHAKE128/SHAKE256, algebraic constant-time AES-128, and read-only CPU-feature-dispatched register zeroization).
 /// Keccak-f[1600] follows tiny_sha3 (MIT). See THIRD-PARTY-NOTICES.txt.
 public shared class Shake256AndCrypto {
@@ -21,38 +72,17 @@ public shared class Shake256AndCrypto {
     /// SHAKE256 sponge rate in bytes (136 bytes = 1,088 bits).
     public const Shake256Rate int32 = 136
 
-    /// Keccak-f[1600] 24-round Iota constants.
+    /// Immutable Keccak-f[1600] 24-round Iota constants.
     private var _rc[]uint64 = [24]uint64{}
 
-    /// Keccak-f[1600] Pi lane permutation indices.
+    /// Immutable Keccak-f[1600] Pi lane permutation indices.
     private var _pi[]int32 = [24]int32{}
 
-    /// Keccak-f[1600] Rho bit rotation amounts.
+    /// Immutable Keccak-f[1600] Rho bit rotation amounts.
     private var _rot[]int32 = [24]int32{}
 
-    /// Active 25-lane Keccak-f[1600] sponge state.
-    private var _st[]uint64 = [25]uint64{}
-
-    /// Keccak Theta column parity scratch array.
-    private var _bc[]uint64 = [5]uint64{}
-
-    /// Active sponge block staging buffer (up to 168-byte SHAKE128 rate).
-    private var _buf[]uint8 = [168]uint8{}
-
-    /// Active sponge rate in bytes (136 for SHAKE256, 168 for SHAKE128).
-    private var _rate int32 = 136
-
-    /// Current byte index within <see cref="_buf"/>.
-    private var _pos int32 = 0
-
-    /// True once Keccak permutation tables are initialized.
+    /// True once immutable Keccak permutation tables are initialized.
     private var _tablesReady bool = false
-
-    /// Reusable 16-byte AES state buffer for constant-time software AES-128 block encryption.
-    private var _aesSt[]uint8 = [16]uint8{}
-
-    /// Reusable 16-byte AES MixColumns temporary buffer.
-    private var _aesTmp[]uint8 = [16]uint8{}
 
     /// Initializes the Keccak-f[1600] round constants and permutation tables once.
     public func EnsureTables() void {
@@ -133,140 +163,134 @@ public shared class Shake256AndCrypto {
         _rot[21] = 61
         _rot[22] = 20
         _rot[23] = 44
+        SipAbi.MemoryFence()
         _tablesReady = true
     }
 
-    /// Resets and wipes all Keccak sponge state and scratch buffers.
-    public func ZeroSpongeState() void {
-        var i int32 = 0
-        while i < 25 {
-            _st[i] = 0UL
-            i = i + 1
-        }
-        i = 0
-        while i < 5 {
-            _bc[i] = 0UL
-            i = i + 1
-        }
-        i = 0
-        while i < 168 {
-            _buf[i] = 0U
-            i = i + 1
-        }
-        _pos = 0
-        SipAbi.MemoryFence()
-    }
-
-    /// Initializes the Keccak sponge for SHAKE128 (<paramref name="rate"/> = 168) or SHAKE256 (<paramref name="rate"/> = 136).
+    /// Initializes a caller-owned Keccak sponge for SHAKE128 (<paramref name="rate"/> = 168) or SHAKE256 (<paramref name="rate"/> = 136).
+    /// @param s Caller-owned sponge state instance.
     /// @param rate Sponge rate in bytes (168 for SHAKE128, 136 for SHAKE256).
-    public func ShakeInit(rate int32) void {
+    public func InitState(s ShakeSpongeState, rate int32) void {
         EnsureTables()
         var i int32 = 0
         while i < 25 {
-            _st[i] = 0UL
+            s.St[i] = 0UL
             i = i + 1
         }
-        _rate = rate
-        _pos = 0
+        s.Rate = rate
+        s.Pos = 0
     }
 
-    /// Absorbs <paramref name="len"/> bytes from <paramref name="data"/> starting at <paramref name="off"/> into the active SHAKE sponge.
+    /// Resets and wipes all state in a caller-owned Keccak sponge.
+    /// @param s Caller-owned sponge state instance.
+    public func ZeroState(s ShakeSpongeState) void {
+        s.Zero()
+        SipAbi.MemoryFence()
+    }
+
+    /// Absorbs <paramref name="len"/> bytes from <paramref name="data"/> starting at <paramref name="off"/> into <paramref name="s"/>.
+    /// @param s Caller-owned sponge state instance.
     /// @param data Source byte array.
     /// @param off Starting byte offset.
     /// @param len Exact number of bytes to absorb.
-    public func ShakeAbsorb(data[]uint8, off int32, len int32) void {
+    public func AbsorbState(s ShakeSpongeState, data[]uint8, off int32, len int32) void {
         var i int32 = 0
         while i < len {
-            let lane = _pos >> 3
-            let shift = (_pos & 7) << 3
-            _st[lane] = _st[lane] ^ (uint64(data[off + i]) << shift)
-            _pos = _pos + 1
-            if _pos == _rate {
-                KeccakF1600()
-                _pos = 0
+            let lane = s.Pos >> 3
+            let shift = (s.Pos & 7) << 3
+            s.St[lane] = s.St[lane] ^ (uint64(data[off + i]) << shift)
+            s.Pos = s.Pos + 1
+            if s.Pos == s.Rate {
+                KeccakF1600(s)
+                s.Pos = 0
             }
             i = i + 1
         }
     }
 
-    /// Absorbs a single byte into the active SHAKE sponge.
+    /// Absorbs a single byte into <paramref name="s"/>.
+    /// @param s Caller-owned sponge state instance.
     /// @param b Byte value to absorb.
-    public func ShakeAbsorbByte(b uint8) void {
-        let lane = _pos >> 3
-        let shift = (_pos & 7) << 3
-        _st[lane] = _st[lane] ^ (uint64(b) << shift)
-        _pos = _pos + 1
-        if _pos == _rate {
-            KeccakF1600()
-            _pos = 0
+    public func AbsorbByteState(s ShakeSpongeState, b uint8) void {
+        let lane = s.Pos >> 3
+        let shift = (s.Pos & 7) << 3
+        s.St[lane] = s.St[lane] ^ (uint64(b) << shift)
+        s.Pos = s.Pos + 1
+        if s.Pos == s.Rate {
+            KeccakF1600(s)
+            s.Pos = 0
         }
     }
 
-    /// Absorbs <paramref name="len"/> bytes directly from mapped Ring-3 virtual address <paramref name="vaddr"/> into the active SHAKE sponge.
+    /// Absorbs <paramref name="len"/> bytes directly from mapped Ring-3 virtual address <paramref name="vaddr"/> into <paramref name="s"/>.
+    /// @param s Caller-owned sponge state instance.
     /// @param vaddr Mapped readable Ring-3 virtual base address.
     /// @param len Exact byte length to absorb.
-    public func ShakeAbsorbMapped(vaddr uint64, len uint64) void {
+    public func AbsorbMappedState(s ShakeSpongeState, vaddr uint64, len uint64) void {
         var i uint64 = 0UL
         while i < len {
             let b = SipAbi.ReadU8(vaddr + i)
-            let lane = _pos >> 3
-            let shift = (_pos & 7) << 3
-            _st[lane] = _st[lane] ^ (uint64(b) << shift)
-            _pos = _pos + 1
-            if _pos == _rate {
-                KeccakF1600()
-                _pos = 0
+            let lane = s.Pos >> 3
+            let shift = (s.Pos & 7) << 3
+            s.St[lane] = s.St[lane] ^ (uint64(b) << shift)
+            s.Pos = s.Pos + 1
+            if s.Pos == s.Rate {
+                KeccakF1600(s)
+                s.Pos = 0
             }
             i = i + 1UL
         }
     }
 
-    /// Applies FIPS 202 SHAKE domain padding (`0x1F .. 0x80`) and prepares the sponge for squeezing.
-    public func ShakeFinalize() void {
-        let lane = _pos >> 3
-        let shift = (_pos & 7) << 3
-        _st[lane] = _st[lane] ^ (0x1FUL << shift)
-        let lastPos = _rate - 1
+    /// Applies FIPS 202 SHAKE domain padding (`0x1F .. 0x80`) to <paramref name="s"/> and prepares squeezing.
+    /// @param s Caller-owned sponge state instance.
+    public func FinalizeState(s ShakeSpongeState) void {
+        let lane = s.Pos >> 3
+        let shift = (s.Pos & 7) << 3
+        s.St[lane] = s.St[lane] ^ (0x1FUL << shift)
+        let lastPos = s.Rate - 1
         let lastLane = lastPos >> 3
         let lastShift = (lastPos & 7) << 3
-        _st[lastLane] = _st[lastLane] ^ (0x80UL << lastShift)
-        KeccakF1600()
-        ExtractSpongeBlock()
-        _pos = 0
+        s.St[lastLane] = s.St[lastLane] ^ (0x80UL << lastShift)
+        KeccakF1600(s)
+        ExtractSpongeBlock(s)
+        s.Pos = 0
     }
 
-    /// Squeezes <paramref name="outLen"/> bytes from the finalized SHAKE sponge into <paramref name="outBuf"/> at <paramref name="outOff"/>.
+    /// Squeezes <paramref name="outLen"/> bytes from finalized sponge <paramref name="s"/> into <paramref name="outBuf"/> at <paramref name="outOff"/>.
+    /// @param s Caller-owned sponge state instance.
     /// @param outBuf Destination byte array.
     /// @param outOff Starting destination offset.
     /// @param outLen Exact number of bytes to squeeze.
-    public func ShakeSqueeze(outBuf[]uint8, outOff int32, outLen int32) void {
+    public func SqueezeState(s ShakeSpongeState, outBuf[]uint8, outOff int32, outLen int32) void {
         var i int32 = 0
         while i < outLen {
-            if _pos == _rate {
-                KeccakF1600()
-                ExtractSpongeBlock()
-                _pos = 0
+            if s.Pos == s.Rate {
+                KeccakF1600(s)
+                ExtractSpongeBlock(s)
+                s.Pos = 0
             }
-            outBuf[outOff + i] = _buf[_pos]
-            _pos = _pos + 1
+            outBuf[outOff + i] = s.Buf[s.Pos]
+            s.Pos = s.Pos + 1
             i = i + 1
         }
     }
 
-    /// Squeezes one byte from the finalized SHAKE sponge, permuting automatically across block boundaries.
+    /// Squeezes one byte from finalized sponge <paramref name="s"/>, permuting automatically across block boundaries.
+    /// @param s Caller-owned sponge state instance.
     /// @returns Next output byte from the SHAKE XOF stream.
-    public func ShakeSqueezeByte() uint8 {
-        if _pos == _rate {
-            KeccakF1600()
-            ExtractSpongeBlock()
-            _pos = 0
+    public func SqueezeByteState(s ShakeSpongeState) uint8 {
+        if s.Pos == s.Rate {
+            KeccakF1600(s)
+            ExtractSpongeBlock(s)
+            s.Pos = 0
         }
-        let b = _buf[_pos]
-        _pos = _pos + 1
+        let b = s.Buf[s.Pos]
+        s.Pos = s.Pos + 1
         return b
     }
 
-    /// Computes one-shot FIPS 202 SHAKE256 over <paramref name="data"/> and wipes the sponge state before returning.
+    /// Computes one-shot FIPS 202 SHAKE256 over <paramref name="data"/> using a per-call sponge state and wipes it before returning.
     /// @param data Input byte array.
     /// @param off Starting offset in <paramref name="data"/>.
     /// @param len Input byte length.
@@ -274,25 +298,31 @@ public shared class Shake256AndCrypto {
     /// @param outOff Starting output offset.
     /// @param outLen Desired output byte length.
     public func Shake256Once(data[]uint8, off int32, len int32, outBuf[]uint8, outOff int32, outLen int32) void {
-        ShakeInit(Shake256Rate)
-        ShakeAbsorb(data, off, len)
-        ShakeFinalize()
-        ShakeSqueeze(outBuf, outOff, outLen)
-        ZeroSpongeState()
+        let s = ShakeSpongeState()
+        InitState(s, Shake256Rate)
+        AbsorbState(s, data, off, len)
+        FinalizeState(s)
+        SqueezeState(s, outBuf, outOff, outLen)
+        s.Release()
+        SipHeap.Release(s)
+        SipAbi.MemoryFence()
     }
 
-    /// Computes one-shot FIPS 202 SHAKE256 over mapped Ring-3 virtual memory and wipes the sponge state before returning.
+    /// Computes one-shot FIPS 202 SHAKE256 over mapped Ring-3 virtual memory using a per-call sponge state and wipes it before returning.
     /// @param vaddr Mapped readable Ring-3 virtual base address.
     /// @param len Exact byte length to hash.
     /// @param outBuf Output byte array.
     /// @param outOff Starting output offset.
     /// @param outLen Desired output byte length.
     public func Shake256MappedOnce(vaddr uint64, len uint64, outBuf[]uint8, outOff int32, outLen int32) void {
-        ShakeInit(Shake256Rate)
-        ShakeAbsorbMapped(vaddr, len)
-        ShakeFinalize()
-        ShakeSqueeze(outBuf, outOff, outLen)
-        ZeroSpongeState()
+        let s = ShakeSpongeState()
+        InitState(s, Shake256Rate)
+        AbsorbMappedState(s, vaddr, len)
+        FinalizeState(s)
+        SqueezeState(s, outBuf, outOff, outLen)
+        s.Release()
+        SipHeap.Release(s)
+        SipAbi.MemoryFence()
     }
 
     /// Compares <paramref name="len"/> bytes of <paramref name="a"/> and <paramref name="b"/> in constant time without early exit.
@@ -357,14 +387,16 @@ public shared class Shake256AndCrypto {
         Aes128EncryptBlockSoftwareCt(rk, inBlk, outBlk)
     }
 
-    /// Encrypts one 16-byte AES-128 block using strictly constant-time table-free software AES and immediately wipes internal state.
+    /// Encrypts one 16-byte AES-128 block using strictly constant-time table-free software AES with per-call working buffers.
     /// @param rk Expanded 176-byte AES-128 round-key buffer.
     /// @param inBlk 16-byte input block.
     /// @param outBlk 16-byte output block.
     public func Aes128EncryptBlockSoftwareCt(rk[]uint8, inBlk[]uint8, outBlk[]uint8) void {
+        let aesSt = [16]uint8{}
+        let aesTmp = [16]uint8{}
         var i int32 = 0
         while i < 16 {
-            _aesSt[i] = uint8(uint32(inBlk[i]) ^ uint32(rk[i]))
+            aesSt[i] = uint8(uint32(inBlk[i]) ^ uint32(rk[i]))
             i = i + 1
         }
 
@@ -372,47 +404,47 @@ public shared class Shake256AndCrypto {
         while round <= 10 {
             i = 0
             while i < 16 {
-                _aesSt[i] = SubByteConstantTime(_aesSt[i])
+                aesSt[i] = SubByteConstantTime(aesSt[i])
                 i = i + 1
             }
 
-            let t1 = _aesSt[1]
-            _aesSt[1] = _aesSt[5]
-            _aesSt[5] = _aesSt[9]
-            _aesSt[9] = _aesSt[13]
-            _aesSt[13] = t1
+            let t1 = aesSt[1]
+            aesSt[1] = aesSt[5]
+            aesSt[5] = aesSt[9]
+            aesSt[9] = aesSt[13]
+            aesSt[13] = t1
 
-            let t2 = _aesSt[2]
-            let t6 = _aesSt[6]
-            _aesSt[2] = _aesSt[10]
-            _aesSt[6] = _aesSt[14]
-            _aesSt[10] = t2
-            _aesSt[14] = t6
+            let t2 = aesSt[2]
+            let t6 = aesSt[6]
+            aesSt[2] = aesSt[10]
+            aesSt[6] = aesSt[14]
+            aesSt[10] = t2
+            aesSt[14] = t6
 
-            let t15 = _aesSt[15]
-            _aesSt[15] = _aesSt[11]
-            _aesSt[11] = _aesSt[7]
-            _aesSt[7] = _aesSt[3]
-            _aesSt[3] = t15
+            let t15 = aesSt[15]
+            aesSt[15] = aesSt[11]
+            aesSt[11] = aesSt[7]
+            aesSt[7] = aesSt[3]
+            aesSt[3] = t15
 
             if round < 10 {
                 var c int32 = 0
                 while c < 4 {
                     let p = c * 4
-                    let a0 = uint32(_aesSt[p + 0])
-                    let a1 = uint32(_aesSt[p + 1])
-                    let a2 = uint32(_aesSt[p + 2])
-                    let a3 = uint32(_aesSt[p + 3])
+                    let a0 = uint32(aesSt[p + 0])
+                    let a1 = uint32(aesSt[p + 1])
+                    let a2 = uint32(aesSt[p + 2])
+                    let a3 = uint32(aesSt[p + 3])
                     let all = a0 ^ a1 ^ a2 ^ a3
-                    _aesTmp[p + 0] = uint8(a0 ^ all ^ XtimeCt(a0 ^ a1))
-                    _aesTmp[p + 1] = uint8(a1 ^ all ^ XtimeCt(a1 ^ a2))
-                    _aesTmp[p + 2] = uint8(a2 ^ all ^ XtimeCt(a2 ^ a3))
-                    _aesTmp[p + 3] = uint8(a3 ^ all ^ XtimeCt(a3 ^ a0))
+                    aesTmp[p + 0] = uint8(a0 ^ all ^ XtimeCt(a0 ^ a1))
+                    aesTmp[p + 1] = uint8(a1 ^ all ^ XtimeCt(a1 ^ a2))
+                    aesTmp[p + 2] = uint8(a2 ^ all ^ XtimeCt(a2 ^ a3))
+                    aesTmp[p + 3] = uint8(a3 ^ all ^ XtimeCt(a3 ^ a0))
                     c = c + 1
                 }
                 i = 0
                 while i < 16 {
-                    _aesSt[i] = _aesTmp[i]
+                    aesSt[i] = aesTmp[i]
                     i = i + 1
                 }
             }
@@ -420,7 +452,7 @@ public shared class Shake256AndCrypto {
             let rkOff = round * 16
             i = 0
             while i < 16 {
-                _aesSt[i] = uint8(uint32(_aesSt[i]) ^ uint32(rk[rkOff + i]))
+                aesSt[i] = uint8(uint32(aesSt[i]) ^ uint32(rk[rkOff + i]))
                 i = i + 1
             }
             round = round + 1
@@ -428,11 +460,13 @@ public shared class Shake256AndCrypto {
 
         i = 0
         while i < 16 {
-            outBlk[i] = _aesSt[i]
-            _aesSt[i] = 0U
-            _aesTmp[i] = 0U
+            outBlk[i] = aesSt[i]
+            aesSt[i] = 0U
+            aesTmp[i] = 0U
             i = i + 1
         }
+        SipHeap.Release(aesTmp)
+        SipHeap.Release(aesSt)
     }
 
     /// Runs FIPS 202 SHAKE256, constant-time AES S-box, and FIPS 197 AES-128 software and hardware-dispatched KAT self-tests.
@@ -565,33 +599,34 @@ public shared class Shake256AndCrypto {
         }
     }
 
-    /// Executes the 24-round Keccak-f[1600] permutation in place on <see cref="_st"/>.
-    private func KeccakF1600() void {
+    /// Executes the 24-round Keccak-f[1600] permutation in place on <paramref name="s"/>.
+    /// @param s Caller-owned sponge state instance.
+    private func KeccakF1600(s ShakeSpongeState) void {
         var round int32 = 0
         while round < 24 {
             var x int32 = 0
             while x < 5 {
-                _bc[x] = _st[x] ^ _st[x + 5] ^ _st[x + 10] ^ _st[x + 15] ^ _st[x + 20]
+                s.Bc[x] = s.St[x] ^ s.St[x + 5] ^ s.St[x + 10] ^ s.St[x + 15] ^ s.St[x + 20]
                 x = x + 1
             }
             x = 0
             while x < 5 {
-                let t = _bc[(x + 4) % 5] ^ Rotl64(_bc[(x + 1) % 5], 1)
+                let t = s.Bc[(x + 4) % 5] ^ Rotl64(s.Bc[(x + 1) % 5], 1)
                 var y int32 = 0
                 while y < 25 {
-                    _st[y + x] = _st[y + x] ^ t
+                    s.St[y + x] = s.St[y + x] ^ t
                     y = y + 5
                 }
                 x = x + 1
             }
 
-            var tLane = _st[1]
+            var tLane = s.St[1]
             var i int32 = 0
             while i < 24 {
                 let j = _pi[i]
-                _bc[0] = _st[j]
-                _st[j] = Rotl64(tLane, _rot[i])
-                tLane = _bc[0]
+                s.Bc[0] = s.St[j]
+                s.St[j] = Rotl64(tLane, _rot[i])
+                tLane = s.Bc[0]
                 i = i + 1
             }
 
@@ -599,29 +634,30 @@ public shared class Shake256AndCrypto {
             while jRow < 25 {
                 x = 0
                 while x < 5 {
-                    _bc[x] = _st[jRow + x]
+                    s.Bc[x] = s.St[jRow + x]
                     x = x + 1
                 }
                 x = 0
                 while x < 5 {
-                    _st[jRow + x] = _st[jRow + x] ^ ((~_bc[(x + 1) % 5]) & _bc[(x + 2) % 5])
+                    s.St[jRow + x] = s.St[jRow + x] ^ ((~s.Bc[(x + 1) % 5]) & s.Bc[(x + 2) % 5])
                     x = x + 1
                 }
                 jRow = jRow + 5
             }
 
-            _st[0] = _st[0] ^ _rc[round]
+            s.St[0] = s.St[0] ^ _rc[round]
             round = round + 1
         }
     }
 
-    /// Copies the active rate bytes from <see cref="_st"/> into <see cref="_buf"/> in little-endian lane order.
-    private func ExtractSpongeBlock() void {
+    /// Copies the active rate bytes from <paramref name="s"/> into its staging buffer in little-endian lane order.
+    /// @param s Caller-owned sponge state instance.
+    private func ExtractSpongeBlock(s ShakeSpongeState) void {
         var i int32 = 0
-        while i < _rate {
-            let lane = _st[i >> 3]
+        while i < s.Rate {
+            let lane = s.St[i >> 3]
             let shift = (i & 7) << 3
-            _buf[i] = uint8((lane >> shift) & 0xFFUL)
+            s.Buf[i] = uint8((lane >> shift) & 0xFFUL)
             i = i + 1
         }
     }

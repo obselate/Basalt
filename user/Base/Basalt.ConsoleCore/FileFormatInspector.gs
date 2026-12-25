@@ -133,7 +133,7 @@ public shared class FileFormatInspector {
             return FormatWasm
         }
 
-        if IsValidUtf8Text(bufAddr, sampleLen) {
+        if IsValidUtf8Text(bufAddr, sampleLen, sampleLen < totalBytes) {
             return FormatUtf8Text
         }
         return FormatBinary
@@ -227,8 +227,9 @@ public shared class FileFormatInspector {
     /// Validates that all sampled bytes are well-formed UTF-8 without NUL or binary control bytes.
     /// @param bufAddr Readable virtual base address.
     /// @param sampleLen Byte length to inspect.
+    /// @param isPrefixSample True when <paramref name="sampleLen"/> is a prefix of a larger file so a trailing incomplete multibyte sequence is allowed.
     /// @returns True when the sample is clean UTF-8 text.
-    private func IsValidUtf8Text(bufAddr uint64, sampleLen uint64) bool {
+    private func IsValidUtf8Text(bufAddr uint64, sampleLen uint64, isPrefixSample bool) bool {
         var i uint64 = 0UL
         while i < sampleLen {
             let b0 = uint32(SipAbi.ReadU8(bufAddr + i))
@@ -251,7 +252,7 @@ public shared class FileFormatInspector {
             }
             if b0 >= 0xC2U && b0 <= 0xDFU {
                 if (i + 1UL) >= sampleLen {
-                    return (sampleLen - i) < 2UL
+                    return isPrefixSample && (sampleLen - i) < 2UL
                 }
                 if (uint32(SipAbi.ReadU8(bufAddr + i + 1UL)) & 0xC0U) != 0x80U {
                     return false
@@ -261,7 +262,7 @@ public shared class FileFormatInspector {
             }
             if b0 >= 0xE0U && b0 <= 0xEFU {
                 if (i + 2UL) >= sampleLen {
-                    return (sampleLen - i) < 3UL
+                    return isPrefixSample && (sampleLen - i) < 3UL
                 }
                 let b1 = uint32(SipAbi.ReadU8(bufAddr + i + 1UL))
                 let b2 = uint32(SipAbi.ReadU8(bufAddr + i + 2UL))
@@ -276,7 +277,7 @@ public shared class FileFormatInspector {
             }
             if b0 >= 0xF0U && b0 <= 0xF4U {
                 if (i + 3UL) >= sampleLen {
-                    return (sampleLen - i) < 4UL
+                    return isPrefixSample && (sampleLen - i) < 4UL
                 }
                 let b1 = uint32(SipAbi.ReadU8(bufAddr + i + 1UL))
                 let b2 = uint32(SipAbi.ReadU8(bufAddr + i + 2UL))

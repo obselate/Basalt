@@ -66,6 +66,12 @@ namespace Basalt.Sip.Common
         /// <summary>Status flag bit indicating the foreground `KindApp` explicitly wrote its exit code before terminating.</summary>
         public const uint StatusFlagExited = 1U;
 
+        /// <summary>Status flag bit indicating stdin data exceeded <see cref="StdinMaxBytes"/> and was truncated.</summary>
+        public const uint StatusFlagStdinTruncated = 2U;
+
+        /// <summary>Status flag bit indicating stdout data exceeded <see cref="StdoutMaxBytes"/> and was truncated.</summary>
+        public const uint StatusFlagStdoutTruncated = 4U;
+
         /// <summary>Zeroes an 8 KB mapped stdio VMO and writes <see cref="AppStdioMagic"/>.</summary>
         /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
         public static void InitBuffer(ulong vaddr)
@@ -130,24 +136,34 @@ namespace Basalt.Sip.Common
             return true;
         }
 
-        /// <summary>Copies up to <see cref="StdinMaxBytes"/> from <paramref name="src"/> into the stdio stdin buffer.</summary>
+        /// <summary>Copies up to <see cref="StdinMaxBytes"/> from <paramref name="src"/> into the stdio stdin buffer and records <see cref="StatusFlagStdinTruncated"/> on overflow.</summary>
         /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
         /// <param name="src">Source stdin byte array.</param>
         /// <param name="off">Starting offset inside <paramref name="src"/>.</param>
         /// <param name="len">Byte length to copy (clamped to <see cref="StdinMaxBytes"/>).</param>
-        public static void WriteStdinSlice(ulong vaddr, byte[] src, int off, int len)
+        /// <returns>Exact number of bytes copied into the stdin region.</returns>
+        public static int WriteStdinSlice(ulong vaddr, byte[] src, int off, int len)
         {
+            uint status = SipAbi.ReadU32(vaddr + OffStatusFlags) & ~StatusFlagStdinTruncated;
             if (src == null || len <= 0 || off < 0 || (off + len) > src.Length)
             {
                 SipAbi.WriteU32(vaddr + OffStdinLen, 0U);
-                return;
+                SipAbi.WriteU32(vaddr + OffStatusFlags, status);
+                return 0;
             }
-            int copyLen = (uint)len > StdinMaxBytes ? (int)StdinMaxBytes : len;
+            bool truncated = (uint)len > StdinMaxBytes;
+            int copyLen = truncated ? (int)StdinMaxBytes : len;
             for (int i = 0; i < copyLen; i++)
             {
                 SipAbi.WriteU8(vaddr + StdinOffset + (ulong)i, src[off + i]);
             }
             SipAbi.WriteU32(vaddr + OffStdinLen, (uint)copyLen);
+            if (truncated)
+            {
+                status |= StatusFlagStdinTruncated;
+            }
+            SipAbi.WriteU32(vaddr + OffStatusFlags, status);
+            return copyLen;
         }
 
         /// <summary>Resolves the mapped address and byte length of zero-based CLI argument <paramref name="argIndex"/>.</summary>
@@ -187,18 +203,49 @@ namespace Basalt.Sip.Common
             return false;
         }
 
-        /// <summary>Appends one byte to the stdout buffer inside <paramref name="vaddr"/> if space remains.</summary>
+        /// <summary>Appends one byte to the stdout buffer inside <paramref name="vaddr"/>, setting <see cref="StatusFlagStdoutTruncated"/> if full.</summary>
         /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
         /// <param name="b">Byte to append.</param>
         public static void AppendStdoutByte(ulong vaddr, byte b)
         {
+            _ = TryAppendStdoutByte(vaddr, b);
+        }
+
+        /// <summary>Attempts to append one byte to the stdout buffer inside <paramref name="vaddr"/>, setting <see cref="StatusFlagStdoutTruncated"/> on overflow.</summary>
+        /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
+        /// <param name="b">Byte to append.</param>
+        /// <returns>True when the byte was written, or false when the 5,120-byte stdout buffer was full.</returns>
+        public static bool TryAppendStdoutByte(ulong vaddr, byte b)
+        {
             uint cur = SipAbi.ReadU32(vaddr + OffStdoutLen);
             if (cur >= StdoutMaxBytes)
             {
-                return;
+                uint status = SipAbi.ReadU32(vaddr + OffStatusFlags) | StatusFlagStdoutTruncated;
+                SipAbi.WriteU32(vaddr + OffStatusFlags, status);
+                return false;
             }
             SipAbi.WriteU8(vaddr + StdoutOffset + (ulong)cur, b);
             SipAbi.WriteU32(vaddr + OffStdoutLen, cur + 1U);
+            return true;
+        }
+
+        /// <summary>Appends as many bytes as fit from <paramref name="srcAddr"/> into stdout and sets <see cref="StatusFlagStdoutTruncated"/> on overflow.</summary>
+        /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
+        /// <param name="srcAddr">Readable virtual source address.</param>
+        /// <param name="len">Requested byte length to append.</param>
+        /// <returns>Exact number of bytes written to the stdout buffer.</returns>
+        public static uint AppendStdoutBytes(ulong vaddr, ulong srcAddr, uint len)
+        {
+            uint written = 0U;
+            while (written < len)
+            {
+                if (!TryAppendStdoutByte(vaddr, SipAbi.ReadU8(srcAddr + (ulong)written)))
+                {
+                    break;
+                }
+                written++;
+            }
+            return written;
         }
 
         /// <summary>Appends an ASCII string literal to the stdout buffer inside <paramref name="vaddr"/>.</summary>
@@ -249,13 +296,14 @@ namespace Basalt.Sip.Common
             return true;
         }
 
-        /// <summary>Records the `KindApp` exit code and completion flag and issues a full memory fence.</summary>
+        /// <summary>Records the `KindApp` exit code and completion flag while preserving truncation bits, and issues a full memory fence.</summary>
         /// <param name="vaddr">Mapped writable virtual base address of the 8 KB stdio VMO.</param>
         /// <param name="exitCode">Signed 32-bit process exit code (0 indicates success).</param>
         public static void MarkExited(ulong vaddr, int exitCode)
         {
             SipAbi.WriteU32(vaddr + OffExitCode, (uint)exitCode);
-            SipAbi.WriteU32(vaddr + OffStatusFlags, StatusFlagExited);
+            uint flags = SipAbi.ReadU32(vaddr + OffStatusFlags) | StatusFlagExited;
+            SipAbi.WriteU32(vaddr + OffStatusFlags, flags);
             SipAbi.MemoryFence();
         }
     }

@@ -120,7 +120,7 @@ public shared class UsbNetBridgeDevice {
         SipAbi.MemoryFence()
         let rxRead = SipAbi.ReadU32(SharedRingVirtBase + 0x0CUL)
         let rxWrite = SipAbi.ReadU32(SharedRingVirtBase + 0x08UL)
-        if rxRead == rxWrite {
+        if rxRead == rxWrite || (rxWrite - rxRead) > InputNetworkProtocol.UsbNetSlotCount {
             return false
         }
         let slot = rxRead & InputNetworkProtocol.UsbNetSlotMask
@@ -143,11 +143,18 @@ public shared class UsbNetBridgeDevice {
     /// Advances RxReadSeq in the NET.USB shared ring to release the consumed RX frame slot.
     /// @param descIdx Slot index previously returned by <see cref="TryPopRxFrame"/>.
     public func RecycleRxBuffer(descIdx uint16) void {
-        let _ = descIdx
         if _ringVmo == 0UL {
             return
         }
+        SipAbi.MemoryFence()
         let rxRead = SipAbi.ReadU32(SharedRingVirtBase + 0x0CUL)
+        let rxWrite = SipAbi.ReadU32(SharedRingVirtBase + 0x08UL)
+        if rxRead == rxWrite || (rxWrite - rxRead) > InputNetworkProtocol.UsbNetSlotCount {
+            return
+        }
+        if uint32(descIdx) != (rxRead & InputNetworkProtocol.UsbNetSlotMask) {
+            return
+        }
         SipAbi.WriteU32(SharedRingVirtBase + 0x0CUL, rxRead + 1U)
         SipAbi.MemoryFence()
     }

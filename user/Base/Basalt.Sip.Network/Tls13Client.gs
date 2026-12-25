@@ -16,11 +16,23 @@ public shared class Tls13Client {
     /// Offset inside WorkVaddr for outbound TLS record assembly (20 KB).
     private const OffTxBuf uint64 = 0x5000UL
 
-    /// Offset inside WorkVaddr for reassembled server handshake messages (16 KB, disjoint from HttpScratchVaddr at 0xE000).
-    private const OffHsBuf uint64 = 0xA000UL
+    /// Virtual mapping base for the dynamically grown handshake reassembly VMO (disjoint from all static windows).
+    private const HsBufVaddr uint64 = 0x0000008004000000UL
 
-    /// Maximum reassembled server handshake buffer capacity in bytes (16 KB).
-    private const HsBufMax uint32 = 16384U
+    /// Initial capacity of the dynamic handshake reassembly VMO in bytes (32 KB).
+    private const HsBufInitialCap uint32 = 32768U
+
+    /// Maximum RFC 8446 handshake message buffer capacity in bytes (24-bit payload length plus 4-byte header).
+    private const HsBufMax uint32 = 16777220U
+
+    /// Backing VMO handle for the temporary handshake reassembly buffer (released after handshake completes).
+    private var _hsBufVmo uint64 = 0UL
+
+    /// Mapped byte size of the temporary handshake reassembly VMO.
+    private var _hsBufMappedBytes uint64 = 0UL
+
+    /// Active byte capacity of the temporary handshake reassembly buffer.
+    private var _hsBufCap uint32 = 0U
 
     /// Negotiated TLS 1.3 cipher suite (0x1303 = ChaCha20-Poly1305, 0x1301 = AES-128-GCM).
     public var NegotiatedCipher uint16 = 0U
@@ -203,12 +215,84 @@ public shared class Tls13Client {
         return true
     }
 
-    /// Releases the 64 KB TLS working VMO during NET.EXE shutdown.
+    /// Releases the 64 KB TLS working VMO and any temporary handshake VMO during NET.EXE shutdown.
     public func Shutdown() void {
+        ReleaseHsBuf()
         if _workVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, _workVmo, WorkVaddr, 0UL, WorkVmoBytes)
             let _ = SipAbi.CapRevoke(_workVmo, 1UL)
             _workVmo = 0UL
+        }
+    }
+
+    /// Ensures the temporary handshake reassembly VMO holds at least <paramref name="needed"/> bytes, growing up to RFC 8446's 24-bit message limit.
+    /// @param needed Required total capacity in bytes.
+    /// @param preserveBytes Existing prefix length to preserve when growing.
+    /// @returns True when the mapped handshake buffer has at least <paramref name="needed"/> bytes.
+    private func EnsureHsBufCapacity(needed uint32, preserveBytes uint32) bool {
+        if needed > HsBufMax {
+            return false
+        }
+        if _hsBufVmo != 0UL && needed <= _hsBufCap {
+            return true
+        }
+        var targetCap = if _hsBufCap == 0U {
+            HsBufInitialCap
+        } else {
+            _hsBufCap
+        }
+        while targetCap < needed {
+            if targetCap >= HsBufMax {
+                targetCap = HsBufMax
+                break
+            }
+            let doubled = uint64(targetCap) * 2UL
+            targetCap = if doubled > uint64(HsBufMax) {
+                HsBufMax
+            } else {
+                uint32(doubled)
+            }
+        }
+        let pageBytes = (uint64(targetCap) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var newVmo uint64 = 0UL
+        if SipAbi.VmoCreate(pageBytes, out newVmo) != 0L {
+            return false
+        }
+        let stageVaddr = HsBufVaddr + pageBytes
+        var mapped uint64 = 0UL
+        if _hsBufVmo != 0UL {
+            if SipAbi.VmoMap(0UL, newVmo, stageVaddr, 0UL, pageBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(newVmo, 1UL)
+                return false
+            }
+            if preserveBytes > 0U {
+                SipAbi.MemCopy(stageVaddr, HsBufVaddr, uint64(preserveBytes))
+            }
+            let _ = SipAbi.VmoUnmap(0UL, newVmo, stageVaddr, 0UL, pageBytes)
+            let _ = SipAbi.VmoUnmap(0UL, _hsBufVmo, HsBufVaddr, 0UL, _hsBufMappedBytes)
+            let _ = SipAbi.CapRevoke(_hsBufVmo, 1UL)
+            _hsBufVmo = 0UL
+            _hsBufMappedBytes = 0UL
+            _hsBufCap = 0U
+        }
+        if SipAbi.VmoMap(0UL, newVmo, HsBufVaddr, 0UL, pageBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(newVmo, 1UL)
+            return false
+        }
+        _hsBufVmo = newVmo
+        _hsBufMappedBytes = pageBytes
+        _hsBufCap = uint32(pageBytes)
+        return true
+    }
+
+    /// Unmaps and revokes the temporary handshake reassembly VMO after handshake completion or failure.
+    private func ReleaseHsBuf() void {
+        if _hsBufVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _hsBufVmo, HsBufVaddr, 0UL, _hsBufMappedBytes)
+            let _ = SipAbi.CapRevoke(_hsBufVmo, 1UL)
+            _hsBufVmo = 0UL
+            _hsBufMappedBytes = 0UL
+            _hsBufCap = 0U
         }
     }
 
@@ -270,7 +354,25 @@ public shared class Tls13Client {
     /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
     /// @param flags Request flags controlling cipher suite selection and Root CA pinning.
     /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    /// Executes the TLS 1.3 handshake over an already-connected TCP session and always releases the temporary handshake reassembly VMO on exit.
+    /// @param sniAddr SNI hostname virtual address.
+    /// @param sniLen SNI hostname byte length.
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags controlling cipher suite selection and Root CA pinning.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
     private func RunConnectedHandshake(sniAddr uint64, sniLen uint32, rootCaPub[]uint8, flags uint32) int32 {
+        let st = RunConnectedHandshakeInner(sniAddr, sniLen, rootCaPub, flags)
+        ReleaseHsBuf()
+        return st
+    }
+
+    /// Inner TLS 1.3 handshake driver operating over the dynamically grown handshake reassembly VMO.
+    /// @param sniAddr SNI hostname virtual address.
+    /// @param sniLen SNI hostname byte length.
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags controlling cipher suite selection and Root CA pinning.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    private func RunConnectedHandshakeInner(sniAddr uint64, sniLen uint32, rootCaPub[]uint8, flags uint32) int32 {
         NegotiatedCipher = 0U
         _readSeq = 0UL
         _writeSeq = 0UL
@@ -279,6 +381,10 @@ public shared class Tls13Client {
         _eof = false
         _appUnreadOff = 0U
         _appUnreadLen = 0U
+        if !EnsureHsBufCapacity(HsBufInitialCap, 0U) {
+            TcpConnection.Close()
+            return SipServiceProtocol.RpcErrNoSpace
+        }
 
         if !GenerateEntropy32(0x4B455931UL, _clientPriv) ||
             !GenerateEntropy32(0x524E4431UL, _clientRandom) ||
@@ -328,21 +434,21 @@ public shared class Tls13Client {
                 TcpConnection.Close()
                 return SipServiceProtocol.RpcErrTlsHandshakeFailed
             }
-            if (hsLen + recLen) > HsBufMax {
+            if (hsLen + recLen) > HsBufMax || !EnsureHsBufCapacity(hsLen + recLen, hsLen) {
                 TcpConnection.Close()
                 return SipServiceProtocol.RpcErrTlsHandshakeFailed
             }
-            SipAbi.MemCopy(WorkVaddr + OffHsBuf + uint64(hsLen), WorkVaddr + OffRecBuf, uint64(recLen))
+            SipAbi.MemCopy(HsBufVaddr + uint64(hsLen), WorkVaddr + OffRecBuf, uint64(recLen))
             hsLen = hsLen + recLen
             if hsLen >= 4U {
-                let shBodyLen = ReadBe24Addr(WorkVaddr + OffHsBuf + 1UL)
+                let shBodyLen = ReadBe24Addr(HsBufVaddr + 1UL)
                 if hsLen >= (4U + shBodyLen) {
                     break
                 }
             }
         }
 
-        let shAddr = WorkVaddr + OffHsBuf
+        let shAddr = HsBufVaddr
         if SipAbi.ReadU8(shAddr) != 2U {
             TcpConnection.Close()
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
@@ -398,8 +504,8 @@ public shared class Tls13Client {
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
             }
-            let msgType = SipAbi.ReadU8(WorkVaddr + OffHsBuf + uint64(bufOff))
-            let bodyLen = ReadBe24Addr(WorkVaddr + OffHsBuf + uint64(bufOff + 1U))
+            let msgType = SipAbi.ReadU8(HsBufVaddr + uint64(bufOff))
+            let bodyLen = ReadBe24Addr(HsBufVaddr + uint64(bufOff + 1U))
             let totalMsg = 4U + bodyLen
             if totalMsg > HsBufMax {
                 TcpConnection.Close()
@@ -412,7 +518,7 @@ public shared class Tls13Client {
                 }
             }
 
-            let msgAddr = WorkVaddr + OffHsBuf + uint64(bufOff)
+            let msgAddr = HsBufVaddr + uint64(bufOff)
             if msgType == 8U {
                 if gotEe {
                     TcpConnection.Close()
@@ -609,14 +715,14 @@ public shared class Tls13Client {
         TcpConnection.Close()
     }
 
-    /// Reads one encrypted handshake record and appends it to <see cref="OffHsBuf"/>, skipping ChangeCipherSpec records.
-    /// @param bufOff Current read offset inside OffHsBuf.
-    /// @param bufLen Current valid length inside OffHsBuf.
+    /// Reads one encrypted handshake record and appends it to <see cref="HsBufVaddr"/>, growing dynamically up to HsBufMax and skipping ChangeCipherSpec records.
+    /// @param bufOff Current read offset inside HsBufVaddr.
+    /// @param bufLen Current valid length inside HsBufVaddr.
     /// @returns True when handshake bytes were appended cleanly.
     private func AppendHandshakeRecord(ref bufOff uint32, ref bufLen uint32) bool {
         if bufOff > 0U && bufOff < bufLen {
             let rem = bufLen - bufOff
-            SipAbi.MemCopy(WorkVaddr + OffHsBuf, WorkVaddr + OffHsBuf + uint64(bufOff), uint64(rem))
+            SipAbi.MemCopy(HsBufVaddr, HsBufVaddr + uint64(bufOff), uint64(rem))
             bufOff = 0U
             bufLen = rem
         } else if bufOff == bufLen {
@@ -637,10 +743,10 @@ public shared class Tls13Client {
                 }
                 continue
             }
-            if recType != 22U || (bufLen + recLen) > HsBufMax {
+            if recType != 22U || (bufLen + recLen) > HsBufMax || !EnsureHsBufCapacity(bufLen + recLen, bufLen) {
                 return false
             }
-            SipAbi.MemCopy(WorkVaddr + OffHsBuf + uint64(bufLen), WorkVaddr + OffRecBuf, uint64(recLen))
+            SipAbi.MemCopy(HsBufVaddr + uint64(bufLen), WorkVaddr + OffRecBuf, uint64(recLen))
             bufLen = bufLen + recLen
             return true
         }

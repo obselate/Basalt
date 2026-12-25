@@ -70,8 +70,8 @@ public shared class HttpsClient {
     /// Active path staging array (preserved across redirect handshakes, 8 KB per RFC 9110 Section 4.1).
     private var _curPath[]uint8 = [8192]uint8{}
 
-    /// Parsed Location header value staging array.
-    private var _locBuf[]uint8 = [8448]uint8{}
+    /// Parsed Location header value staging array grown dynamically up to MaxLocationBytes.
+    private var _locBuf[]uint8 = [640]uint8{}
 
     /// Executes a one-shot authenticated HTTPS GET request over TLS 1.3 (IPv4 or IPv6) with bounded redirect following and writes the decoded response body directly into <paramref name="outVaddr"/>.
     /// @param dstIp Resolved server IPv4 address (or 0 to resolve via DNS).
@@ -310,7 +310,7 @@ public shared class HttpsClient {
             var contentLen uint64 = UnknownContentLength
             var isChunked = false
             var locLen uint32 = 0U
-            if !ParseHeaders(hdrBuf, uint32(sepPos), out contentLen, out isChunked, _locBuf, out locLen) {
+            if !ParseHeaders(hdrBuf, uint32(sepPos), out contentLen, out isChunked, out locLen) {
                 Tls13Client.Close()
                 return SipServiceProtocol.RpcErrIo
             }
@@ -680,8 +680,20 @@ public shared class HttpsClient {
 
         var pos uint32 = 8U
         let hostStart = pos
-        while pos < locLen && loc[int32(pos)] != 0x2FU && loc[int32(pos)] != 0x3AU {
+        if pos < locLen && loc[int32(pos)] == 0x5BU {
             pos = pos + 1U
+            let innerStart = pos
+            while pos < locLen && loc[int32(pos)] != 0x5DU {
+                pos = pos + 1U
+            }
+            if pos >= locLen || pos == innerStart {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            pos = pos + 1U
+        } else {
+            while pos < locLen && loc[int32(pos)] != 0x2FU && loc[int32(pos)] != 0x3AU {
+                pos = pos + 1U
+            }
         }
         let newHostLen = pos - hostStart
         if newHostLen == 0U || newHostLen > 253U {
@@ -813,20 +825,18 @@ public shared class HttpsClient {
         return (uint32(d0 - 0x30U) * 100U) + (uint32(d1 - 0x30U) * 10U) + uint32(d2 - 0x30U)
     }
 
-    /// Scans HTTP/1.1 header lines for `Content-Length`, `Transfer-Encoding: chunked`, and `Location`, rejecting conflicting or malformed framing headers.
+    /// Scans HTTP/1.1 header lines for `Content-Length`, `Transfer-Encoding: chunked`, and `Location`, rejecting conflicting or malformed framing headers and oversized Location values.
     /// @param buf Mapped header buffer virtual address.
     /// @param len Header byte length (excluding final CRLFCRLF).
     /// @param outContentLength Receives parsed 64-bit Content-Length or <see cref="UnknownContentLength"/>.
-    /// @param outChunked Receives true when Transfer-Encoding includes "chunked".
-    /// @param outLocBuf Destination array for trimmed `Location` header value.
-    /// @param outLocLen Receives byte length written to <paramref name="outLocBuf"/>.
-    /// @returns True when header framing is unambiguous and well-formed, false on smuggling or overflow anomalies.
+    /// @param outChunked Receives true when Transfer-Encoding includes an exact "chunked" token.
+    /// @param outLocLen Receives byte length written to <see cref="_locBuf"/>.
+    /// @returns True when header framing is unambiguous and well-formed, false on smuggling, overflow, or oversized Location anomalies.
     private func ParseHeaders(
         buf uint64,
         len uint32,
         out outContentLength uint64,
         out outChunked bool,
-        outLocBuf[]uint8,
         out outLocLen uint32
     ) bool {
         outContentLength = UnknownContentLength
@@ -877,7 +887,7 @@ public shared class HttpsClient {
                 outContentLength = val
                 sawContentLength = true
             } else if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "transfer-encoding:") {
-                if ContainsIgnoreCase(buf + uint64(pos + 18U), lineLen - 18U, "chunked") {
+                if HasTransferEncodingToken(buf + uint64(pos + 18U), lineLen - 18U, "chunked") {
                     outChunked = true
                 }
             } else if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "location:") {
@@ -894,10 +904,27 @@ public shared class HttpsClient {
                     vEnd = vEnd - 1U
                 }
                 let rawLen = vEnd - vPos
-                if rawLen > 0U && rawLen <= MaxLocationBytes {
+                if rawLen > MaxLocationBytes {
+                    return false
+                }
+                if rawLen > 0U {
+                    if rawLen > uint32(_locBuf.Length) {
+                        var newCap = uint32(_locBuf.Length)
+                        while newCap < rawLen && newCap < MaxLocationBytes {
+                            let doubled = newCap * 2U
+                            newCap = if doubled > MaxLocationBytes {
+                                MaxLocationBytes
+                            } else {
+                                doubled
+                            }
+                        }
+                        let grown = [int32(newCap)]uint8{}
+                        SipHeap.Release(_locBuf)
+                        _locBuf = grown
+                    }
                     var li uint32 = 0U
                     while li < rawLen {
-                        outLocBuf[int32(li)] = SipAbi.ReadU8(buf + uint64(vPos + li))
+                        _locBuf[int32(li)] = SipAbi.ReadU8(buf + uint64(vPos + li))
                         li = li + 1U
                     }
                     outLocLen = rawLen
@@ -906,6 +933,37 @@ public shared class HttpsClient {
             pos = lineEnd + 1U
         }
         return !(outChunked && sawContentLength)
+    }
+
+    /// Checks whether a comma-separated HTTP Transfer-Encoding header value contains an exact trimmed case-insensitive token match.
+    /// @param addr Starting virtual address of the header value slice.
+    /// @param len Byte length of the header value slice.
+    /// @param token Lowercase ASCII token literal to match.
+    /// @returns True when an exact comma-delimited token matches <paramref name="token"/>.
+    private func HasTransferEncodingToken(addr uint64, len uint32, token string) bool {
+        var pos uint32 = 0U
+        while pos <= len {
+            var tokEnd = pos
+            while tokEnd < len && SipAbi.ReadU8(addr + uint64(tokEnd)) != 0x2CU {
+                tokEnd = tokEnd + 1U
+            }
+            var tStart = pos
+            var tEnd = tokEnd
+            while tStart < tEnd &&
+                (SipAbi.ReadU8(addr + uint64(tStart)) == 0x20U || SipAbi.ReadU8(addr + uint64(tStart)) == 0x09U) {
+                tStart = tStart + 1U
+            }
+            while tEnd > tStart &&
+                (SipAbi.ReadU8(addr + uint64(tEnd - 1U)) == 0x20U || SipAbi.ReadU8(addr + uint64(tEnd - 1U)) == 0x09U) {
+                tEnd = tEnd - 1U
+            }
+            if (tEnd - tStart) == uint32(token.Length) &&
+                StartsWithIgnoreCase(addr + uint64(tStart), tEnd - tStart, token) {
+                return true
+            }
+            pos = tokEnd + 1U
+        }
+        return false
     }
 
     /// Checks that every byte in <paramref name="buf"/> is printable non-whitespace ASCII (0x21..0x7E) to block HTTP CRLF and header injection.

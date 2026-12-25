@@ -23,8 +23,8 @@ public class InodeTree {
     /// Maximum supported dynamic inode identifier (512 L1 x 512 leaves x 32 inodes - 1).
     public const MaxInodeId uint32 = 8388607U
 
-    /// Capacity of the O(1) recently freed inode recycling stack.
-    private const FreeStackCap int32 = 2048
+    /// Initial capacity of the dynamically growable inode recycling stack.
+    private const InitialFreeStackCap int32 = 2048
 
     /// Shared zero-copy Copy-on-Write metadata block cache.
     private let _cache MetadataBlockCache
@@ -41,11 +41,17 @@ public class InodeTree {
     /// Exact count of active directory and regular-file inodes on the volume.
     public var LiveInodeCount uint64
 
-    /// Recycle stack of freed user inode identifiers (> 6) for fast O(1) reuse.
-    private let _freeStack[]uint32
+    /// Dynamically growable recycle stack of freed user inode identifiers (> 6) for O(1) reuse.
+    private var _freeStack[]uint32
+
+    /// Allocated capacity of <see cref="_freeStack"/>.
+    private var _freeCap int32
 
     /// Current entry count stored in <see cref="_freeStack"/>.
     private var _freeTop int32
+
+    /// Roving inode ID cursor used when scanning the radix tree after <see cref="NextInodeId"/> reaches <see cref="MaxInodeId"/>.
+    private var _scanCursor uint32
 
     /// Initializes a new dynamic Copy-on-Write inode tree bound to <paramref name="cache"/> and <paramref name="alloc"/>.
     /// @param cache Metadata block cache.
@@ -56,8 +62,10 @@ public class InodeTree {
         RootBlk = 0UL
         NextInodeId = 1UL
         LiveInodeCount = 0UL
+        _freeCap = InitialFreeStackCap
         _freeStack = [2048]uint32{}
         _freeTop = 0
+        _scanCursor = 7U
     }
 
     /// Allocates an empty Level-2 inode radix root block for a freshly formatted volume.
@@ -86,7 +94,7 @@ public class InodeTree {
         _freeTop = 0
     }
 
-    /// Allocates the next available inode identifier, reusing recently unlinked IDs before advancing <see cref="NextInodeId"/>.
+    /// Allocates the next available inode identifier, reusing recently unlinked IDs before advancing <see cref="NextInodeId"/> or scanning the radix tree.
     /// @returns Allocated one-based inode identifier, or 0 if exhausted.
     public func AllocateInodeId() uint32 {
         while _freeTop > 0 {
@@ -101,16 +109,59 @@ public class InodeTree {
             NextInodeId = NextInodeId + 1UL
             return id
         }
+        return ScanForFreeInode()
+    }
+
+    /// Scans the inode radix tree starting from <see cref="_scanCursor"/> to reclaim any free inode slot once <see cref="NextInodeId"/> reaches <see cref="MaxInodeId"/>.
+    /// @returns Available inode identifier (> 6), or 0 when every slot is occupied.
+    private func ScanForFreeInode() uint32 {
+        var scanned uint32 = 0U
+        let total = MaxInodeId - 6U
+        var cur = if _scanCursor < 7U || _scanCursor > MaxInodeId {
+            7U
+        } else {
+            _scanCursor
+        }
+        while scanned < total {
+            if ReadInodeKind(cur) == KindFree {
+                _scanCursor = if cur >= MaxInodeId {
+                    7U
+                } else {
+                    cur + 1U
+                }
+                return cur
+            }
+            cur = if cur >= MaxInodeId {
+                7U
+            } else {
+                cur + 1U
+            }
+            scanned = scanned + 1U
+        }
         return 0U
     }
 
-    /// Returns a freed inode identifier (> 6) to the fast recycle stack.
+    /// Returns a freed inode identifier (> 6) to the dynamically growing recycle stack without dropping entries.
     /// @param inodeId Freed inode identifier.
     public func RecycleInodeId(inodeId uint32) void {
-        if inodeId > 6U && _freeTop < FreeStackCap {
-            _freeStack[_freeTop] = inodeId
-            _freeTop = _freeTop + 1
+        if inodeId <= 6U || inodeId > MaxInodeId {
+            return
         }
+        if _freeTop >= _freeCap {
+            let nextCap = _freeCap * 2
+            let next = [nextCap]uint32{}
+            var i int32 = 0
+            while i < _freeTop {
+                next[i] = _freeStack[i]
+                i = i + 1
+            }
+            let old = _freeStack
+            _freeStack = next
+            _freeCap = nextCap
+            SipHeap.Release(old)
+        }
+        _freeStack[_freeTop] = inodeId
+        _freeTop = _freeTop + 1
     }
 
     /// Resolves <paramref name="inodeId"/> read-only through the 3-level inode radix tree without allocating blocks.
@@ -168,7 +219,26 @@ public class InodeTree {
     /// @returns True when the inode is an active directory.
     public func IsLiveDirectory(inodeId uint32) bool -> ReadInodeKind(inodeId) == KindDirectory
 
-    /// Checks whether <paramref name="targetInode"/> lies within the directory subtree rooted at <paramref name="scopedRootInode"/> (cycle-guarded at 64 hops).
+    /// Reads the parent inode of a live non-self-parented inode, or returns 0 when absent, freed, or root-terminated.
+    /// @param inodeId One-based inode identifier.
+    /// @returns Parent inode identifier, or 0 if traversal stops.
+    private func ReadLiveParent(inodeId uint32) uint32 {
+        var slot int32 = -1
+        var recVaddr uint64 = 0UL
+        if !ReadInode(inodeId, out slot, out recVaddr) {
+            return 0U
+        }
+        if SipAbi.ReadU32(recVaddr + 0x08UL) == KindFree {
+            return 0U
+        }
+        let parent = uint32(SipAbi.ReadU64(recVaddr + 0x10UL))
+        if parent == 0U || parent == inodeId {
+            return 0U
+        }
+        return parent
+    }
+
+    /// Checks whether <paramref name="targetInode"/> lies within the directory subtree rooted at <paramref name="scopedRootInode"/> using Floyd cycle detection with no arbitrary depth limit.
     /// @param targetInode Target file or directory inode identifier.
     /// @param scopedRootInode Allowed subtree root directory inode identifier.
     /// @returns True when <paramref name="targetInode"/> equals or descends from <paramref name="scopedRootInode"/>.
@@ -176,29 +246,38 @@ public class InodeTree {
         if targetInode == 0U || scopedRootInode == 0U {
             return false
         }
-        if scopedRootInode == 1U {
+        if scopedRootInode == 1U || targetInode == scopedRootInode {
             return true
         }
-        var cur = targetInode
-        var hops int32 = 0
-        while hops < 64 {
-            if cur == scopedRootInode {
+        var slow = targetInode
+        var fast = targetInode
+        while true {
+            let f1 = ReadLiveParent(fast)
+            if f1 == 0U {
+                return false
+            }
+            if f1 == scopedRootInode {
                 return true
             }
-            var slot int32 = -1
-            var recVaddr uint64 = 0UL
-            if !ReadInode(cur, out slot, out recVaddr) {
+            let f2 = ReadLiveParent(f1)
+            if f2 == 0U {
                 return false
             }
-            if SipAbi.ReadU32(recVaddr + 0x08UL) == KindFree {
+            if f2 == scopedRootInode {
+                return true
+            }
+            let s1 = ReadLiveParent(slow)
+            if s1 == 0U {
                 return false
             }
-            let parent = uint32(SipAbi.ReadU64(recVaddr + 0x10UL))
-            if parent == 0U || parent == cur {
+            if s1 == scopedRootInode {
+                return true
+            }
+            if s1 == f2 {
                 return false
             }
-            cur = parent
-            hops = hops + 1
+            slow = s1
+            fast = f2
         }
         return false
     }

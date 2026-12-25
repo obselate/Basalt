@@ -278,7 +278,7 @@ public shared class AhciController {
         let cmd0 = SipAbi.ReadU32(portBase + 0x18UL)
         SipAbi.WriteU32(portBase + 0x18UL, cmd0 & 0xFFFFFFFEU)
         let waitBudget = if tscHz >= 1000000UL {
-            tscHz / 4UL
+            tscHz / 2UL
         } else {
             500000000UL
         }
@@ -292,6 +292,67 @@ public shared class AhciController {
         while (SipAbi.ReadU32(portBase + 0x18UL) & 0x4000U) != 0U && SipAbi.ReadTsc() < d2 {
             let _ = SipAbi.ThreadYield()
         }
+    }
+
+    /// Executes AHCI 1.3.1 Section 6.2.2 fatal error recovery after TFES, HBFS, HBDS, or IFS by stopping ST, clearing error status, issuing COMRESET if still busy, and restarting FRE and ST.
+    /// @param abarVirt Mapped ABAR virtual base address.
+    /// @param portBase Mapped active port register base address.
+    /// @param portBit Single-bit port mask for global HBA.IS clearing.
+    /// @param tscHz Calibrated platform TSC frequency in Hz.
+    private func RecoverPortFatalError(abarVirt uint64, portBase uint64, portBit uint32, tscHz uint64) void {
+        let waitBudget = if tscHz >= 1000000UL {
+            tscHz / 2UL
+        } else {
+            500000000UL
+        }
+        let cmd0 = SipAbi.ReadU32(portBase + 0x18UL)
+        SipAbi.WriteU32(portBase + 0x18UL, cmd0 & 0xFFFFFFFEU)
+        SipAbi.MemoryFence()
+        let crDeadline = SipAbi.ReadTsc() + waitBudget
+        while (SipAbi.ReadU32(portBase + 0x18UL) & 0x8000U) != 0U && SipAbi.ReadTsc() < crDeadline {
+            let _ = SipAbi.ThreadYield()
+        }
+
+        SipAbi.WriteU32(portBase + 0x30UL, 0xFFFFFFFFU)
+        SipAbi.WriteU32(portBase + 0x10UL, 0xFFFFFFFFU)
+        SipAbi.WriteU32(abarVirt + 0x08UL, portBit)
+        SipAbi.MemoryFence()
+
+        let stillStuck = (SipAbi.ReadU32(portBase + 0x18UL) & 0x8000U) != 0U ||
+            (SipAbi.ReadU32(portBase + 0x20UL) & 0x88U) != 0U
+        if stillStuck {
+            let sctl = SipAbi.ReadU32(portBase + 0x2CUL)
+            SipAbi.WriteU32(portBase + 0x2CUL, (sctl & 0xFFFFFFF0U) | 0x01U)
+            SipAbi.MemoryFence()
+            let holdTicks = if tscHz >= 1000000UL {
+                tscHz / 500UL
+            } else {
+                2000000UL
+            }
+            let holdDeadline = SipAbi.ReadTsc() + holdTicks
+            while SipAbi.ReadTsc() < holdDeadline {
+                SipAbi.SpinPause()
+            }
+            SipAbi.WriteU32(portBase + 0x2CUL, sctl & 0xFFFFFFF0U)
+            SipAbi.MemoryFence()
+            let detDeadline = SipAbi.ReadTsc() + waitBudget
+            while (SipAbi.ReadU32(portBase + 0x28UL) & 0x0FU) != 3U && SipAbi.ReadTsc() < detDeadline {
+                let _ = SipAbi.ThreadYield()
+            }
+            SipAbi.WriteU32(portBase + 0x30UL, 0xFFFFFFFFU)
+            SipAbi.WriteU32(portBase + 0x10UL, 0xFFFFFFFFU)
+            SipAbi.WriteU32(abarVirt + 0x08UL, portBit)
+            let bsyDeadline = SipAbi.ReadTsc() + (waitBudget * 2UL)
+            while (SipAbi.ReadU32(portBase + 0x20UL) & 0x88U) != 0U && SipAbi.ReadTsc() < bsyDeadline {
+                let _ = SipAbi.ThreadYield()
+            }
+        }
+
+        let cmdRestart = SipAbi.ReadU32(portBase + 0x18UL) | 0x10U
+        SipAbi.WriteU32(portBase + 0x18UL, cmdRestart)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(portBase + 0x18UL, cmdRestart | 0x01U)
+        SipAbi.MemoryFence()
     }
 
     /// Unbinds and revokes the AHCI workspace VMO and interrupt event capability.
@@ -891,7 +952,8 @@ public shared class AhciController {
                 SipAbi.WriteU32(portBase + 0x10UL, pxIs)
                 SipAbi.WriteU32(abarVirt + 0x08UL, portBit)
             }
-            if (pxIs & 0x40000000U) != 0U {
+            if (pxIs & 0x78000000U) != 0U {
+                RecoverPortFatalError(abarVirt, portBase, portBit, tscHz)
                 return false
             }
             if (pxCi & 1U) == 0U {

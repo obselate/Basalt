@@ -383,7 +383,27 @@ public class DirectoryTree {
         dstVaddr uint64,
         out outCount uint64
     ) void {
+        var truncated = false
+        ListLegacy64Checked(dirRootBlk, parentInode, inodeTree, dstVaddr, out outCount, out truncated)
+    }
+
+    /// Writes up to 64 legacy 64-byte directory entry records into <paramref name="dstVaddr"/> and reports whether additional entries were truncated.
+    /// @param dirRootBlk Directory tree root block index.
+    /// @param parentInode Parent directory inode identifier stored in each record.
+    /// @param inodeTree Inode tree used to populate file sizes, block counts, and hashes.
+    /// @param dstVaddr Writable 4 KB destination buffer address.
+    /// @param outCount Receives the number of 64-byte records written (0..64).
+    /// @param outTruncated Receives true when more than 64 entries existed in the directory.
+    public func ListLegacy64Checked(
+        dirRootBlk uint64,
+        parentInode uint32,
+        inodeTree InodeTree,
+        dstVaddr uint64,
+        out outCount uint64,
+        out outTruncated bool
+    ) void {
         outCount = 0UL
+        outTruncated = false
         SipAbi.MemZero(dstVaddr, 4096UL)
         if dirRootBlk == 0UL {
             return
@@ -394,22 +414,24 @@ public class DirectoryTree {
         }
         let magic = SipAbi.ReadU32(_cache.SlotVaddr(rootSlot))
         var count uint64 = 0UL
+        var truncated = false
         if magic == LeafMagic {
-            CollectLegacyLeafChain(dirRootBlk, parentInode, inodeTree, dstVaddr, ref count)
+            CollectLegacyLeafChain(dirRootBlk, parentInode, inodeTree, dstVaddr, ref count, ref truncated)
         } else if magic == RootMagic {
             var b uint64 = 0UL
-            while b < BucketCount && count < 64UL {
+            while b < BucketCount && !truncated {
                 if !_cache.ReadBlock(dirRootBlk, out rootSlot) {
                     break
                 }
                 let chainHead = SipAbi.ReadU64(_cache.SlotVaddr(rootSlot) + 16UL + (b * 8UL))
                 if chainHead != 0UL {
-                    CollectLegacyLeafChain(chainHead, parentInode, inodeTree, dstVaddr, ref count)
+                    CollectLegacyLeafChain(chainHead, parentInode, inodeTree, dstVaddr, ref count, ref truncated)
                 }
                 b = b + 1UL
             }
         }
         outCount = count
+        outTruncated = truncated
     }
 
     /// Writes paginated variable-length 8-byte-aligned UTF-8 directory records starting at linear entry index <paramref name="startCursor"/>.
@@ -844,22 +866,24 @@ public class DirectoryTree {
         }
     }
 
-    /// Collects up to 64 legacy 64-byte directory entry records from one "DLF2" leaf chain.
+    /// Collects up to 64 legacy 64-byte directory entry records from one "DLF2" leaf chain and reports truncation past 64 entries.
     /// @param headBlk Chain head disk block index.
     /// @param parentInode Parent directory inode identifier.
     /// @param inodeTree Inode tree for reading child metadata.
     /// @param dstVaddr Writable 4 KB destination buffer.
     /// @param count Running count of records written.
+    /// @param truncated Set true when an additional entry exists beyond 64 records.
     private func CollectLegacyLeafChain(
         headBlk uint64,
         parentInode uint32,
         inodeTree InodeTree,
         dstVaddr uint64,
-        ref count uint64
+        ref count uint64,
+        ref truncated bool
     ) void {
         var cur = headBlk
         var hops int32 = 0
-        while cur != 0UL && count < 64UL && hops < 128 {
+        while cur != 0UL && !truncated && hops < 128 {
             var slot int32 = -1
             if !_cache.ReadBlock(cur, out slot) {
                 return
@@ -869,10 +893,14 @@ public class DirectoryTree {
             let used = uint32(SipAbi.ReadU16(lv + 6UL))
             let nextBlk = SipAbi.ReadU64(lv + 8UL)
             var off = LeafHeaderBytes
-            while off < used && off <= 4096U && count < 64UL {
+            while off < used && off <= 4096U {
                 let rec = lv + uint64(off)
                 let recLen = uint32(SipAbi.ReadU16(rec + 0x10UL))
                 if recLen < EntryHeaderBytes || (off + recLen) > 4096U {
+                    break
+                }
+                if count >= 64UL {
+                    truncated = true
                     break
                 }
                 let id = uint32(SipAbi.ReadU64(rec + 0x00UL))

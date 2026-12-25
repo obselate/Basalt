@@ -58,6 +58,12 @@ public shared class TcpConnection {
     /// Retransmission timeout in milliseconds for unacknowledged SYN or data segments.
     private const RtoMs uint64 = 250UL
 
+    /// Maximum age in milliseconds for half-open inbound StateSynReceived sockets before eviction.
+    private const SynRecvTimeoutMs uint64 = 3000UL
+
+    /// Maximum concurrent inbound half-open StateSynReceived sockets, strictly below the 7 user slots so outbound and listener sockets cannot be starved.
+    private const MaxSynBacklog int32 = 4
+
     /// True while internal slot 0 TCP connection is established and not locally closed.
     public var IsConnected bool = false
 
@@ -117,6 +123,9 @@ public shared class TcpConnection {
 
     /// RX circular stream read cursor per socket.
     private var _rxRead[]uint32 = [8]uint32{}
+
+    /// TSC expiration deadline for half-open inbound StateSynReceived sockets (0 when inactive).
+    private var _synRecvDeadline[]uint64 = [8]uint64{}
 
     /// RX circular stream write cursor per socket.
     private var _rxWrite[]uint32 = [8]uint32{}
@@ -591,6 +600,7 @@ public shared class TcpConnection {
         if _workVmo == 0UL || ethLen < 54U {
             return false
         }
+        EvictExpiredSynReceived()
         let etherType = IpStackState.ReadBe16(ethPtr + 12UL)
         var isIpv6 = false
         var srcIp4 uint32 = 0U
@@ -645,6 +655,14 @@ public shared class TcpConnection {
         let dstPort = IpStackState.ReadBe16(tcp + 2UL)
         let dataOff = (uint32(SipAbi.ReadU8(tcp + 12UL)) >> 4) * 4U
         if dataOff < 20U || dataOff > tcpTotal {
+            return false
+        }
+        let csumCheck = if isIpv6 {
+            IpStackState.ComputeIpv6TransportChecksum(srcHi, srcLo, dstHi, dstLo, 6U, tcp, tcpTotal)
+        } else {
+            IpStackState.ComputeIpv4TransportChecksum(srcIp4, IpStackState.LocalIpv4, 6U, tcp, tcpTotal)
+        }
+        if csumCheck != 0U {
             return false
         }
         let rxSeq = IpStackState.ReadBe32(tcp + 4UL)
@@ -719,6 +737,17 @@ public shared class TcpConnection {
             var l int32 = 1
             while l < MaxSockets {
                 if _state[l] == StateListen && _localPort[l] == dstPort {
+                    var synRecvCount int32 = 0
+                    var k int32 = 1
+                    while k < MaxSockets {
+                        if _state[k] == StateSynReceived {
+                            synRecvCount = synRecvCount + 1
+                        }
+                        k = k + 1
+                    }
+                    if synRecvCount >= MaxSynBacklog {
+                        return true
+                    }
                     let child = AllocUserSlot()
                     if child < 0 {
                         return true
@@ -747,6 +776,7 @@ public shared class TcpConnection {
                     _sndNxt[child] = synAckSeq + 1U
                     _rcvNxt[child] = rxSeq + 1U
                     _state[child] = StateSynReceived
+                    _synRecvDeadline[child] = SipAbi.ReadTsc() + (SynRecvTimeoutMs * (NetLinkManager.TscHz / 1000UL))
                     let _ = SendSegmentSlot(child, synAckSeq, _rcvNxt[child], 0x12U, 0UL, 0U)
                     return true
                 }
@@ -913,12 +943,14 @@ public shared class TcpConnection {
         dataLen uint32
     ) void {
         if (rxFlags & 0x04U) != 0U {
-            if uint32(rxSeq - _rcvNxt[slot]) < RxRingSize {
+            if rxSeq == _rcvNxt[slot] {
                 _peerReset[slot] = 1U
                 _peerClosed[slot] = 1U
                 if slot == 0 {
                     SyncSlot0Flags()
                 }
+            } else if uint32(rxSeq - _rcvNxt[slot]) < RxRingSize {
+                let _ = SendSegmentSlot(slot, _sndNxt[slot], _rcvNxt[slot], 0x10U, 0UL, 0U)
             }
             return
         }
@@ -1086,9 +1118,22 @@ public shared class TcpConnection {
         return mergedAny
     }
 
+    /// Evicts any half-open inbound StateSynReceived sockets whose handshake deadline expired.
+    private func EvictExpiredSynReceived() void {
+        let now = SipAbi.ReadTsc()
+        var s int32 = 1
+        while s < MaxSockets {
+            if _state[s] == StateSynReceived && _synRecvDeadline[s] != 0UL && now >= _synRecvDeadline[s] {
+                ResetSlotState(s)
+            }
+            s = s + 1
+        }
+    }
+
     /// Allocates an unused user socket slot in the range 1..7.
     /// @returns Free slot index 1..7, or -1 if all user slots are busy.
     private func AllocUserSlot() int32 {
+        EvictExpiredSynReceived()
         var s int32 = 1
         while s < MaxSockets {
             if _state[s] == StateClosed {
@@ -1121,6 +1166,7 @@ public shared class TcpConnection {
         _peerClosed[slot] = 0U
         _peerReset[slot] = 0U
         _parentListener[slot] = -1
+        _synRecvDeadline[slot] = 0UL
         let baseIdx = slot * OooSlotCount
         var i int32 = 0
         while i < OooSlotCount {

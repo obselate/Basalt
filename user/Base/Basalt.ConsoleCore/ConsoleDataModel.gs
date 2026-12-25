@@ -382,6 +382,9 @@ public shared class TextBuf {
                 } else {
                     return false
                 }
+                if acc > 0x0FFFFFFFFFFFFFFFUL {
+                    return false
+                }
                 acc = (acc << 4) | d
                 i = i + 1
             }
@@ -418,8 +421,15 @@ public shared class TextBuf {
             if c < 48U || c > 57U {
                 return false
             }
-            acc = (acc * 10UL) + uint64(c - 48U)
+            let d = uint64(c - 48U)
+            if acc > 1844674407370955161UL || (acc == 1844674407370955161UL && d > 5UL) {
+                return false
+            }
+            acc = (acc * 10UL) + d
             i = i + 1
+        }
+        if mult > 1UL && acc > (0xFFFFFFFFFFFFFFFFUL / mult) {
+            return false
         }
         outValue = acc * mult
         return true

@@ -145,6 +145,24 @@ public class XhciController {
     /// Non-zero when a root-hub port status change event requested a hotplug/unplug scan.
     private var _pendingRootScan bool = false
 
+    /// Non-zero when the USB Ethernet Bulk-IN pipe reported an error TRB awaiting deferred recovery.
+    private var _pendingNetRxRecover bool = false
+
+    /// Slot ID of the USB Ethernet Bulk-IN pipe awaiting deferred recovery.
+    private var _pendingNetRxSlot uint32 = 0U
+
+    /// Endpoint DCI of the USB Ethernet Bulk-IN pipe awaiting deferred recovery.
+    private var _pendingNetRxEp uint32 = 0U
+
+    /// Bitmask of Interrupt IN pipe indices (0..15) awaiting deferred halt recovery.
+    private var _pendingPipeRecoverMask uint32 = 0U
+
+    /// Bitmask of Interrupt IN pipe indices (0..15) requiring USB CLEAR_FEATURE(ENDPOINT_HALT) during recovery.
+    private var _pendingPipeClearHaltMask uint32 = 0U
+
+    /// Guards deferred halt recovery against re-entrant execution inside WaitForEventType.
+    private var _recoveringErrors bool = false
+
     /// Per-slot active flags (indexed 0..16, slots 1..16).
     private var _slotActive[]uint32 = [17]uint32{}
 
@@ -301,25 +319,33 @@ public class XhciController {
         }
 
         var barVirt uint64 = 0UL
-        var dmaMapped uint64 = 0UL
+        var dmaMapped = false
+        var dmaBound = false
+        var dmaVirt uint64 = 0UL
         if SipAbi.MmioMapBar(_devCap, 0UL, Bar0VirtBase, out barVirt) != 0L {
             LastInitError = 0xDEAD6002UL
             return false
         }
         if SipAbi.VmoCreate(DmaVmoBytes, out _dmaVmo) != 0L {
             LastInitError = 0xDEAD6003UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
-        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaMapped) != 0L {
+        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaVirt) != 0L {
             LastInitError = 0xDEAD6004UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaMapped = true
         if SipAbi.IommuBindVmo(_devCap, _dmaVmo, DmaIovaBase, SipAbi.DmaReadWrite) != 0L {
             LastInitError = 0xDEAD6005UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaBound = true
         if SipAbi.IrqBindEvent(_devCap, 0UL, out IrqHandle) != 0L {
             LastInitError = 0xDEAD6006UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -343,6 +369,7 @@ public class XhciController {
             rtsOff < capLen ||
             (rtsOff + 0x40UL) > effBar0 {
             LastInitError = 0xDEAD6007UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -364,6 +391,7 @@ public class XhciController {
         }
         if maxSlots < 2U || _maxPorts == 0U {
             LastInitError = 0xDEAD6008UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -386,6 +414,7 @@ public class XhciController {
         }
         if (SipAbi.ReadU32(_opBase + 0x00UL) & 2U) != 0U || (SipAbi.ReadU32(_opBase + 0x04UL) & 0x800U) != 0U {
             LastInitError = 0xDEAD6009UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -446,6 +475,7 @@ public class XhciController {
         }
         if (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) != 0U {
             LastInitError = 0xDEAD600AUL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -464,6 +494,7 @@ public class XhciController {
         }
         HidInputState.IrqCount = HidInputState.IrqCount + 1UL
         let decodedAny = DrainEventRingAndRearm()
+        DrainPendingPipeRecoveries()
         DrainPendingHotplugWork()
         return decodedAny
     }
@@ -479,6 +510,7 @@ public class XhciController {
         if (SipAbi.ReadU32(nextEvtAddr + 0x0CUL) & 1U) == _evtCycle {
             decodedAny = DrainEventRingAndRearm()
         }
+        DrainPendingPipeRecoveries()
         var port uint32 = 1U
         while port <= _maxPorts {
             let portAddr = _opBase + 0x400UL + (uint64(port - 1U) * 0x10UL)
@@ -723,6 +755,29 @@ public class XhciController {
         SipAbi.MemoryFence()
     }
 
+    /// Releases DMA VMO, virtual mapping, IOMMU binding, and IRQ event allocated during a failed Initialize call without revoking the caller's DeviceCap.
+    /// @param dmaMapped True when DmaVirtBase was mapped.
+    /// @param dmaBound True when DmaIovaBase was bound in the IOMMU.
+    private func CleanupInitResources(dmaMapped bool, dmaBound bool) void {
+        if IrqHandle != 0UL {
+            let _ = SipAbi.CapRevoke(IrqHandle, 0UL)
+            IrqHandle = 0UL
+        }
+        if _dmaVmo != 0UL {
+            if dmaBound && _devCap != 0UL {
+                let _ = SipAbi.IommuUnbindVmo(_devCap, _dmaVmo, DmaIovaBase)
+            }
+            if dmaMapped {
+                let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes)
+            }
+            let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
+            _dmaVmo = 0UL
+        }
+        _opBase = 0UL
+        _rtBase = 0UL
+        _dbBase = 0UL
+    }
+
     /// Halts the xHCI controller and cleanly unbinds and revokes all DMA VMOs, IRQ events, and BAR mappings.
     public func Shutdown() void {
         IsActive = false
@@ -754,6 +809,12 @@ public class XhciController {
 
     /// Clears all per-slot, per-pipe, per-hub, and per-port tracking arrays prior to bring-up.
     private func ResetInternalTables() void {
+        _pendingNetRxRecover = false
+        _pendingNetRxSlot = 0U
+        _pendingNetRxEp = 0U
+        _pendingPipeRecoverMask = 0U
+        _pendingPipeClearHaltMask = 0U
+        _recoveringErrors = false
         var i int32 = 0
         while i <= MaxSlots {
             _slotActive[i] = 0U
@@ -1843,8 +1904,9 @@ public class XhciController {
                 slotId > 0U &&
                 slotId <= uint32(MaxSlots) &&
                 _slotActive[int32(slotId)] != 0U {
-                RecoverHaltedBulkIn(slotId, epId, UsbEthernetAdapter.OffNetInRing, _netInEnq, _netInCycle)
-                PostNetRxTrb(slotId, epId)
+                _pendingNetRxRecover = true
+                _pendingNetRxSlot = slotId
+                _pendingNetRxEp = epId
             }
             return true
         }
@@ -1889,14 +1951,54 @@ public class XhciController {
                     slotId > 0U &&
                     slotId <= uint32(MaxSlots) &&
                     _slotActive[int32(slotId)] != 0U {
-                    RecoverHaltedPipe(slotId, epId, p, compCode == 6U)
-                    PostPipeInterruptTrb(p)
+                    let pipeBit = 1U << p
+                    _pendingPipeRecoverMask = _pendingPipeRecoverMask | pipeBit
+                    if compCode == 6U {
+                        _pendingPipeClearHaltMask = _pendingPipeClearHaltMask | pipeBit
+                    }
                 }
                 return decoded
             }
             p = p + 1
         }
         return false
+    }
+
+    /// Iteratively drains deferred Bulk-IN and Interrupt IN endpoint halt recoveries without re-entering WaitForEventType recursively.
+    private func DrainPendingPipeRecoveries() void {
+        if _recoveringErrors {
+            return
+        }
+        _recoveringErrors = true
+        let doNet = _pendingNetRxRecover
+        let netSlot = _pendingNetRxSlot
+        let netEp = _pendingNetRxEp
+        _pendingNetRxRecover = false
+        _pendingNetRxSlot = 0U
+        _pendingNetRxEp = 0U
+        let pipeMask = _pendingPipeRecoverMask
+        let clearMask = _pendingPipeClearHaltMask
+        _pendingPipeRecoverMask = 0U
+        _pendingPipeClearHaltMask = 0U
+
+        if doNet && netSlot > 0U && netSlot <= uint32(MaxSlots) && _slotActive[int32(netSlot)] != 0U {
+            RecoverHaltedBulkIn(netSlot, netEp, UsbEthernetAdapter.OffNetInRing, _netInEnq, _netInCycle)
+            PostNetRxTrb(netSlot, netEp)
+        }
+        var p int32 = 0
+        while p < MaxPipes {
+            let bit = 1U << p
+            if (pipeMask & bit) != 0U {
+                let slotId = _pipeSlot[p]
+                let epId = _pipeDci[p]
+                if _pipeKind[p] != 0U && slotId > 0U && slotId <= uint32(MaxSlots) && _slotActive[int32(slotId)] != 0U {
+                    RecoverHaltedPipe(slotId, epId, p, (clearMask & bit) != 0U)
+                    PostPipeInterruptTrb(p)
+                }
+            }
+            p = p + 1
+        }
+        _recoveringErrors = false
     }
 
     /// Resets a halted Interrupt IN endpoint after a USB stall, babble, or transient transaction error and synchronizes its TR Dequeue Pointer.
@@ -2398,6 +2500,7 @@ public class XhciController {
     /// Drains any queued events currently present in the Event Ring without blocking, preserving port-change notifications.
     private func DrainNonBlockingEvents() void {
         let _ = DrainEventRingAndRearm()
+        DrainPendingPipeRecoveries()
     }
 
     /// Advances the Event Ring dequeue pointer by one slot, wrapping at EvtRingCount and toggling the consumer cycle bit.

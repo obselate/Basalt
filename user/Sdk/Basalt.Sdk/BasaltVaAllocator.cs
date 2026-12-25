@@ -96,7 +96,7 @@ namespace Basalt.Sdk
             }
 
             ulong cursorStart = AlignUp(_cursor, align);
-            if (cursorStart == 0UL || cursorStart < WindowBase || cursorStart > (WindowLimit - stride))
+            if (cursorStart == 0UL || cursorStart < WindowBase || cursorStart > WindowLimit || stride > (WindowLimit - cursorStart))
             {
                 ReleaseLock();
                 return 0UL;
@@ -125,7 +125,7 @@ namespace Basalt.Sdk
                 return;
             }
             ulong stride = AlignUp(rawSize, DefaultAlignment);
-            if (stride == 0UL || virtualBase > (WindowLimit - stride))
+            if (stride == 0UL || stride > (WindowLimit - virtualBase))
             {
                 return;
             }

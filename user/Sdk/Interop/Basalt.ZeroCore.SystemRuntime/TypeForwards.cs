@@ -23,6 +23,7 @@
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.Type))]
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.Exception))]
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.IDisposable))]
+[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.IEquatable<>))]
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.RuntimeTypeHandle))]
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.RuntimeMethodHandle))]
 [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(System.RuntimeFieldHandle))]

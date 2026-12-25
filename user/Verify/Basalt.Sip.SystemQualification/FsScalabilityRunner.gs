@@ -3265,7 +3265,7 @@ public shared class FsScalabilityRunner {
         }
 
         let dataBytes uint64 = 2097152UL
-        let fatBytes uint64 = 1048576UL
+        let fatBytes uint64 = 34111488UL
         var dataVmo uint64 = 0UL
         var dataGrant uint64 = 0UL
         var fatVmo uint64 = 0UL
@@ -3624,23 +3624,24 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Synthesizes a valid 1 MB FAT32 image in a newly allocated VMO containing `README.TXT` (8.3) and `SurfaceNotes.txt` (VFAT LFN).
-    /// @param totalBytes Total VMO byte size (1 MB = 2048 sectors of 512 bytes).
+    /// Synthesizes a spec-compliant FAT32 image (>= 65,525 clusters) in a newly allocated zero-filled VMO containing `README.TXT` (8.3) and `SurfaceNotes.txt` (VFAT LFN).
+    /// @param totalBytes Total VMO byte size (34,111,488 bytes = 66,624 sectors of 512 bytes, 65,536 data clusters).
     /// @param outVmo Receives the populated VMO handle on success.
     /// @returns True when synthesized cleanly.
     private func BuildSynthesizedFat32Vmo(totalBytes uint64, out outVmo uint64) bool {
         outVmo = 0UL
         var vmo uint64 = 0UL
         var mapped uint64 = 0UL
+        let mapWindow uint64 = 1048576UL
         if SipAbi.VmoCreate(totalBytes, out vmo) != 0L {
             return false
         }
-        let mSt = SipAbi.VmoMap(0UL, vmo, StreamScratchBase, 0UL, totalBytes, SipAbi.ProtReadWrite, out mapped)
+        let mSt = SipAbi.VmoMap(0UL, vmo, StreamScratchBase, 0UL, mapWindow, SipAbi.ProtReadWrite, out mapped)
         if mSt != 0L {
             let _ = SipAbi.CapRevoke(vmo, 1UL)
             return false
         }
-        SipAbi.MemZero(StreamScratchBase, totalBytes)
+        SipAbi.MemZero(StreamScratchBase, mapWindow)
 
         let b = StreamScratchBase
         SipAbi.WriteU8(b + 0UL, 0xEBU)
@@ -3651,7 +3652,7 @@ public shared class FsScalabilityRunner {
         SipAbi.WriteU16(b + 14UL, 32U)
         SipAbi.WriteU8(b + 16UL, 2U)
         SipAbi.WriteU32(b + 32UL, uint32(totalBytes / 512UL))
-        SipAbi.WriteU32(b + 36UL, 16U)
+        SipAbi.WriteU32(b + 36UL, 528U)
         SipAbi.WriteU32(b + 44UL, 2U)
         SipAbi.WriteU16(b + 510UL, 0xAA55U)
 
@@ -3662,7 +3663,8 @@ public shared class FsScalabilityRunner {
         SipAbi.WriteU32(fat0 + 12UL, 0x0FFFFFFFU)
         SipAbi.WriteU32(fat0 + 16UL, 0x0FFFFFFFU)
 
-        let rootDir = b + (64UL * 512UL)
+        let firstData uint64 = 32UL + (2UL * 528UL)
+        let rootDir = b + (firstData * 512UL)
         WriteAsciiAt(rootDir + 0UL, "README  TXT")
         SipAbi.WriteU8(rootDir + 11UL, 0x20U)
         SipAbi.WriteU16(rootDir + 26UL, 3U)
@@ -3683,11 +3685,11 @@ public shared class FsScalabilityRunner {
         SipAbi.WriteU16(rootDir + 96UL + 26UL, 4U)
         SipAbi.WriteU32(rootDir + 96UL + 28UL, 14U)
 
-        WriteAsciiAt(b + (65UL * 512UL), "fat32-short")
-        WriteAsciiAt(b + (66UL * 512UL), "fat32-lfn-data")
+        WriteAsciiAt(b + ((firstData + 1UL) * 512UL), "fat32-short")
+        WriteAsciiAt(b + ((firstData + 2UL) * 512UL), "fat32-lfn-data")
 
         SipAbi.MemoryFence()
-        let _ = SipAbi.VmoUnmap(0UL, vmo, StreamScratchBase, 0UL, totalBytes)
+        let _ = SipAbi.VmoUnmap(0UL, vmo, StreamScratchBase, 0UL, mapWindow)
         outVmo = vmo
         return true
     }
@@ -4078,7 +4080,7 @@ public shared class FsScalabilityRunner {
             decOk = decOk && advDec.FeedByte(59U) == 0U
             fi = fi + 1
         }
-        decOk = decOk && advDec.FeedByte(65U) == 65U
+        decOk = decOk && advDec.FeedByte(65U) == 0U && advDec.FeedByte(66U) == 66U
         decOk = decOk && advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U && advDec.FeedByte(49U) == 0U &&
             advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U && advDec.FeedByte(
             65U

@@ -385,21 +385,26 @@ public shared class DnsResolver {
     private func SkipDnsName(pkt uint64, pktLen uint32, ref off uint32) bool {
         var cur = off
         var jumped = false
-        var hops uint32 = 0U
-        while hops < 16U && cur < pktLen {
+        var ptrJumps uint32 = 0U
+        var expandedLen uint32 = 0U
+        while cur < pktLen {
             let b = uint32(SipAbi.ReadU8(pkt + uint64(cur)))
             if b == 0U {
+                if (expandedLen + 1U) > 255U {
+                    return false
+                }
                 if !jumped {
                     off = cur + 1U
                 }
                 return true
             }
             if (b & 0xC0U) == 0xC0U {
-                if (cur + 1U) >= pktLen {
+                ptrJumps = ptrJumps + 1U
+                if ptrJumps > 64U || (cur + 1U) >= pktLen {
                     return false
                 }
                 let ptr = ((b & 0x3FU) << 8) | uint32(SipAbi.ReadU8(pkt + uint64(cur + 1U)))
-                if ptr >= pktLen {
+                if ptr >= pktLen || ptr == cur {
                     return false
                 }
                 if !jumped {
@@ -407,14 +412,13 @@ public shared class DnsResolver {
                     jumped = true
                 }
                 cur = ptr
-                hops = hops + 1U
                 continue
             }
-            if (b & 0xC0U) != 0U || (cur + 1U + b) > pktLen {
+            if (b & 0xC0U) != 0U || b > 63U || (cur + 1U + b) > pktLen || (expandedLen + 1U + b) > 255U {
                 return false
             }
+            expandedLen = expandedLen + 1U + b
             cur = cur + 1U + b
-            hops = hops + 1U
         }
         return false
     }

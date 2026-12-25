@@ -2,6 +2,218 @@ package Basalt.Sip.Common
 
 import Basalt.Sip.Heap
 
+/// Per-call mutable working buffers for thread-safe constant-time Ed448 key generation, signing, and verification.
+public class Ed448Work {
+    /// Per-call Keccak sponge state for SHAKE256 hashing.
+    public var Sponge ShakeSpongeState = ShakeSpongeState()
+
+    /// Reusable 32-limb schoolbook multiplication accumulator.
+    public var MulT[]int64 = [32]int64{}
+
+    /// Field temporary 0 for arithmetic and inversion.
+    public var T0[]int64 = [16]int64{}
+
+    /// Field temporary 1 for arithmetic and inversion.
+    public var T1[]int64 = [16]int64{}
+
+    /// Field temporary 2 for arithmetic and inversion.
+    public var T2[]int64 = [16]int64{}
+
+    /// Field temporary 3 for arithmetic and inversion.
+    public var T3[]int64 = [16]int64{}
+
+    /// Field temporary 4 for addition chain powers.
+    public var T4[]int64 = [16]int64{}
+
+    /// Field temporary 5 for addition chain powers.
+    public var T5[]int64 = [16]int64{}
+
+    /// Projective formula temporary A.
+    public var PA[]int64 = [16]int64{}
+
+    /// Projective formula temporary B.
+    public var PB[]int64 = [16]int64{}
+
+    /// Projective formula temporary C.
+    public var PC[]int64 = [16]int64{}
+
+    /// Projective formula temporary D.
+    public var PD[]int64 = [16]int64{}
+
+    /// Projective formula temporary E.
+    public var PE[]int64 = [16]int64{}
+
+    /// Projective formula temporary F.
+    public var PF[]int64 = [16]int64{}
+
+    /// Projective formula temporary G.
+    public var PG[]int64 = [16]int64{}
+
+    /// Projective formula temporary H.
+    public var PH[]int64 = [16]int64{}
+
+    /// Projective formula temporary J.
+    public var PJ[]int64 = [16]int64{}
+
+    /// Scalar multiplication scratch point X.
+    public var SmTmpX[]int64 = [16]int64{}
+
+    /// Scalar multiplication scratch point Y.
+    public var SmTmpY[]int64 = [16]int64{}
+
+    /// Scalar multiplication scratch point Z.
+    public var SmTmpZ[]int64 = [16]int64{}
+
+    /// Primary working projective point X.
+    public var Pt1X[]int64 = [16]int64{}
+
+    /// Primary working projective point Y.
+    public var Pt1Y[]int64 = [16]int64{}
+
+    /// Primary working projective point Z.
+    public var Pt1Z[]int64 = [16]int64{}
+
+    /// Secondary working projective point X.
+    public var Pt2X[]int64 = [16]int64{}
+
+    /// Secondary working projective point Y.
+    public var Pt2Y[]int64 = [16]int64{}
+
+    /// Secondary working projective point Z.
+    public var Pt2Z[]int64 = [16]int64{}
+
+    /// Tertiary working projective point X (R or A).
+    public var Pt3X[]int64 = [16]int64{}
+
+    /// Tertiary working projective point Y (R or A).
+    public var Pt3Y[]int64 = [16]int64{}
+
+    /// Tertiary working projective point Z (R or A).
+    public var Pt3Z[]int64 = [16]int64{}
+
+    /// Quaternary working projective point X (A during verify).
+    public var Pt4X[]int64 = [16]int64{}
+
+    /// Quaternary working projective point Y (A during verify).
+    public var Pt4Y[]int64 = [16]int64{}
+
+    /// Quaternary working projective point Z (A during verify).
+    public var Pt4Z[]int64 = [16]int64{}
+
+    /// 114-byte SHAKE256 digest staging buffer.
+    public var H114[]uint8 = [114]uint8{}
+
+    /// 57-byte scalar buffer A (clamped private scalar or S).
+    public var ScA[]uint8 = [57]uint8{}
+
+    /// 57-byte scalar buffer R (ephemeral nonce).
+    public var ScR[]uint8 = [57]uint8{}
+
+    /// 57-byte scalar buffer K (challenge scalar).
+    public var ScK[]uint8 = [57]uint8{}
+
+    /// 57-byte public key or reduced scalar staging buffer.
+    public var PubTmp[]uint8 = [57]uint8{}
+
+    /// 8-word accumulator for constant-time modular reduction modulo L.
+    public var ScAcc[]uint64 = [8]uint64{}
+
+    /// 8-word subtraction buffer for constant-time modular reduction modulo L.
+    public var ScDiff[]uint64 = [8]uint64{}
+
+    /// 15-limb operand A for 448-bit scalar multiplication.
+    public var MulA[]uint32 = [15]uint32{}
+
+    /// 15-limb operand B for 448-bit scalar multiplication.
+    public var MulB[]uint32 = [15]uint32{}
+
+    /// 30-limb product buffer for `r + k * a` before reduction modulo L.
+    public var MulProd[]uint32 = [30]uint32{}
+
+    /// 120-byte serialized product buffer for reduction modulo L.
+    public var ProdBytes[]uint8 = [120]uint8{}
+
+    /// Initializes a fresh per-call Ed448 working buffer set.
+    public init() { }
+
+    /// Wipes sensitive secret scalar and digest buffers plus the per-call Keccak sponge state.
+    public func ZeroSecretState() void {
+        Shake256AndCrypto.ZeroBytes(H114, 0, 114)
+        Shake256AndCrypto.ZeroBytes(ScA, 0, Ed448.KeyBytes)
+        Shake256AndCrypto.ZeroBytes(ScR, 0, Ed448.KeyBytes)
+        Shake256AndCrypto.ZeroBytes(ScK, 0, Ed448.KeyBytes)
+        Shake256AndCrypto.ZeroBytes(PubTmp, 0, Ed448.KeyBytes)
+        Shake256AndCrypto.ZeroBytes(ProdBytes, 0, 120)
+        var i int32 = 0
+        while i < 8 {
+            ScAcc[i] = 0UL
+            ScDiff[i] = 0UL
+            i = i + 1
+        }
+        i = 0
+        while i < 15 {
+            MulA[i] = 0U
+            MulB[i] = 0U
+            i = i + 1
+        }
+        i = 0
+        while i < 30 {
+            MulProd[i] = 0U
+            i = i + 1
+        }
+        Shake256AndCrypto.ZeroState(Sponge)
+    }
+
+    /// Wipes secrets and releases all heap arrays owned by this working state.
+    public func Release() void {
+        ZeroSecretState()
+        Sponge.Release()
+        SipHeap.Release(Sponge)
+        SipHeap.Release(MulT)
+        SipHeap.Release(T0)
+        SipHeap.Release(T1)
+        SipHeap.Release(T2)
+        SipHeap.Release(T3)
+        SipHeap.Release(T4)
+        SipHeap.Release(T5)
+        SipHeap.Release(PA)
+        SipHeap.Release(PB)
+        SipHeap.Release(PC)
+        SipHeap.Release(PD)
+        SipHeap.Release(PE)
+        SipHeap.Release(PF)
+        SipHeap.Release(PG)
+        SipHeap.Release(PH)
+        SipHeap.Release(PJ)
+        SipHeap.Release(SmTmpX)
+        SipHeap.Release(SmTmpY)
+        SipHeap.Release(SmTmpZ)
+        SipHeap.Release(Pt1X)
+        SipHeap.Release(Pt1Y)
+        SipHeap.Release(Pt1Z)
+        SipHeap.Release(Pt2X)
+        SipHeap.Release(Pt2Y)
+        SipHeap.Release(Pt2Z)
+        SipHeap.Release(Pt3X)
+        SipHeap.Release(Pt3Y)
+        SipHeap.Release(Pt3Z)
+        SipHeap.Release(Pt4X)
+        SipHeap.Release(Pt4Y)
+        SipHeap.Release(Pt4Z)
+        SipHeap.Release(H114)
+        SipHeap.Release(ScA)
+        SipHeap.Release(ScR)
+        SipHeap.Release(ScK)
+        SipHeap.Release(PubTmp)
+        SipHeap.Release(ScAcc)
+        SipHeap.Release(ScDiff)
+        SipHeap.Release(MulA)
+        SipHeap.Release(MulB)
+        SipHeap.Release(MulProd)
+        SipHeap.Release(ProdBytes)
+    }
+}
+
 /// Pure-G# constant-time RFC 8032 cofactored Ed448 digital signature key generation, signing, and verification over the Goldilocks prime p = 2^448 - 2^224 - 1 and Shake256AndCrypto.
 public shared class Ed448 {
     /// Ed448 private seed and compressed public key byte length (57 bytes).
@@ -28,136 +240,10 @@ public shared class Ed448 {
     /// Field constant 1 in 16 x 28-bit limbs.
     private var _feOne[]int64 = [16]int64{}
 
-    /// Reusable 32-limb schoolbook multiplication accumulator.
-    private var _mulT[]int64 = [32]int64{}
-
-    /// Reusable field temporary 0 for arithmetic and inversion.
-    private var _t0[]int64 = [16]int64{}
-
-    /// Reusable field temporary 1 for arithmetic and inversion.
-    private var _t1[]int64 = [16]int64{}
-
-    /// Reusable field temporary 2 for arithmetic and inversion.
-    private var _t2[]int64 = [16]int64{}
-
-    /// Reusable field temporary 3 for arithmetic and inversion.
-    private var _t3[]int64 = [16]int64{}
-
-    /// Reusable field temporary 4 for addition chain powers.
-    private var _t4[]int64 = [16]int64{}
-
-    /// Reusable field temporary 5 for addition chain powers.
-    private var _t5[]int64 = [16]int64{}
-
-    /// Reusable field temporary 6 for projective point formulas.
-    private var _pA[]int64 = [16]int64{}
-
-    /// Reusable field temporary 7 for projective point formulas.
-    private var _pB[]int64 = [16]int64{}
-
-    /// Reusable field temporary 8 for projective point formulas.
-    private var _pC[]int64 = [16]int64{}
-
-    /// Reusable field temporary 9 for projective point formulas.
-    private var _pD[]int64 = [16]int64{}
-
-    /// Reusable field temporary 10 for projective point formulas.
-    private var _pE[]int64 = [16]int64{}
-
-    /// Reusable field temporary 11 for projective point formulas.
-    private var _pF[]int64 = [16]int64{}
-
-    /// Reusable field temporary 12 for projective point formulas.
-    private var _pG[]int64 = [16]int64{}
-
-    /// Reusable field temporary 13 for projective point formulas.
-    private var _pH[]int64 = [16]int64{}
-
-    /// Reusable field temporary 14 for projective point formulas.
-    private var _pJ[]int64 = [16]int64{}
-
-    /// Scalar multiplication scratch point X.
-    private var _smTmpX[]int64 = [16]int64{}
-
-    /// Scalar multiplication scratch point Y.
-    private var _smTmpY[]int64 = [16]int64{}
-
-    /// Scalar multiplication scratch point Z.
-    private var _smTmpZ[]int64 = [16]int64{}
-
-    /// Primary working projective point X.
-    private var _pt1X[]int64 = [16]int64{}
-
-    /// Primary working projective point Y.
-    private var _pt1Y[]int64 = [16]int64{}
-
-    /// Primary working projective point Z.
-    private var _pt1Z[]int64 = [16]int64{}
-
-    /// Secondary working projective point X.
-    private var _pt2X[]int64 = [16]int64{}
-
-    /// Secondary working projective point Y.
-    private var _pt2Y[]int64 = [16]int64{}
-
-    /// Secondary working projective point Z.
-    private var _pt2Z[]int64 = [16]int64{}
-
-    /// Tertiary working projective point X (R or A).
-    private var _pt3X[]int64 = [16]int64{}
-
-    /// Tertiary working projective point Y (R or A).
-    private var _pt3Y[]int64 = [16]int64{}
-
-    /// Tertiary working projective point Z (R or A).
-    private var _pt3Z[]int64 = [16]int64{}
-
-    /// Quaternary working projective point X (A during verify).
-    private var _pt4X[]int64 = [16]int64{}
-
-    /// Quaternary working projective point Y (A during verify).
-    private var _pt4Y[]int64 = [16]int64{}
-
-    /// Quaternary working projective point Z (A during verify).
-    private var _pt4Z[]int64 = [16]int64{}
-
-    /// Reusable 114-byte SHAKE256 digest staging buffer.
-    private var _h114[]uint8 = [114]uint8{}
-
-    /// Reusable 57-byte scalar buffer A (clamped private scalar or S).
-    private var _scA[]uint8 = [57]uint8{}
-
-    /// Reusable 57-byte scalar buffer R (ephemeral nonce).
-    private var _scR[]uint8 = [57]uint8{}
-
-    /// Reusable 57-byte scalar buffer K (challenge scalar).
-    private var _scK[]uint8 = [57]uint8{}
-
-    /// Reusable 57-byte public key staging buffer during signing.
-    private var _pubTmp[]uint8 = [57]uint8{}
-
-    /// Reusable 8-word accumulator for constant-time modular reduction modulo L.
-    private var _scAcc[]uint64 = [8]uint64{}
-
-    /// Reusable 8-word subtraction buffer for constant-time modular reduction modulo L.
-    private var _scDiff[]uint64 = [8]uint64{}
-
-    /// Reusable 15-limb operand A for 448-bit scalar multiplication.
-    private var _mulA[]uint32 = [15]uint32{}
-
-    /// Reusable 15-limb operand B for 448-bit scalar multiplication.
-    private var _mulB[]uint32 = [15]uint32{}
-
-    /// Reusable 30-limb product buffer for `r + k * a` before reduction modulo L.
-    private var _mulProd[]uint32 = [30]uint32{}
-
-    /// Reusable 120-byte serialized product buffer for reduction modulo L.
-    private var _prodBytes[]uint8 = [120]uint8{}
-
-    /// True once Ed448 curve constants and domain separator are initialized.
+    /// True once immutable Ed448 curve constants and domain separator are initialized.
     private var _ready bool = false
 
-    /// Initializes Ed448 Goldilocks curve constants, base point limbs, group order L, and shared Keccak tables once before baseline audits.
+    /// Initializes immutable Ed448 Goldilocks curve constants, base point limbs, group order L, and shared Keccak tables once.
     public func Prewarm() void {
         if _ready {
             return
@@ -235,24 +321,27 @@ public shared class Ed448 {
         _baseY[15] = 0x0693F467L
 
         FeSetOne(_feOne)
+        SipAbi.MemoryFence()
         _ready = true
     }
 
-    /// Derives a 57-byte RFC 8032 compressed Ed448 public key from a 57-byte private seed and wipes secret intermediates.
+    /// Derives a 57-byte RFC 8032 compressed Ed448 public key from a 57-byte private seed using per-call state and wipes secret intermediates.
     /// @param seed57 Source 57-byte seed array.
     /// @param seedOff Starting offset in <paramref name="seed57"/>.
     /// @param outPub57 Destination byte array with at least 57 bytes from <paramref name="pubOff"/>.
     /// @param pubOff Starting offset in <paramref name="outPub57"/>.
     public func PublicFromSeed(seed57[]uint8, seedOff int32, outPub57[]uint8, pubOff int32) void {
         Prewarm()
-        Shake256AndCrypto.Shake256Once(seed57, seedOff, KeyBytes, _h114, 0, 114)
-        ClampScalar(_h114, _scA)
-        ScalarMultPoint(_scA, _baseX, _baseY, _feOne, _pt1X, _pt1Y, _pt1Z)
-        EncodePoint(_pt1X, _pt1Y, _pt1Z, outPub57, pubOff)
-        ZeroSecretState()
+        let w = Ed448Work()
+        Shake256AndCrypto.Shake256Once(seed57, seedOff, KeyBytes, w.H114, 0, 114)
+        ClampScalar(w.H114, w.ScA)
+        ScalarMultPoint(w, w.ScA, _baseX, _baseY, _feOne, w.Pt1X, w.Pt1Y, w.Pt1Z)
+        EncodePoint(w, w.Pt1X, w.Pt1Y, w.Pt1Z, outPub57, pubOff)
+        w.Release()
+        SipHeap.Release(w)
     }
 
-    /// Signs <paramref name="msg"/> using pure RFC 8032 Ed448 (empty context) with a 57-byte seed into a 114-byte signature and wipes secret intermediates.
+    /// Signs <paramref name="msg"/> using pure RFC 8032 Ed448 (empty context) with a 57-byte seed using per-call state and wipes secret intermediates.
     /// @param seed57 Source 57-byte seed array.
     /// @param seedOff Starting offset in <paramref name="seed57"/>.
     /// @param msg Message byte array.
@@ -271,38 +360,40 @@ public shared class Ed448 {
         sigOff int32
     ) bool {
         Prewarm()
-        Shake256AndCrypto.Shake256Once(seed57, seedOff, KeyBytes, _h114, 0, 114)
-        ClampScalar(_h114, _scA)
+        let w = Ed448Work()
+        Shake256AndCrypto.Shake256Once(seed57, seedOff, KeyBytes, w.H114, 0, 114)
+        ClampScalar(w.H114, w.ScA)
 
-        ScalarMultPoint(_scA, _baseX, _baseY, _feOne, _pt1X, _pt1Y, _pt1Z)
-        EncodePoint(_pt1X, _pt1Y, _pt1Z, _pubTmp, 0)
+        ScalarMultPoint(w, w.ScA, _baseX, _baseY, _feOne, w.Pt1X, w.Pt1Y, w.Pt1Z)
+        EncodePoint(w, w.Pt1X, w.Pt1Y, w.Pt1Z, w.PubTmp, 0)
 
-        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
-        Shake256AndCrypto.ShakeAbsorb(_dom4, 0, 10)
-        Shake256AndCrypto.ShakeAbsorb(_h114, KeyBytes, KeyBytes)
-        Shake256AndCrypto.ShakeAbsorb(msg, msgOff, msgLen)
-        Shake256AndCrypto.ShakeFinalize()
-        Shake256AndCrypto.ShakeSqueeze(_h114, 0, 114)
-        ReduceBytesModL(_h114, 114, _scR)
+        Shake256AndCrypto.InitState(w.Sponge, Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.AbsorbState(w.Sponge, _dom4, 0, 10)
+        Shake256AndCrypto.AbsorbState(w.Sponge, w.H114, KeyBytes, KeyBytes)
+        Shake256AndCrypto.AbsorbState(w.Sponge, msg, msgOff, msgLen)
+        Shake256AndCrypto.FinalizeState(w.Sponge)
+        Shake256AndCrypto.SqueezeState(w.Sponge, w.H114, 0, 114)
+        ReduceBytesModL(w, w.H114, 114, w.ScR)
 
-        ScalarMultPoint(_scR, _baseX, _baseY, _feOne, _pt1X, _pt1Y, _pt1Z)
-        EncodePoint(_pt1X, _pt1Y, _pt1Z, outSig114, sigOff)
+        ScalarMultPoint(w, w.ScR, _baseX, _baseY, _feOne, w.Pt1X, w.Pt1Y, w.Pt1Z)
+        EncodePoint(w, w.Pt1X, w.Pt1Y, w.Pt1Z, outSig114, sigOff)
 
-        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
-        Shake256AndCrypto.ShakeAbsorb(_dom4, 0, 10)
-        Shake256AndCrypto.ShakeAbsorb(outSig114, sigOff, KeyBytes)
-        Shake256AndCrypto.ShakeAbsorb(_pubTmp, 0, KeyBytes)
-        Shake256AndCrypto.ShakeAbsorb(msg, msgOff, msgLen)
-        Shake256AndCrypto.ShakeFinalize()
-        Shake256AndCrypto.ShakeSqueeze(_h114, 0, 114)
-        ReduceBytesModL(_h114, 114, _scK)
+        Shake256AndCrypto.InitState(w.Sponge, Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.AbsorbState(w.Sponge, _dom4, 0, 10)
+        Shake256AndCrypto.AbsorbState(w.Sponge, outSig114, sigOff, KeyBytes)
+        Shake256AndCrypto.AbsorbState(w.Sponge, w.PubTmp, 0, KeyBytes)
+        Shake256AndCrypto.AbsorbState(w.Sponge, msg, msgOff, msgLen)
+        Shake256AndCrypto.FinalizeState(w.Sponge)
+        Shake256AndCrypto.SqueezeState(w.Sponge, w.H114, 0, 114)
+        ReduceBytesModL(w, w.H114, 114, w.ScK)
 
-        ScalarMulAddModL(_scR, _scK, _scA, outSig114, sigOff + KeyBytes)
-        ZeroSecretState()
+        ScalarMulAddModL(w, w.ScR, w.ScK, w.ScA, outSig114, sigOff + KeyBytes)
+        w.Release()
+        SipHeap.Release(w)
         return true
     }
 
-    /// Verifies a 114-byte RFC 8032 pure Ed448 signature using strict canonical point/scalar decoding and cofactored verification `[4]([S]B - R - [k]A) == O`.
+    /// Verifies a 114-byte RFC 8032 pure Ed448 signature using strict canonical point/scalar decoding and cofactored verification `[4]([S]B - R - [k]A) == O` with per-call working state.
     /// @param pub57 Public key byte array.
     /// @param pubOff Starting offset of the 57-byte public key.
     /// @param msg Message byte array.
@@ -321,16 +412,43 @@ public shared class Ed448 {
         sigOff int32
     ) bool {
         Prewarm()
-        if !TryDecodePoint(pub57, pubOff, _pt4X, _pt4Y, _pt4Z) {
+        let w = Ed448Work()
+        let ok = VerifyWithWork(w, pub57, pubOff, msg, msgOff, msgLen, sig114, sigOff)
+        w.Release()
+        SipHeap.Release(w)
+        return ok
+    }
+
+    /// Performs Ed448 verification inside caller-owned working state <paramref name="w"/>.
+    /// @param w Per-call Ed448 working buffers.
+    /// @param pub57 Public key byte array.
+    /// @param pubOff Starting offset of the 57-byte public key.
+    /// @param msg Message byte array.
+    /// @param msgOff Starting offset in <paramref name="msg"/>.
+    /// @param msgLen Message byte length.
+    /// @param sig114 Signature byte array.
+    /// @param sigOff Starting offset of the 114-byte signature.
+    /// @returns True when verification succeeds.
+    private func VerifyWithWork(
+        w Ed448Work,
+        pub57[]uint8,
+        pubOff int32,
+        msg[]uint8,
+        msgOff int32,
+        msgLen int32,
+        sig114[]uint8,
+        sigOff int32
+    ) bool {
+        if !TryDecodePoint(w, pub57, pubOff, w.Pt4X, w.Pt4Y, w.Pt4Z) {
             return false
         }
-        if FeIsZero(_pt4X) || FeIsZero(_pt4Y) {
+        if FeIsZero(w.Pt4X) || FeIsZero(w.Pt4Y) {
             return false
         }
-        if !TryDecodePoint(sig114, sigOff, _pt3X, _pt3Y, _pt3Z) {
+        if !TryDecodePoint(w, sig114, sigOff, w.Pt3X, w.Pt3Y, w.Pt3Z) {
             return false
         }
-        if FeIsZero(_pt3X) || FeIsZero(_pt3Y) {
+        if FeIsZero(w.Pt3X) || FeIsZero(w.Pt3Y) {
             return false
         }
         if !IsCanonicalScalarLtL(sig114, sigOff + KeyBytes) {
@@ -339,34 +457,34 @@ public shared class Ed448 {
 
         var i int32 = 0
         while i < KeyBytes {
-            _scA[i] = sig114[sigOff + KeyBytes + i]
+            w.ScA[i] = sig114[sigOff + KeyBytes + i]
             i = i + 1
         }
 
-        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
-        Shake256AndCrypto.ShakeAbsorb(_dom4, 0, 10)
-        Shake256AndCrypto.ShakeAbsorb(sig114, sigOff, KeyBytes)
-        Shake256AndCrypto.ShakeAbsorb(pub57, pubOff, KeyBytes)
-        Shake256AndCrypto.ShakeAbsorb(msg, msgOff, msgLen)
-        Shake256AndCrypto.ShakeFinalize()
-        Shake256AndCrypto.ShakeSqueeze(_h114, 0, 114)
-        Shake256AndCrypto.ZeroSpongeState()
-        ReduceBytesModL(_h114, 114, _scK)
+        Shake256AndCrypto.InitState(w.Sponge, Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.AbsorbState(w.Sponge, _dom4, 0, 10)
+        Shake256AndCrypto.AbsorbState(w.Sponge, sig114, sigOff, KeyBytes)
+        Shake256AndCrypto.AbsorbState(w.Sponge, pub57, pubOff, KeyBytes)
+        Shake256AndCrypto.AbsorbState(w.Sponge, msg, msgOff, msgLen)
+        Shake256AndCrypto.FinalizeState(w.Sponge)
+        Shake256AndCrypto.SqueezeState(w.Sponge, w.H114, 0, 114)
+        Shake256AndCrypto.ZeroState(w.Sponge)
+        ReduceBytesModL(w, w.H114, 114, w.ScK)
 
-        ScalarMultPoint(_scA, _baseX, _baseY, _feOne, _pt1X, _pt1Y, _pt1Z)
-        ScalarMultPoint(_scK, _pt4X, _pt4Y, _pt4Z, _pt2X, _pt2Y, _pt2Z)
-        PointAdd(_pt2X, _pt2Y, _pt2Z, _pt3X, _pt3Y, _pt3Z, _pt2X, _pt2Y, _pt2Z)
-        FeNeg(_pt2X, _pt2X)
-        PointAdd(_pt1X, _pt1Y, _pt1Z, _pt1X, _pt1Y, _pt1Z, _pt2X, _pt2Y, _pt2Z)
+        ScalarMultPoint(w, w.ScA, _baseX, _baseY, _feOne, w.Pt1X, w.Pt1Y, w.Pt1Z)
+        ScalarMultPoint(w, w.ScK, w.Pt4X, w.Pt4Y, w.Pt4Z, w.Pt2X, w.Pt2Y, w.Pt2Z)
+        PointAdd(w, w.Pt2X, w.Pt2Y, w.Pt2Z, w.Pt3X, w.Pt3Y, w.Pt3Z, w.Pt2X, w.Pt2Y, w.Pt2Z)
+        FeNeg(w.Pt2X, w.Pt2X)
+        PointAdd(w, w.Pt1X, w.Pt1Y, w.Pt1Z, w.Pt1X, w.Pt1Y, w.Pt1Z, w.Pt2X, w.Pt2Y, w.Pt2Z)
 
-        PointDouble(_pt1X, _pt1Y, _pt1Z, _pt1X, _pt1Y, _pt1Z)
-        PointDouble(_pt1X, _pt1Y, _pt1Z, _pt1X, _pt1Y, _pt1Z)
+        PointDouble(w, w.Pt1X, w.Pt1Y, w.Pt1Z, w.Pt1X, w.Pt1Y, w.Pt1Z)
+        PointDouble(w, w.Pt1X, w.Pt1Y, w.Pt1Z, w.Pt1X, w.Pt1Y, w.Pt1Z)
 
-        FeCanonicalize(_pt1X)
-        FeCanonicalize(_pt1Y)
-        FeCanonicalize(_pt1Z)
+        FeCanonicalize(w, w.Pt1X)
+        FeCanonicalize(w, w.Pt1Y)
+        FeCanonicalize(w, w.Pt1Z)
 
-        return FeIsZero(_pt1X) && !FeIsZero(_pt1Z) && FeEquals(_pt1Y, _pt1Z)
+        return FeIsZero(w.Pt1X) && !FeIsZero(w.Pt1Z) && FeEquals(w.Pt1Y, w.Pt1Z)
     }
 
     /// Runs the verified RFC 8032 Section 7.4 and OpenSSL 4.1.1 Ed448 KAT vectors plus canonical and tamper rejections.
@@ -512,34 +630,6 @@ public shared class Ed448 {
         return ok
     }
 
-    /// Wipes sensitive secret scalar and digest buffers plus the shared Keccak sponge state.
-    private func ZeroSecretState() void {
-        Shake256AndCrypto.ZeroBytes(_h114, 0, 114)
-        Shake256AndCrypto.ZeroBytes(_scA, 0, KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_scR, 0, KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_scK, 0, KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_pubTmp, 0, KeyBytes)
-        Shake256AndCrypto.ZeroBytes(_prodBytes, 0, 120)
-        var i int32 = 0
-        while i < 8 {
-            _scAcc[i] = 0UL
-            _scDiff[i] = 0UL
-            i = i + 1
-        }
-        i = 0
-        while i < 15 {
-            _mulA[i] = 0U
-            _mulB[i] = 0U
-            i = i + 1
-        }
-        i = 0
-        while i < 30 {
-            _mulProd[i] = 0U
-            i = i + 1
-        }
-        Shake256AndCrypto.ZeroSpongeState()
-    }
-
     /// Clamps the first 57 bytes of a 114-byte SHAKE256 digest per RFC 8032 Section 5.2.5.
     /// @param h114 Source 114-byte digest.
     /// @param dst57 Destination 57-byte clamped scalar.
@@ -555,6 +645,7 @@ public shared class Ed448 {
     }
 
     /// Computes constant-time projective scalar multiplication `[scalar]P` over bits 447..0.
+    /// @param w Per-call Ed448 working buffers.
     /// @param scalar57 57-byte little-endian scalar with top byte zero.
     /// @param px Input point X coordinate.
     /// @param py Input point Y coordinate.
@@ -563,6 +654,7 @@ public shared class Ed448 {
     /// @param ry Output point Y coordinate (must not alias input coordinates).
     /// @param rz Output point Z coordinate (must not alias input coordinates).
     private func ScalarMultPoint(
+        w Ed448Work,
         scalar57[]uint8,
         px[]int64,
         py[]int64,
@@ -577,17 +669,18 @@ public shared class Ed448 {
 
         var bit int32 = 447
         while bit >= 0 {
-            PointDouble(rx, ry, rz, rx, ry, rz)
-            PointAdd(_smTmpX, _smTmpY, _smTmpZ, rx, ry, rz, px, py, pz)
+            PointDouble(w, rx, ry, rz, rx, ry, rz)
+            PointAdd(w, w.SmTmpX, w.SmTmpY, w.SmTmpZ, rx, ry, rz, px, py, pz)
             let b = (int64(scalar57[bit >> 3]) >> (bit & 7)) & 1L
-            FeCMov(rx, _smTmpX, b)
-            FeCMov(ry, _smTmpY, b)
-            FeCMov(rz, _smTmpZ, b)
+            FeCMov(rx, w.SmTmpX, b)
+            FeCMov(ry, w.SmTmpY, b)
+            FeCMov(rz, w.SmTmpZ, b)
             bit = bit - 1
         }
     }
 
     /// Adds two projective Edwards448 points using RFC 8032 Section 5.2.4 complete projective addition formulas.
+    /// @param w Per-call Ed448 working buffers.
     /// @param ox Output X coordinate.
     /// @param oy Output Y coordinate.
     /// @param oz Output Z coordinate.
@@ -598,6 +691,7 @@ public shared class Ed448 {
     /// @param y2 Second point Y coordinate.
     /// @param z2 Second point Z coordinate.
     private func PointAdd(
+        w Ed448Work,
         ox[]int64,
         oy[]int64,
         oz[]int64,
@@ -608,64 +702,66 @@ public shared class Ed448 {
         y2[]int64,
         z2[]int64
     ) void {
-        FeMul(_pA, z1, z2)
-        FeSq(_pB, _pA)
-        FeMul(_pC, x1, x2)
-        FeMul(_pD, y1, y2)
-        FeMul(_pE, _pC, _pD)
-        FeMul(_pE, _pE, _feD)
-        FeSub(_pF, _pB, _pE)
-        FeAdd(_pG, _pB, _pE)
-        FeAdd(_pH, x1, y1)
-        FeAdd(_pJ, x2, y2)
-        FeMul(_pH, _pH, _pJ)
-        FeSub(_pH, _pH, _pC)
-        FeSub(_pH, _pH, _pD)
-        FeMul(_pJ, _pA, _pF)
-        FeMul(ox, _pJ, _pH)
-        FeSub(_pH, _pD, _pC)
-        FeMul(_pJ, _pA, _pG)
-        FeMul(oy, _pJ, _pH)
-        FeMul(oz, _pF, _pG)
+        FeMul(w, w.PA, z1, z2)
+        FeSq(w, w.PB, w.PA)
+        FeMul(w, w.PC, x1, x2)
+        FeMul(w, w.PD, y1, y2)
+        FeMul(w, w.PE, w.PC, w.PD)
+        FeMul(w, w.PE, w.PE, _feD)
+        FeSub(w.PF, w.PB, w.PE)
+        FeAdd(w.PG, w.PB, w.PE)
+        FeAdd(w.PH, x1, y1)
+        FeAdd(w.PJ, x2, y2)
+        FeMul(w, w.PH, w.PH, w.PJ)
+        FeSub(w.PH, w.PH, w.PC)
+        FeSub(w.PH, w.PH, w.PD)
+        FeMul(w, w.PJ, w.PA, w.PF)
+        FeMul(w, ox, w.PJ, w.PH)
+        FeSub(w.PH, w.PD, w.PC)
+        FeMul(w, w.PJ, w.PA, w.PG)
+        FeMul(w, oy, w.PJ, w.PH)
+        FeMul(w, oz, w.PF, w.PG)
     }
 
     /// Doubles one projective Edwards448 point using RFC 8032 Section 5.2.4 projective doubling formulas.
+    /// @param w Per-call Ed448 working buffers.
     /// @param ox Output X coordinate.
     /// @param oy Output Y coordinate.
     /// @param oz Output Z coordinate.
     /// @param x1 Input X coordinate.
     /// @param y1 Input Y coordinate.
     /// @param z1 Input Z coordinate.
-    private func PointDouble(ox[]int64, oy[]int64, oz[]int64, x1[]int64, y1[]int64, z1[]int64) void {
-        FeAdd(_pB, x1, y1)
-        FeSq(_pB, _pB)
-        FeSq(_pC, x1)
-        FeSq(_pD, y1)
-        FeAdd(_pE, _pC, _pD)
-        FeSq(_pH, z1)
-        FeAdd(_pH, _pH, _pH)
-        FeSub(_pJ, _pE, _pH)
-        FeSub(_pA, _pB, _pE)
-        FeMul(ox, _pA, _pJ)
-        FeSub(_pA, _pC, _pD)
-        FeMul(oy, _pE, _pA)
-        FeMul(oz, _pE, _pJ)
+    private func PointDouble(w Ed448Work, ox[]int64, oy[]int64, oz[]int64, x1[]int64, y1[]int64, z1[]int64) void {
+        FeAdd(w.PB, x1, y1)
+        FeSq(w, w.PB, w.PB)
+        FeSq(w, w.PC, x1)
+        FeSq(w, w.PD, y1)
+        FeAdd(w.PE, w.PC, w.PD)
+        FeSq(w, w.PH, z1)
+        FeAdd(w.PH, w.PH, w.PH)
+        FeSub(w.PJ, w.PE, w.PH)
+        FeSub(w.PA, w.PB, w.PE)
+        FeMul(w, ox, w.PA, w.PJ)
+        FeSub(w.PA, w.PC, w.PD)
+        FeMul(w, oy, w.PE, w.PA)
+        FeMul(w, oz, w.PE, w.PJ)
     }
 
     /// Encodes a projective Edwards448 point into 57 compressed bytes per RFC 8032 Section 5.2.2.
+    /// @param w Per-call Ed448 working buffers.
     /// @param px Input projective X coordinate.
     /// @param py Input projective Y coordinate.
     /// @param pz Input projective Z coordinate.
     /// @param dst57 Destination byte array.
     /// @param dstOff Starting byte offset.
-    private func EncodePoint(px[]int64, py[]int64, pz[]int64, dst57[]uint8, dstOff int32) void {
-        FeInv(_pA, pz)
-        FeMul(_pB, px, _pA)
-        FeMul(_pC, py, _pA)
-        FeCanonicalize(_pB)
-        FeCanonicalize(_pC)
-        FeToBytes56(_pC, dst57, dstOff)
-        dst57[dstOff + 56] = if (_pB[0] & 1L) != 0L {
+    private func EncodePoint(w Ed448Work, px[]int64, py[]int64, pz[]int64, dst57[]uint8, dstOff int32) void {
+        FeInv(w, w.PA, pz)
+        FeMul(w, w.PB, px, w.PA)
+        FeMul(w, w.PC, py, w.PA)
+        FeCanonicalize(w, w.PB)
+        FeCanonicalize(w, w.PC)
+        FeToBytes56(w.PC, dst57, dstOff)
+        dst57[dstOff + 56] = if (w.PB[0] & 1L) != 0L {
             0x80U
         } else {
             0x00U
@@ -673,13 +769,14 @@ public shared class Ed448 {
     }
 
     /// Strictly decodes a 57-byte compressed Edwards448 point into projective coordinates, rejecting non-canonical encodings, non-zero top padding bits, and negative zero.
+    /// @param w Per-call Ed448 working buffers.
     /// @param src57 Source byte array.
     /// @param srcOff Starting byte offset.
     /// @param ox Destination X coordinate.
     /// @param oy Destination Y coordinate.
     /// @param oz Destination Z coordinate (set to 1).
     /// @returns True when the 57-byte encoding represents a canonical Edwards448 point.
-    private func TryDecodePoint(src57[]uint8, srcOff int32, ox[]int64, oy[]int64, oz[]int64) bool {
+    private func TryDecodePoint(w Ed448Work, src57[]uint8, srcOff int32, ox[]int64, oy[]int64, oz[]int64) bool {
         let last = src57[srcOff + 56]
         if (last & 0x7FU) != 0U {
             return false
@@ -690,33 +787,33 @@ public shared class Ed448 {
             return false
         }
 
-        FeSq(_pA, oy)
-        FeSub(_pB, _pA, _feOne)
-        FeMul(_pC, _pA, _feD)
-        FeSub(_pC, _pC, _feOne)
+        FeSq(w, w.PA, oy)
+        FeSub(w.PB, w.PA, _feOne)
+        FeMul(w, w.PC, w.PA, _feD)
+        FeSub(w.PC, w.PC, _feOne)
 
-        FeSq(_pD, _pC)
-        FeMul(_pE, _pD, _pC)
-        FeMul(_pF, _pB, _pC)
-        FeMul(_pG, _pB, _pE)
-        FePowPMinus3Div4(_pH, _pG)
-        FeMul(ox, _pF, _pH)
+        FeSq(w, w.PD, w.PC)
+        FeMul(w, w.PE, w.PD, w.PC)
+        FeMul(w, w.PF, w.PB, w.PC)
+        FeMul(w, w.PG, w.PB, w.PE)
+        FePowPMinus3Div4(w, w.PH, w.PG)
+        FeMul(w, ox, w.PF, w.PH)
 
-        FeSq(_pJ, ox)
-        FeMul(_pJ, _pJ, _pC)
-        FeCanonicalize(_pJ)
-        FeCanonicalize(_pB)
-        if !FeEquals(_pJ, _pB) {
+        FeSq(w, w.PJ, ox)
+        FeMul(w, w.PJ, w.PJ, w.PC)
+        FeCanonicalize(w, w.PJ)
+        FeCanonicalize(w, w.PB)
+        if !FeEquals(w.PJ, w.PB) {
             return false
         }
 
-        FeCanonicalize(ox)
+        FeCanonicalize(w, ox)
         if FeIsZero(ox) && xSign != 0U {
             return false
         }
         if uint8(ox[0] & 1L) != xSign {
             FeNeg(ox, ox)
-            FeCanonicalize(ox)
+            FeCanonicalize(w, ox)
         }
         FeSetOne(oz)
         return true
@@ -733,10 +830,10 @@ public shared class Ed448 {
         var borrow uint64 = 0UL
         var i int32 = 0
         while i < 7 {
-            let w = BpkgProtocol.ReadU64Le(s57, off + (i * 8))
+            let wWord = BpkgProtocol.ReadU64Le(s57, off + (i * 8))
             let lw = _orderL[i]
-            let sub1 = w - lw
-            let b1 = if w < lw {
+            let sub1 = wWord - lw
+            let b1 = if wWord < lw {
                 1UL
             } else {
                 0UL
@@ -753,13 +850,14 @@ public shared class Ed448 {
     }
 
     /// Reduces a little-endian unsigned byte string of length <paramref name="inLen"/> modulo L in strict constant time into 57 bytes.
+    /// @param w Per-call Ed448 working buffers.
     /// @param src Little-endian unsigned integer bytes.
     /// @param inLen Exact byte length of <paramref name="src"/>.
     /// @param dst57 Destination 57-byte reduced scalar in [0, L).
-    private func ReduceBytesModL(src[]uint8, inLen int32, dst57[]uint8) void {
+    private func ReduceBytesModL(w Ed448Work, src[]uint8, inLen int32, dst57[]uint8) void {
         var i int32 = 0
         while i < 8 {
-            _scAcc[i] = 0UL
+            w.ScAcc[i] = 0UL
             i = i + 1
         }
         var bit = (inLen * 8) - 1
@@ -767,8 +865,8 @@ public shared class Ed448 {
             var carry = uint64((src[bit >> 3] >> (bit & 7)) & 1U)
             i = 0
             while i < 8 {
-                let nextCarry = _scAcc[i] >> 63
-                _scAcc[i] = (_scAcc[i] << 1) | carry
+                let nextCarry = w.ScAcc[i] >> 63
+                w.ScAcc[i] = (w.ScAcc[i] << 1) | carry
                 carry = nextCarry
                 i = i + 1
             }
@@ -776,10 +874,10 @@ public shared class Ed448 {
             var borrow uint64 = 0UL
             i = 0
             while i < 8 {
-                let w = _scAcc[i]
+                let ww = w.ScAcc[i]
                 let lw = _orderL[i]
-                let sub1 = w - lw
-                let b1 = if w < lw {
+                let sub1 = ww - lw
+                let b1 = if ww < lw {
                     1UL
                 } else {
                     0UL
@@ -790,7 +888,7 @@ public shared class Ed448 {
                 } else {
                     0UL
                 }
-                _scDiff[i] = sub2
+                w.ScDiff[i] = sub2
                 borrow = b1 | b2
                 i = i + 1
             }
@@ -798,7 +896,7 @@ public shared class Ed448 {
             let mask = borrow - 1UL
             i = 0
             while i < 8 {
-                _scAcc[i] = (_scAcc[i] & (~mask)) | (_scDiff[i] & mask)
+                w.ScAcc[i] = (w.ScAcc[i] & (~mask)) | (w.ScDiff[i] & mask)
                 i = i + 1
             }
             bit = bit - 1
@@ -806,74 +904,75 @@ public shared class Ed448 {
 
         i = 0
         while i < 7 {
-            BpkgProtocol.WriteU64Le(dst57, i * 8, _scAcc[i])
+            BpkgProtocol.WriteU64Le(dst57, i * 8, w.ScAcc[i])
             i = i + 1
         }
         dst57[56] = 0U
     }
 
     /// Computes `S = (r + k * a) mod L` in constant time and writes the 57-byte little-endian result into <paramref name="dst"/>.
+    /// @param w Per-call Ed448 working buffers.
     /// @param r57 57-byte nonce scalar r.
     /// @param k57 57-byte challenge scalar k.
     /// @param a57 57-byte clamped private scalar a.
     /// @param dst Destination byte array.
     /// @param dstOff Starting byte offset for the 57-byte result S.
-    private func ScalarMulAddModL(r57[]uint8, k57[]uint8, a57[]uint8, dst[]uint8, dstOff int32) void {
+    private func ScalarMulAddModL(w Ed448Work, r57[]uint8, k57[]uint8, a57[]uint8, dst[]uint8, dstOff int32) void {
         var i int32 = 0
         while i < 15 {
-            _mulA[i] = ReadU32Padded57(k57, i * 4)
-            _mulB[i] = ReadU32Padded57(a57, i * 4)
+            w.MulA[i] = ReadU32Padded57(k57, i * 4)
+            w.MulB[i] = ReadU32Padded57(a57, i * 4)
             i = i + 1
         }
         i = 0
         while i < 30 {
-            _mulProd[i] = 0U
+            w.MulProd[i] = 0U
             i = i + 1
         }
         i = 0
         while i < 15 {
             var carry uint64 = 0UL
-            let ai = uint64(_mulA[i])
+            let ai = uint64(w.MulA[i])
             var j int32 = 0
             while j < 15 {
-                let sum = uint64(_mulProd[i + j]) + (ai * uint64(_mulB[j])) + carry
-                _mulProd[i + j] = uint32(sum & 0xFFFFFFFFUL)
+                let sum = uint64(w.MulProd[i + j]) + (ai * uint64(w.MulB[j])) + carry
+                w.MulProd[i + j] = uint32(sum & 0xFFFFFFFFUL)
                 carry = sum >> 32
                 j = j + 1
             }
-            _mulProd[i + 15] = uint32(carry)
+            w.MulProd[i + 15] = uint32(carry)
             i = i + 1
         }
 
         var addCarry uint64 = 0UL
         i = 0
         while i < 15 {
-            let sum = uint64(_mulProd[i]) + uint64(ReadU32Padded57(r57, i * 4)) + addCarry
-            _mulProd[i] = uint32(sum & 0xFFFFFFFFUL)
+            let sum = uint64(w.MulProd[i]) + uint64(ReadU32Padded57(r57, i * 4)) + addCarry
+            w.MulProd[i] = uint32(sum & 0xFFFFFFFFUL)
             addCarry = sum >> 32
             i = i + 1
         }
         while i < 30 {
-            let sum = uint64(_mulProd[i]) + addCarry
-            _mulProd[i] = uint32(sum & 0xFFFFFFFFUL)
+            let sum = uint64(w.MulProd[i]) + addCarry
+            w.MulProd[i] = uint32(sum & 0xFFFFFFFFUL)
             addCarry = sum >> 32
             i = i + 1
         }
 
         i = 0
         while i < 30 {
-            let v = _mulProd[i]
-            _prodBytes[(i * 4) + 0] = uint8(v & 0xFFU)
-            _prodBytes[(i * 4) + 1] = uint8((v >> 8) & 0xFFU)
-            _prodBytes[(i * 4) + 2] = uint8((v >> 16) & 0xFFU)
-            _prodBytes[(i * 4) + 3] = uint8((v >> 24) & 0xFFU)
+            let v = w.MulProd[i]
+            w.ProdBytes[(i * 4) + 0] = uint8(v & 0xFFU)
+            w.ProdBytes[(i * 4) + 1] = uint8((v >> 8) & 0xFFU)
+            w.ProdBytes[(i * 4) + 2] = uint8((v >> 16) & 0xFFU)
+            w.ProdBytes[(i * 4) + 3] = uint8((v >> 24) & 0xFFU)
             i = i + 1
         }
 
-        ReduceBytesModL(_prodBytes, 120, _pubTmp)
+        ReduceBytesModL(w, w.ProdBytes, 120, w.PubTmp)
         i = 0
         while i < KeyBytes {
-            dst[dstOff + i] = _pubTmp[i]
+            dst[dstOff + i] = w.PubTmp[i]
             i = i + 1
         }
     }
@@ -1019,13 +1118,14 @@ public shared class Ed448 {
     }
 
     /// Multiplies two Goldilocks field elements `(a * b) mod p` using 16 x 28-bit signed 64-bit limbs with zero 128-bit arithmetic.
+    /// @param w Per-call Ed448 working buffers.
     /// @param dst Destination 16-limb field element (may alias operands).
     /// @param a First operand with limbs in `[0, 2^28)`.
     /// @param b Second operand with limbs in `[0, 2^28)`.
-    private func FeMul(dst[]int64, a[]int64, b[]int64) void {
+    private func FeMul(w Ed448Work, dst[]int64, a[]int64, b[]int64) void {
         var k int32 = 0
         while k < 32 {
-            _mulT[k] = 0L
+            w.MulT[k] = 0L
             k = k + 1
         }
         var i int32 = 0
@@ -1033,17 +1133,17 @@ public shared class Ed448 {
             let ai = a[i]
             var j int32 = 0
             while j < 16 {
-                _mulT[i + j] = _mulT[i + j] + (ai * b[j])
+                w.MulT[i + j] = w.MulT[i + j] + (ai * b[j])
                 j = j + 1
             }
             i = i + 1
         }
         i = 0
         while i < 8 {
-            let b0 = _mulT[i]
-            let b1 = _mulT[8 + i]
-            let b2 = _mulT[16 + i]
-            let b3 = _mulT[24 + i]
+            let b0 = w.MulT[i]
+            let b1 = w.MulT[8 + i]
+            let b2 = w.MulT[16 + i]
+            let b3 = w.MulT[24 + i]
             dst[i] = b0 + b2 + b3
             dst[8 + i] = b1 + b2 + b3 + b3
             i = i + 1
@@ -1052,83 +1152,88 @@ public shared class Ed448 {
     }
 
     /// Computes `a^2 mod p` into <paramref name="dst"/>.
+    /// @param w Per-call Ed448 working buffers.
     /// @param dst Destination 16-limb field element.
     /// @param a Operand.
-    private func FeSq(dst[]int64, a[]int64) void {
-        FeMul(dst, a, a)
+    private func FeSq(w Ed448Work, dst[]int64, a[]int64) void {
+        FeMul(w, dst, a, a)
     }
 
     /// Squares <paramref name="dst"/> in place <paramref name="count"/> times modulo p.
+    /// @param w Per-call Ed448 working buffers.
     /// @param dst Field element updated in place.
     /// @param count Number of squarings to apply.
-    private func FeSqN(dst[]int64, count int32) void {
+    private func FeSqN(w Ed448Work, dst[]int64, count int32) void {
         var i int32 = 0
         while i < count {
-            FeMul(dst, dst, dst)
+            FeMul(w, dst, dst, dst)
             i = i + 1
         }
     }
 
     /// Computes `x^((p - 3) / 4) mod p = x^(2^446 - 2^222 - 1) mod p` in constant time using a fixed addition chain.
+    /// @param w Per-call Ed448 working buffers.
     /// @param dst Destination 16-limb field element.
     /// @param x Input field element.
-    private func FePowPMinus3Div4(dst[]int64, x[]int64) void {
-        FeSq(_t0, x)
-        FeMul(_t0, _t0, x)
+    private func FePowPMinus3Div4(w Ed448Work, dst[]int64, x[]int64) void {
+        FeSq(w, w.T0, x)
+        FeMul(w, w.T0, w.T0, x)
 
-        FeSq(_t1, _t0)
-        FeMul(_t1, _t1, x)
+        FeSq(w, w.T1, w.T0)
+        FeMul(w, w.T1, w.T1, x)
 
-        FeCopy(_t2, _t1)
-        FeSqN(_t2, 3)
-        FeMul(_t2, _t2, _t1)
+        FeCopy(w.T2, w.T1)
+        FeSqN(w, w.T2, 3)
+        FeMul(w, w.T2, w.T2, w.T1)
 
-        FeCopy(_t3, _t2)
-        FeSqN(_t3, 6)
-        FeMul(_t3, _t3, _t2)
+        FeCopy(w.T3, w.T2)
+        FeSqN(w, w.T3, 6)
+        FeMul(w, w.T3, w.T3, w.T2)
 
-        FeCopy(_t4, _t3)
-        FeSqN(_t4, 12)
-        FeMul(_t4, _t4, _t3)
-        FeSqN(_t4, 3)
-        FeMul(_t4, _t4, _t1)
+        FeCopy(w.T4, w.T3)
+        FeSqN(w, w.T4, 12)
+        FeMul(w, w.T4, w.T4, w.T3)
+        FeSqN(w, w.T4, 3)
+        FeMul(w, w.T4, w.T4, w.T1)
 
-        FeCopy(_t5, _t4)
-        FeSqN(_t5, 27)
-        FeMul(_t5, _t5, _t4)
-        FeSq(_t5, _t5)
-        FeMul(_t5, _t5, x)
+        FeCopy(w.T5, w.T4)
+        FeSqN(w, w.T5, 27)
+        FeMul(w, w.T5, w.T5, w.T4)
+        FeSq(w, w.T5, w.T5)
+        FeMul(w, w.T5, w.T5, x)
 
-        FeCopy(_t2, _t5)
-        FeSqN(_t2, 55)
-        FeMul(_t2, _t2, _t5)
-        FeSq(_t2, _t2)
-        FeMul(_t2, _t2, x)
+        FeCopy(w.T2, w.T5)
+        FeSqN(w, w.T2, 55)
+        FeMul(w, w.T2, w.T2, w.T5)
+        FeSq(w, w.T2, w.T2)
+        FeMul(w, w.T2, w.T2, x)
 
-        FeCopy(_t3, _t2)
-        FeSqN(_t3, 111)
-        FeMul(_t3, _t3, _t2)
+        FeCopy(w.T3, w.T2)
+        FeSqN(w, w.T3, 111)
+        FeMul(w, w.T3, w.T3, w.T2)
 
-        FeSq(_t4, _t3)
-        FeMul(_t4, _t4, x)
+        FeSq(w, w.T4, w.T3)
+        FeMul(w, w.T4, w.T4, x)
 
-        FeSqN(_t4, 223)
-        FeMul(dst, _t4, _t3)
+        FeSqN(w, w.T4, 223)
+        FeMul(w, dst, w.T4, w.T3)
     }
 
     /// Computes the modular multiplicative inverse `x^(p - 2) mod p = (x^((p - 3)/4))^4 * x` in constant time.
+    /// @param w Per-call Ed448 working buffers.
     /// @param dst Destination 16-limb field element.
     /// @param x Input field element.
-    private func FeInv(dst[]int64, x[]int64) void {
-        FePowPMinus3Div4(_t0, x)
-        FeSq(_t0, _t0)
-        FeSq(_t0, _t0)
-        FeMul(dst, _t0, x)
+    private func FeInv(w Ed448Work, dst[]int64, x[]int64) void {
+        FePowPMinus3Div4(w, w.T0, x)
+        FeSq(w, w.T0, w.T0)
+        FeSq(w, w.T0, w.T0)
+        FeMul(w, dst, w.T0, x)
     }
 
     /// Canonically reduces a `[0, 2^448 - 1]` field element into `[0, p)` in constant time.
+    /// @param w Per-call Ed448 working buffers.
     /// @param a Field element canonicalized in place.
-    private func FeCanonicalize(a[]int64) void {
+    private func FeCanonicalize(w Ed448Work, a[]int64) void {
         FeReduceLimbs(a)
         var borrow int64 = 0L
         var i int32 = 0
@@ -1139,14 +1244,14 @@ public shared class Ed448 {
                 0x0FFFFFFFL
             }
             let diff = a[i] - pi - borrow
-            _t0[i] = diff & 0x0FFFFFFFL
+            w.T0[i] = diff & 0x0FFFFFFFL
             borrow = (diff >> 63) & 1L
             i = i + 1
         }
         let mask = borrow - 1L
         i = 0
         while i < 16 {
-            a[i] = (a[i] & (~mask)) | (_t0[i] & mask)
+            a[i] = (a[i] & (~mask)) | (w.T0[i] & mask)
             i = i + 1
         }
     }

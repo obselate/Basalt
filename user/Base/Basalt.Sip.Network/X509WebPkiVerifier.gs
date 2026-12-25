@@ -242,7 +242,7 @@ public shared class X509WebPkiVerifier {
             0,
             out dummySan
         )
-        if st != SipServiceProtocol.RpcOk || keyType == 0U || keyLen <= 0 || keyLen > RootKeyStride {
+        if st != SipServiceProtocol.RpcOk || isCa == 0U || keyType == 0U || keyLen <= 0 || keyLen > RootKeyStride {
             return false
         }
         return AddRootCaAnchor(keyType, rsaExp, _cSubjHash, _issuerKey, keyLen)
@@ -839,7 +839,7 @@ public shared class X509WebPkiVerifier {
                 return SipServiceProtocol.RpcErrTlsUntrustedCert
             }
             if tag == 0xA3U {
-                ParseExtensions(
+                if !ParseExtensions(
                     certAddr,
                     elemOff,
                     elemOff + elemLen,
@@ -848,7 +848,9 @@ public shared class X509WebPkiVerifier {
                     checkSan,
                     out outIsCa,
                     out outSanMatched
-                )
+                ) {
+                    return SipServiceProtocol.RpcErrTlsUntrustedCert
+                }
                 break
             }
         }
@@ -1070,12 +1072,12 @@ public shared class X509WebPkiVerifier {
                     }
                 }
             }
-            return SigAlgRsaPssSha256
+            return 0U
         }
         return 0U
     }
 
-    /// Walks X.509v3 extensions inside `[3] EXPLICIT`, reading BasicConstraints (`2.5.29.19`) and optionally matching subjectAltName (`2.5.29.17`).
+    /// Walks X.509v3 extensions inside `[3] EXPLICIT`, reading BasicConstraints (`2.5.29.19`), KeyUsage (`2.5.29.15`), and optionally matching subjectAltName (`2.5.29.17`), rejecting any unrecognized critical extension per RFC 5280 Section 4.2.
     /// @param baseAddr Certificate DER base address.
     /// @param off Body offset inside `[3] EXPLICIT`.
     /// @param end End offset of `[3] EXPLICIT`.
@@ -1084,6 +1086,7 @@ public shared class X509WebPkiVerifier {
     /// @param checkSan True to evaluate SAN dNSName matching.
     /// @param outIsCa Receives 1 if BasicConstraints `cA == true`, else 0.
     /// @param outSanMatched Receives true when SAN matched <paramref name="hostAddr"/>.
+    /// @returns True when all extensions parsed cleanly and no unrecognized critical extension was present.
     private func ParseExtensions(
         baseAddr uint64,
         off uint32,
@@ -1093,14 +1096,16 @@ public shared class X509WebPkiVerifier {
         checkSan bool,
         out outIsCa uint32,
         out outSanMatched bool
-    ) void {
+    ) bool {
         outIsCa = 0U
         outSanMatched = false
+        var hasKeyUsage = false
+        var kuByte0 uint8 = 0U
         var pos = off
         var seqOff uint32 = 0U
         var seqLen uint32 = 0U
         if !ReadDerElement(baseAddr, end, ref pos, 0x30U, out seqOff, out seqLen) {
-            return
+            return false
         }
         let seqEnd = seqOff + seqLen
         var ePos = seqOff
@@ -1108,32 +1113,37 @@ public shared class X509WebPkiVerifier {
             var extOff uint32 = 0U
             var extLen uint32 = 0U
             if !ReadDerElement(baseAddr, seqEnd, ref ePos, 0x30U, out extOff, out extLen) {
-                return
+                return false
             }
             let extEnd = extOff + extLen
             var fPos = extOff
             var oidOff uint32 = 0U
             var oidLen uint32 = 0U
             if !ReadDerElement(baseAddr, extEnd, ref fPos, 0x06U, out oidOff, out oidLen) {
-                return
+                return false
             }
+            var isCritical = false
             if fPos < extEnd && SipAbi.ReadU8(baseAddr + uint64(fPos)) == 0x01U {
                 var critOff uint32 = 0U
                 var critLen uint32 = 0U
-                if !ReadDerElement(baseAddr, extEnd, ref fPos, 0x01U, out critOff, out critLen) {
-                    return
+                if !ReadDerElement(baseAddr, extEnd, ref fPos, 0x01U, out critOff, out critLen) || critLen != 1U {
+                    return false
                 }
+                isCritical = SipAbi.ReadU8(baseAddr + uint64(critOff)) != 0U
             }
             var valOff uint32 = 0U
             var valLen uint32 = 0U
             if !ReadDerElement(baseAddr, extEnd, ref fPos, 0x04U, out valOff, out valLen) {
-                return
+                return false
             }
-            if checkSan && MatchesOid3(baseAddr, oidOff, oidLen, 0x55U, 0x1DU, 0x11U) {
-                if MatchSanGeneralNames(baseAddr, valOff, valOff + valLen, hostAddr, hostLen) {
+            var recognized = false
+            if MatchesOid3(baseAddr, oidOff, oidLen, 0x55U, 0x1DU, 0x11U) {
+                recognized = true
+                if checkSan && MatchSanGeneralNames(baseAddr, valOff, valOff + valLen, hostAddr, hostLen) {
                     outSanMatched = true
                 }
             } else if MatchesOid3(baseAddr, oidOff, oidLen, 0x55U, 0x1DU, 0x13U) {
+                recognized = true
                 var bcPos = valOff
                 var bcSeqOff uint32 = 0U
                 var bcSeqLen uint32 = 0U
@@ -1148,8 +1158,31 @@ public shared class X509WebPkiVerifier {
                         outIsCa = 1U
                     }
                 }
+            } else if MatchesOid3(baseAddr, oidOff, oidLen, 0x55U, 0x1DU, 0x0FU) {
+                recognized = true
+                var kuPos = valOff
+                var bsOff uint32 = 0U
+                var bsLen uint32 = 0U
+                if !ReadDerElement(baseAddr, valOff + valLen, ref kuPos, 0x03U, out bsOff, out bsLen) || bsLen < 2U {
+                    return false
+                }
+                hasKeyUsage = true
+                kuByte0 = SipAbi.ReadU8(baseAddr + uint64(bsOff + 1U))
+            }
+            if isCritical && !recognized {
+                return false
             }
         }
+        if hasKeyUsage {
+            if outIsCa != 0U {
+                if (kuByte0 & 0x04U) == 0U {
+                    return false
+                }
+            } else if checkSan && (kuByte0 & 0xA0U) == 0U {
+                return false
+            }
+        }
+        return true
     }
 
     /// Parses a subjectAltName GeneralNames SEQUENCE and checks each dNSName (tag 0x82) against <paramref name="hostAddr"/>.

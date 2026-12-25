@@ -3,22 +3,28 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Zero-GC read-only FAT32 mounted volume reader supporting 8.3 and VFAT LFN UTF-8 filenames over `BLK.*` or RAM block VMOs.
+/// Zero-GC read-only FAT32 mounted volume reader with lazy on-demand directory cluster traversal, Floyd cycle detection, strict >= 65,525 cluster spec validation, and full UTF-16 VFAT LFN decoding.
 public class Fat32MountedVolume {
-    /// Maximum indexed directory and file nodes cached per mounted FAT32 volume (inode 1 = mount root).
-    private const MaxNodes int32 = 256
+    /// Minimum cluster count required by the Microsoft FAT32 specification.
+    public const MinFat32Clusters uint64 = 65525UL
 
-    /// Maximum UTF-8 filename byte length stored per indexed FAT32 entry.
-    private const NameStride int32 = 128
+    /// Maximum UTF-8 byte length permitted for a decoded 255-code-unit VFAT LFN filename.
+    private const MaxUtf8NameBytes int32 = 1020
 
-    /// Maximum FAT32 cluster chain hops followed per directory or file read to guard against corrupt cycles.
-    private const MaxClusterHops int32 = 4096
+    /// Initial capacity of the dynamically growable registered-inode handle table.
+    private const InitialNodeCap int32 = 64
+
+    /// Initial capacity of the dynamically growable filename byte pool.
+    private const InitialNamePoolCap int32 = 4096
 
     /// Size of the internal DMA staging VMO in bytes (64 KB = 16 pages).
     private const DmaBytes uint64 = 65536UL
 
     /// Maximum cached read-only file VMOs held per mounted FAT32 volume.
     private const MaxCachedFiles int32 = 16
+
+    /// Maximum RAM-backed block device VMO size accepted for mounted FAT32 volumes (64 MB).
+    private const MaxRamVmoBytes uint64 = 67108864UL
 
     /// Disjoint virtual base address for this mount's block session ring VMO.
     private let _blkRingBase uint64
@@ -98,29 +104,41 @@ public class Fat32MountedVolume {
     /// Total number of valid clusters in the FAT32 data area.
     private var _totalClusters uint32
 
-    /// Number of indexed nodes in the flat catalog (`1..MaxNodes`, index 0 = inode 1 root).
+    /// Number of lazily registered inode handles (`>= 1`, index 0 = inode 1 root).
     private var _nodeCount int32
 
+    /// Allocated slot capacity of the registered inode handle arrays.
+    private var _nodeCap int32
+
     /// Per-node parent local inode ID (`1` for root).
-    private let _nodeParent[]uint32
+    private var _nodeParent[]uint32
 
     /// Per-node kind (`1` = directory, `2` = regular file).
-    private let _nodeKind[]uint32
+    private var _nodeKind[]uint32
 
     /// Per-node starting FAT32 cluster number.
-    private let _nodeCluster[]uint32
+    private var _nodeCluster[]uint32
 
-    /// Per-node file byte length (or direct child count for directories).
-    private let _nodeSize[]uint64
+    /// Per-node file byte length (0 for directories).
+    private var _nodeSize[]uint64
 
     /// Per-node modified Unix UTC seconds decoded from FAT directory timestamps.
-    private let _nodeModUtc[]uint64
+    private var _nodeModUtc[]uint64
 
-    /// Per-node UTF-8 filename lengths.
-    private let _nodeNameLen[]uint16
+    /// Per-node starting byte offset inside <see cref="_namePool"/>.
+    private var _nodeNameOff[]int32
 
-    /// Flat UTF-8 filename pool (`MaxNodes * NameStride` bytes).
-    private let _nodeNames[]uint8
+    /// Per-node UTF-8 filename byte length.
+    private var _nodeNameLen[]uint16
+
+    /// Dynamically growable UTF-8 filename pool backing lazily registered nodes.
+    private var _namePool[]uint8
+
+    /// Allocated byte capacity of <see cref="_namePool"/>.
+    private var _namePoolCap int32
+
+    /// Current used byte length inside <see cref="_namePool"/>.
+    private var _namePoolLen int32
 
     /// Local inode IDs cached in the bounded FIFO read-only file VMO cache.
     private let _cacheInode[]uint32
@@ -174,40 +192,48 @@ public class Fat32MountedVolume {
         _firstDataSec = 0UL
         _totalClusters = 0U
         _nodeCount = 0
-        _nodeParent = [256]uint32{}
-        _nodeKind = [256]uint32{}
-        _nodeCluster = [256]uint32{}
-        _nodeSize = [256]uint64{}
-        _nodeModUtc = [256]uint64{}
-        _nodeNameLen = [256]uint16{}
-        _nodeNames = [32768]uint8{}
+        _nodeCap = InitialNodeCap
+        _nodeParent = [64]uint32{}
+        _nodeKind = [64]uint32{}
+        _nodeCluster = [64]uint32{}
+        _nodeSize = [64]uint64{}
+        _nodeModUtc = [64]uint64{}
+        _nodeNameOff = [64]int32{}
+        _nodeNameLen = [64]uint16{}
+        _namePool = [4096]uint8{}
+        _namePoolCap = InitialNamePoolCap
+        _namePoolLen = 0
         _cacheInode = [16]uint32{}
         _cacheVmo = [16]uint64{}
         _cacheHash = [16]uint64{}
         _cacheNext = 0
     }
 
-    /// Connects the block backend or RAM VMO, validates the FAT32 BPB, and indexes directories and files read-only.
+    /// Connects the block backend or RAM VMO, validates the FAT32 BPB, and registers only root inode 1 for lazy on-demand directory traversal.
     /// @returns True when a valid FAT32 volume was mounted cleanly.
     public func InitializeAndMount() bool {
         var mapped uint64 = 0UL
-        let stDma = SipAbi.VmoCreate(DmaBytes, out _dmaVmo)
-        if stDma != 0L {
+        if SipAbi.VmoCreate(DmaBytes, out _dmaVmo) != 0L {
             return false
         }
         if SipAbi.VmoMap(0UL, _dmaVmo, _dmaBase, 0UL, DmaBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            CleanupInitHandles()
             return false
         }
         if SipAbi.VmoCreate(4096UL, out _pathScratchVmo) != 0L {
+            CleanupInitHandles()
             return false
         }
         if SipAbi.VmoMap(0UL, _pathScratchVmo, _pathScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            CleanupInitHandles()
             return false
         }
         if !AttachBackend() {
+            CleanupInitHandles()
             return false
         }
         if !ProbeFat32Bpb() {
+            CleanupInitHandles()
             return false
         }
 
@@ -217,16 +243,16 @@ public class Fat32MountedVolume {
         _nodeCluster[0] = _rootClus
         _nodeSize[0] = 0UL
         _nodeModUtc[0] = 0UL
+        _nodeNameOff[0] = 0
         _nodeNameLen[0] = 0U
-
-        IndexDirectory(1U, _rootClus, 0)
+        _namePoolLen = 0
         return true
     }
 
-    /// Returns total 4 KB blocks, approximate used blocks, indexed live node count, and generation 1.
+    /// Returns total 4 KB blocks, approximate used blocks, registered live node count, and generation 1.
     /// @param outTotalBlocks Receives total 4 KB blocks.
     /// @param outUsedBlocks Receives approximate allocated 4 KB blocks.
-    /// @param outLiveInodes Receives indexed directory and file count.
+    /// @param outLiveInodes Receives lazily registered directory and file handle count.
     /// @param outGeneration Receives fixed generation 1 for read-only FAT32.
     public func StatVolume(
         out outTotalBlocks uint64,
@@ -245,7 +271,7 @@ public class Fat32MountedVolume {
     public func GetBackendTag() uint64 -> _backendTag
 
     /// Checks whether <paramref name="inodeId"/> is an active directory inside <paramref name="scopedRoot"/>.
-    /// @param inodeId Local inode ID (`1..256`).
+    /// @param inodeId Local inode ID.
     /// @param scopedRoot Allowed local subtree root inode ID.
     /// @returns True when <paramref name="inodeId"/> is a live directory inside <paramref name="scopedRoot"/>.
     public func IsLiveDirectoryInSubtree(inodeId uint32, scopedRoot uint32) bool {
@@ -255,7 +281,7 @@ public class Fat32MountedVolume {
         return _nodeKind[int32(inodeId - 1U)] == InodeTree.KindDirectory && IsInSubtree(inodeId, scopedRoot)
     }
 
-    /// Checks whether <paramref name="inodeId"/> equals or descends from <paramref name="scopedRoot"/>.
+    /// Checks whether <paramref name="inodeId"/> equals or descends from <paramref name="scopedRoot"/> using Floyd cycle detection.
     /// @param inodeId Target local inode ID.
     /// @param scopedRoot Subtree root local inode ID.
     /// @returns True when <paramref name="inodeId"/> lies within <paramref name="scopedRoot"/>.
@@ -263,17 +289,38 @@ public class Fat32MountedVolume {
         if inodeId == 0U || scopedRoot == 0U || int32(inodeId) > _nodeCount || int32(scopedRoot) > _nodeCount {
             return false
         }
-        var cur = inodeId
-        var hops int32 = 0
-        while hops < 32 {
-            if cur == scopedRoot {
-                return true
-            }
-            if cur == 1U {
+        if inodeId == scopedRoot {
+            return true
+        }
+        var slow = inodeId
+        var fast = inodeId
+        while true {
+            if fast == 1U {
                 return false
             }
-            cur = _nodeParent[int32(cur - 1U)]
-            hops = hops + 1
+            let f1 = _nodeParent[int32(fast - 1U)]
+            if f1 == scopedRoot {
+                return true
+            }
+            if f1 == 1U || f1 == 0U || int32(f1) > _nodeCount {
+                return false
+            }
+            let f2 = _nodeParent[int32(f1 - 1U)]
+            if f2 == scopedRoot {
+                return true
+            }
+            if f2 == 1U || f2 == 0U || int32(f2) > _nodeCount {
+                return false
+            }
+            let s1 = _nodeParent[int32(slow - 1U)]
+            if s1 == scopedRoot {
+                return true
+            }
+            if s1 == 0U || int32(s1) > _nodeCount || s1 == f2 {
+                return false
+            }
+            slow = s1
+            fast = f2
         }
         return false
     }
@@ -369,8 +416,8 @@ public class Fat32MountedVolume {
     /// @param scopedRoot Allowed local subtree root inode.
     /// @param inodeId Target local inode ID.
     /// @param outKind Receives kind (1=dir, 2=file).
-    /// @param outByteLen Receives file byte length or child count.
-    /// @param outHash Receives 0 (or file content digest when read).
+    /// @param outByteLen Receives file byte length or 0 for directories.
+    /// @param outHash Receives 0.
     /// @param outParent Receives parent local inode ID.
     /// @returns RpcOk or negative RPC status.
     public func StatEntry(
@@ -430,7 +477,7 @@ public class Fat32MountedVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Lists up to 64 direct children of <paramref name="dirInodeId"/> in 64-byte legacy records.
+    /// Lists up to 64 direct children of <paramref name="dirInodeId"/> on demand in 64-byte legacy records.
     /// @param scopedRoot Allowed local subtree root inode.
     /// @param dirInodeId Target local directory inode ID.
     /// @param outVmoGrant Caller writable 4 KB output VMO grant.
@@ -458,40 +505,31 @@ public class Fat32MountedVolume {
             return SipServiceProtocol.RpcErrDenied
         }
         SipAbi.MemZero(_clientScratchBase, 4096UL)
-        var count uint64 = 0UL
-        var i int32 = 1
-        while i < _nodeCount && count < 64UL {
-            if _nodeParent[i] == targetDir {
-                let dst = _clientScratchBase + (count * 64UL)
-                let nLen = uint32(_nodeNameLen[i])
-                SipAbi.WriteU32(dst + 0x00UL, uint32(i + 1))
-                SipAbi.WriteU32(dst + 0x04UL, _nodeKind[i])
-                SipAbi.WriteU32(dst + 0x08UL, targetDir)
-                SipAbi.WriteU32(dst + 0x0CUL, nLen)
-                SipAbi.WriteU64(dst + 0x10UL, _nodeSize[i])
-                let copyN = if nLen > 16U {
-                    16U
-                } else {
-                    nLen
-                }
-                var c uint32 = 0U
-                while c < copyN {
-                    SipAbi.WriteU8(dst + 0x28UL + uint64(c), _nodeNames[(i * NameStride) + int32(c)])
-                    c = c + 1U
-                }
-                SipAbi.WriteU64(dst + 0x38UL, _nodeModUtc[i])
-                count = count + 1UL
-            }
-            i = i + 1
-        }
+        var written uint64 = 0UL
+        var seen uint64 = 0UL
+        var used uint64 = 0UL
+        var hitLimit = false
+        TraverseDirectory(
+            targetDir,
+            0UL,
+            true,
+            _clientScratchBase,
+            4096UL,
+            0UL,
+            0U,
+            ref seen,
+            ref written,
+            ref used,
+            ref hitLimit
+        )
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, _clientScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
-        outCount = count
+        outCount = written
         return SipServiceProtocol.RpcOk
     }
 
-    /// Lists paginated variable-length UTF-8 directory records matching `DirectoryTree.ListUtf8`.
+    /// Lists paginated variable-length UTF-8 directory records on demand matching `DirectoryTree.ListUtf8`.
     /// @param scopedRoot Allowed local subtree root inode.
     /// @param dirInodeId Target local directory inode ID.
     /// @param startCursor Zero-based linear child cursor.
@@ -538,35 +576,19 @@ public class Fat32MountedVolume {
         var written uint64 = 0UL
         var used uint64 = 0UL
         var hitLimit = false
-        var i int32 = 1
-        while i < _nodeCount {
-            if _nodeParent[i] == targetDir {
-                if seen >= startCursor {
-                    let nLen = uint32(_nodeNameLen[i])
-                    let recLen = uint64((32U + nLen + 7U) & 0xFFFFFFF8U)
-                    if (used + recLen) > clamped {
-                        hitLimit = true
-                        break
-                    }
-                    let dst = _clientScratchBase + used
-                    SipAbi.WriteU32(dst + 0x00UL, uint32(i + 1))
-                    SipAbi.WriteU32(dst + 0x04UL, _nodeKind[i])
-                    SipAbi.WriteU64(dst + 0x08UL, _nodeSize[i])
-                    SipAbi.WriteU64(dst + 0x10UL, 0UL)
-                    SipAbi.WriteU16(dst + 0x18UL, uint16(recLen))
-                    SipAbi.WriteU16(dst + 0x1AUL, uint16(nLen))
-                    var c uint32 = 0U
-                    while c < nLen {
-                        SipAbi.WriteU8(dst + 0x20UL + uint64(c), _nodeNames[(i * NameStride) + int32(c)])
-                        c = c + 1U
-                    }
-                    used = used + recLen
-                    written = written + 1UL
-                }
-                seen = seen + 1UL
-            }
-            i = i + 1
-        }
+        TraverseDirectory(
+            targetDir,
+            startCursor,
+            false,
+            _clientScratchBase,
+            clamped,
+            0UL,
+            0U,
+            ref seen,
+            ref written,
+            ref used,
+            ref hitLimit
+        )
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, _clientScratchBase, 0UL, clamped)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
@@ -757,6 +779,31 @@ public class Fat32MountedVolume {
 
     /// Unmaps and revokes all block channel handles, DMA/RAM VMOs, and SipHeap node tables cleanly.
     public func Shutdown() void {
+        CleanupInitHandles()
+        var ci int32 = 0
+        while ci < MaxCachedFiles {
+            if _cacheVmo[ci] != 0UL {
+                let _ = SipAbi.CapRevoke(_cacheVmo[ci], 1UL)
+                _cacheVmo[ci] = 0UL
+            }
+            _cacheInode[ci] = 0U
+            ci = ci + 1
+        }
+        SipHeap.Release(_cacheInode)
+        SipHeap.Release(_cacheVmo)
+        SipHeap.Release(_cacheHash)
+        SipHeap.Release(_nodeParent)
+        SipHeap.Release(_nodeKind)
+        SipHeap.Release(_nodeCluster)
+        SipHeap.Release(_nodeSize)
+        SipHeap.Release(_nodeModUtc)
+        SipHeap.Release(_nodeNameOff)
+        SipHeap.Release(_nodeNameLen)
+        SipHeap.Release(_namePool)
+    }
+
+    /// Unmaps and revokes RAM, block session, path scratch, and DMA staging handles allocated during initialization.
+    private func CleanupInitHandles() void {
         if _ramVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes)
             let _ = SipAbi.CapRevoke(_ramVmo, 1UL)
@@ -802,25 +849,6 @@ public class Fat32MountedVolume {
             let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
             _dmaVmo = 0UL
         }
-        var ci int32 = 0
-        while ci < MaxCachedFiles {
-            if _cacheVmo[ci] != 0UL {
-                let _ = SipAbi.CapRevoke(_cacheVmo[ci], 1UL)
-                _cacheVmo[ci] = 0UL
-            }
-            _cacheInode[ci] = 0U
-            ci = ci + 1
-        }
-        SipHeap.Release(_cacheInode)
-        SipHeap.Release(_cacheVmo)
-        SipHeap.Release(_cacheHash)
-        SipHeap.Release(_nodeParent)
-        SipHeap.Release(_nodeKind)
-        SipHeap.Release(_nodeCluster)
-        SipHeap.Release(_nodeSize)
-        SipHeap.Release(_nodeModUtc)
-        SipHeap.Release(_nodeNameLen)
-        SipHeap.Release(_nodeNames)
     }
 
     /// Resolves a path stored inside <see cref="_pathScratchBase"/> starting at <paramref name="startOff"/>.
@@ -943,43 +971,417 @@ public class Fat32MountedVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Finds a direct child of <paramref name="parentIno"/> matching the UTF-8 name at <paramref name="nameAddr"/> case-insensitively (FAT semantics).
+    /// Finds a direct child of <paramref name="parentIno"/> by lazily scanning its FAT32 cluster chain with Floyd cycle detection.
     /// @param parentIno Parent directory local inode ID.
-    /// @param nameAddr Readable virtual base address of the name bytes.
+    /// @param nameAddr Readable virtual base address of the UTF-8 target name.
     /// @param nameLen Byte length of the target name.
-    /// @returns Matching local inode ID (`2..256`), or 0 if not found.
+    /// @returns Matching registered local inode ID, or 0 if not found.
     private func FindDirectChild(parentIno uint32, nameAddr uint64, nameLen uint32) uint32 {
-        if nameLen == 0U || nameLen > uint32(NameStride) {
+        if nameLen == 0U || nameLen > uint32(MaxUtf8NameBytes) || parentIno == 0U || int32(parentIno) > _nodeCount {
             return 0U
         }
-        var i int32 = 1
-        while i < _nodeCount {
-            if _nodeParent[i] == parentIno && uint32(_nodeNameLen[i]) == nameLen {
-                var matched = true
-                var c uint32 = 0U
-                while c < nameLen {
-                    let a = ToLowerAscii(_nodeNames[(i * NameStride) + int32(c)])
-                    let b = ToLowerAscii(SipAbi.ReadU8(nameAddr + uint64(c)))
-                    if a != b {
-                        matched = false
+        var seen uint64 = 0UL
+        var matched uint64 = 0UL
+        var used uint64 = 0UL
+        var hitLimit = false
+        TraverseDirectory(
+            parentIno,
+            0UL,
+            false,
+            0UL,
+            0UL,
+            nameAddr,
+            nameLen,
+            ref seen,
+            ref matched,
+            ref used,
+            ref hitLimit
+        )
+        return uint32(matched)
+    }
+
+    /// Streams one FAT32 directory cluster chain using Floyd cycle detection and full UTF-16 LFN decoding for listing or lookup.
+    /// @param dirIno Parent directory local inode ID.
+    /// @param startCursor Zero-based entry index to begin emitting during listing.
+    /// @param legacy64 True to emit 64-byte legacy records, false for variable-length UTF-8 records.
+    /// @param dstVaddr Writable output buffer base (0 when performing lookup).
+    /// @param dstBytes Output buffer byte capacity (0 when performing lookup).
+    /// @param matchAddr Readable UTF-8 target name address when non-zero (lookup mode).
+    /// @param matchLen Byte length of target name when <paramref name="matchAddr"/> is non-zero.
+    /// @param seen Total valid entries scanned.
+    /// @param outVal Emitted entry count (list mode) or matched inode ID (lookup mode).
+    /// @param used Bytes consumed in <paramref name="dstVaddr"/> (list mode).
+    /// @param hitLimit Set true when output buffer cannot fit the next record (list mode).
+    private func TraverseDirectory(
+        dirIno uint32,
+        startCursor uint64,
+        legacy64 bool,
+        dstVaddr uint64,
+        dstBytes uint64,
+        matchAddr uint64,
+        matchLen uint32,
+        ref seen uint64,
+        ref outVal uint64,
+        ref used uint64,
+        ref hitLimit bool
+    ) void {
+        let dirIdx = int32(dirIno - 1U)
+        let startCluster = _nodeCluster[dirIdx]
+        if !IsValidDataCluster(startCluster) {
+            return
+        }
+        let lookupMode = matchAddr != 0UL
+        let lfnUtf16 = [260]uint16{}
+        let utf8Buf = [1024]uint8{}
+        var lfnValid = false
+        var lfnChecksum uint8 = 0U
+        var lfnChars int32 = 0
+        let secBuf = _dmaBase + 8192UL
+
+        var clus = startCluster
+        var hare = startCluster
+        var reachedEnd = false
+        while IsValidDataCluster(clus) && !reachedEnd && !hitLimit {
+            let clusLba = _partStartLba + _firstDataSec + (uint64(clus - 2U) * uint64(_secPerClus))
+            var s uint32 = 0U
+            while s < _secPerClus && !reachedEnd && !hitLimit {
+                if !ReadSector512(clusLba + uint64(s), secBuf) {
+                    reachedEnd = true
+                    break
+                }
+                var entOff uint64 = 0UL
+                while entOff < 512UL && !hitLimit {
+                    let ent = secBuf + entOff
+                    let firstByte = SipAbi.ReadU8(ent + 0UL)
+                    if firstByte == 0x00U {
+                        reachedEnd = true
                         break
                     }
-                    c = c + 1U
+                    if firstByte == 0xE5U {
+                        lfnValid = false
+                        lfnChars = 0
+                        entOff = entOff + 32UL
+                        continue
+                    }
+                    let attr = SipAbi.ReadU8(ent + 11UL)
+                    if attr == 0x0FU {
+                        let seq = firstByte & 0x1FU
+                        let isLastLfn = (firstByte & 0x40U) != 0U
+                        let csum = SipAbi.ReadU8(ent + 13UL)
+                        if seq >= 1U && seq <= 20U {
+                            if isLastLfn {
+                                var z int32 = 0
+                                while z < 260 {
+                                    lfnUtf16[z] = 0U
+                                    z = z + 1
+                                }
+                                lfnValid = true
+                                lfnChecksum = csum
+                                lfnChars = int32(seq) * 13
+                            } else if !lfnValid || csum != lfnChecksum {
+                                lfnValid = false
+                            }
+                            if lfnValid {
+                                DecodeLfnUtf16Slot(ent, lfnUtf16, int32(seq - 1U) * 13)
+                            }
+                        } else {
+                            lfnValid = false
+                        }
+                        entOff = entOff + 32UL
+                        continue
+                    }
+                    if (attr & 0x08U) != 0U {
+                        lfnValid = false
+                        lfnChars = 0
+                        entOff = entOff + 32UL
+                        continue
+                    }
+
+                    if firstByte != 46U {
+                        let shortCsum = ComputeShortNameChecksum(ent)
+                        let useLfn = lfnValid && shortCsum == lfnChecksum
+                        var nameLen int32 = 0
+                        if useLfn {
+                            nameLen = EncodeUtf16ToUtf8(lfnUtf16, lfnChars, utf8Buf, MaxUtf8NameBytes)
+                        }
+                        if nameLen == 0 {
+                            nameLen = DecodeShort83Name(ent, utf8Buf, 0)
+                        }
+                        if nameLen > 0 && IsSafeFatEntryName(utf8Buf, 0, nameLen) {
+                            let isDir = (attr & 0x10U) != 0U
+                            let hiClus = uint32(SipAbi.ReadU16(ent + 20UL))
+                            let loClus = uint32(SipAbi.ReadU16(ent + 26UL))
+                            let entryClus = (hiClus << 16) | loClus
+                            let fSize = if isDir {
+                                0UL
+                            } else {
+                                uint64(SipAbi.ReadU32(ent + 28UL))
+                            }
+                            let modUtc = DecodeFatTimestampUtc(SipAbi.ReadU16(ent + 24UL), SipAbi.ReadU16(ent + 22UL))
+                            let kind = if isDir {
+                                InodeTree.KindDirectory
+                            } else {
+                                InodeTree.KindFile
+                            }
+
+                            if lookupMode {
+                                if uint32(nameLen) == matchLen &&
+                                    NamesEqualCaseInsensitive(utf8Buf, 0, matchAddr, nameLen) {
+                                    outVal = uint64(
+                                        GetOrRegisterChild(dirIno, kind, entryClus, fSize, modUtc, utf8Buf, nameLen)
+                                    )
+                                    reachedEnd = true
+                                    break
+                                }
+                            } else if legacy64 {
+                                if outVal >= 64UL {
+                                    hitLimit = true
+                                    break
+                                }
+                                let childIno = GetOrRegisterChild(
+                                    dirIno,
+                                    kind,
+                                    entryClus,
+                                    fSize,
+                                    modUtc,
+                                    utf8Buf,
+                                    nameLen
+                                )
+                                let dst = dstVaddr + (outVal * 64UL)
+                                SipAbi.WriteU32(dst + 0x00UL, childIno)
+                                SipAbi.WriteU32(dst + 0x04UL, kind)
+                                SipAbi.WriteU32(dst + 0x08UL, dirIno)
+                                SipAbi.WriteU32(dst + 0x0CUL, uint32(nameLen))
+                                SipAbi.WriteU64(dst + 0x10UL, fSize)
+                                let copyN = if nameLen > 16 {
+                                    16
+                                } else {
+                                    nameLen
+                                }
+                                var c int32 = 0
+                                while c < copyN {
+                                    SipAbi.WriteU8(dst + 0x28UL + uint64(c), utf8Buf[c])
+                                    c = c + 1
+                                }
+                                SipAbi.WriteU64(dst + 0x38UL, modUtc)
+                                outVal = outVal + 1UL
+                                seen = seen + 1UL
+                            } else {
+                                if seen >= startCursor {
+                                    let recLen = uint64((32 + nameLen + 7) & 0xFFFFFFF8)
+                                    if (used + recLen) > dstBytes {
+                                        hitLimit = true
+                                        break
+                                    }
+                                    let childIno = GetOrRegisterChild(
+                                        dirIno,
+                                        kind,
+                                        entryClus,
+                                        fSize,
+                                        modUtc,
+                                        utf8Buf,
+                                        nameLen
+                                    )
+                                    let dst = dstVaddr + used
+                                    SipAbi.WriteU32(dst + 0x00UL, childIno)
+                                    SipAbi.WriteU32(dst + 0x04UL, kind)
+                                    SipAbi.WriteU64(dst + 0x08UL, fSize)
+                                    SipAbi.WriteU64(dst + 0x10UL, 0UL)
+                                    SipAbi.WriteU16(dst + 0x18UL, uint16(recLen))
+                                    SipAbi.WriteU16(dst + 0x1AUL, uint16(nameLen))
+                                    var c int32 = 0
+                                    while c < nameLen {
+                                        SipAbi.WriteU8(dst + 0x20UL + uint64(c), utf8Buf[c])
+                                        c = c + 1
+                                    }
+                                    used = used + recLen
+                                    outVal = outVal + 1UL
+                                }
+                                seen = seen + 1UL
+                            }
+                        }
+                    }
+                    lfnValid = false
+                    lfnChars = 0
+                    entOff = entOff + 32UL
                 }
-                if matched {
+                s = s + 1U
+            }
+            if !reachedEnd && !hitLimit {
+                clus = ReadNextCluster(clus)
+                if IsValidDataCluster(hare) {
+                    hare = ReadNextCluster(hare)
+                    if IsValidDataCluster(hare) {
+                        hare = ReadNextCluster(hare)
+                    }
+                }
+                if IsValidDataCluster(clus) && hare == clus {
+                    break
+                }
+            }
+        }
+        SipHeap.Release(utf8Buf)
+        SipHeap.Release(lfnUtf16)
+    }
+
+    /// Reuses an already-registered child inode handle matching `(parentIno, name)` or allocates a new slot dynamically.
+    /// @param parentIno Parent directory local inode ID.
+    /// @param kind Node kind (directory or regular file).
+    /// @param startCluster Starting FAT32 cluster number.
+    /// @param byteSize File byte length (0 for directories).
+    /// @param modUtc Modified Unix UTC seconds.
+    /// @param nameBuf UTF-8 filename buffer.
+    /// @param nameLen Byte length of <paramref name="nameBuf"/>.
+    /// @returns One-based local inode ID.
+    private func GetOrRegisterChild(
+        parentIno uint32,
+        kind uint32,
+        startCluster uint32,
+        byteSize uint64,
+        modUtc uint64,
+        nameBuf[]uint8,
+        nameLen int32
+    ) uint32 {
+        var i int32 = 1
+        while i < _nodeCount {
+            if _nodeParent[i] == parentIno && int32(_nodeNameLen[i]) == nameLen {
+                let nOff = _nodeNameOff[i]
+                var match = true
+                var c int32 = 0
+                while c < nameLen {
+                    if ToLowerAscii(_namePool[nOff + c]) != ToLowerAscii(nameBuf[c]) {
+                        match = false
+                        break
+                    }
+                    c = c + 1
+                }
+                if match {
+                    _nodeKind[i] = kind
+                    _nodeCluster[i] = startCluster
+                    _nodeSize[i] = byteSize
+                    _nodeModUtc[i] = modUtc
                     return uint32(i + 1)
                 }
             }
             i = i + 1
         }
-        return 0U
+        if _nodeCount >= _nodeCap {
+            GrowNodeTable()
+        }
+        if (_namePoolLen + nameLen) > _namePoolCap {
+            GrowNamePool(nameLen)
+        }
+        let idx = _nodeCount
+        let off = _namePoolLen
+        var b int32 = 0
+        while b < nameLen {
+            _namePool[off + b] = nameBuf[b]
+            b = b + 1
+        }
+        _namePoolLen = _namePoolLen + nameLen
+        _nodeParent[idx] = parentIno
+        _nodeKind[idx] = kind
+        _nodeCluster[idx] = startCluster
+        _nodeSize[idx] = byteSize
+        _nodeModUtc[idx] = modUtc
+        _nodeNameOff[idx] = off
+        _nodeNameLen[idx] = uint16(nameLen)
+        _nodeCount = idx + 1
+        return uint32(idx + 1)
+    }
+
+    /// Doubles the capacity of the lazily registered node handle arrays.
+    private func GrowNodeTable() void {
+        let nextCap = _nodeCap * 2
+        let nParent = [nextCap]uint32{}
+        let nKind = [nextCap]uint32{}
+        let nCluster = [nextCap]uint32{}
+        let nSize = [nextCap]uint64{}
+        let nModUtc = [nextCap]uint64{}
+        let nOff = [nextCap]int32{}
+        let nLen = [nextCap]uint16{}
+        var i int32 = 0
+        while i < _nodeCount {
+            nParent[i] = _nodeParent[i]
+            nKind[i] = _nodeKind[i]
+            nCluster[i] = _nodeCluster[i]
+            nSize[i] = _nodeSize[i]
+            nModUtc[i] = _nodeModUtc[i]
+            nOff[i] = _nodeNameOff[i]
+            nLen[i] = _nodeNameLen[i]
+            i = i + 1
+        }
+        let oParent = _nodeParent
+        let oKind = _nodeKind
+        let oCluster = _nodeCluster
+        let oSize = _nodeSize
+        let oModUtc = _nodeModUtc
+        let oOff = _nodeNameOff
+        let oLen = _nodeNameLen
+        _nodeParent = nParent
+        _nodeKind = nKind
+        _nodeCluster = nCluster
+        _nodeSize = nSize
+        _nodeModUtc = nModUtc
+        _nodeNameOff = nOff
+        _nodeNameLen = nLen
+        _nodeCap = nextCap
+        SipHeap.Release(oParent)
+        SipHeap.Release(oKind)
+        SipHeap.Release(oCluster)
+        SipHeap.Release(oSize)
+        SipHeap.Release(oModUtc)
+        SipHeap.Release(oOff)
+        SipHeap.Release(oLen)
+    }
+
+    /// Doubles the capacity of <see cref="_namePool"/> until at least <paramref name="extraBytes"/> fit.
+    /// @param extraBytes Minimum additional bytes required.
+    private func GrowNamePool(extraBytes int32) void {
+        var nextCap = _namePoolCap * 2
+        while (_namePoolLen + extraBytes) > nextCap {
+            nextCap = nextCap * 2
+        }
+        let nPool = [nextCap]uint8{}
+        var i int32 = 0
+        while i < _namePoolLen {
+            nPool[i] = _namePool[i]
+            i = i + 1
+        }
+        let oPool = _namePool
+        _namePool = nPool
+        _namePoolCap = nextCap
+        SipHeap.Release(oPool)
+    }
+
+    /// Returns true when <paramref name="cluster"/> is a valid addressable FAT32 data cluster.
+    /// @param cluster Candidate cluster number.
+    /// @returns True when inside `[2, 2 + _totalClusters)`.
+    private func IsValidDataCluster(cluster uint32) bool ->
+    cluster >= 2U && (cluster - 2U) < _totalClusters && cluster < 0x0FFFFFF8U
+
+    /// Compares a byte array UTF-8 filename with a mapped byte slice case-insensitively on ASCII letters.
+    /// @param buf UTF-8 filename array.
+    /// @param off Starting offset inside <paramref name="buf"/>.
+    /// @param targetAddr Mapped readable address of target name bytes.
+    /// @param len Byte length to compare.
+    /// @returns True when all bytes match.
+    private func NamesEqualCaseInsensitive(buf[]uint8, off int32, targetAddr uint64, len int32) bool {
+        var i int32 = 0
+        while i < len {
+            if ToLowerAscii(buf[off + i]) != ToLowerAscii(SipAbi.ReadU8(targetAddr + uint64(i))) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
     }
 
     /// Attaches either the transferred RAM block VMO or a `BLK.*` session via Supervisor.
     /// @returns True when the backing storage is ready.
     private func AttachBackend() bool {
         if _ramVmo != 0UL {
-            if _ramBytes < 65536UL || _ramBytes > 16777216UL || (_ramBytes & 4095UL) != 0UL {
+            if _ramBytes < 65536UL || _ramBytes > MaxRamVmoBytes || (_ramBytes & 4095UL) != 0UL {
                 return false
             }
             var mapped uint64 = 0UL
@@ -1147,7 +1549,7 @@ public class Fat32MountedVolume {
         return false
     }
 
-    /// Validates a 512-byte FAT32 BPB buffer loaded from <paramref name="partLba"/>.
+    /// Validates a 512-byte FAT32 BPB buffer loaded from <paramref name="partLba"/> including the strict >= 65,525 cluster minimum.
     /// @param partLba Partition start LBA in 512-byte sectors.
     /// @param bpbAddr Readable virtual address of the 512-byte BPB sector.
     /// @returns True when all FAT32 geometry invariants hold.
@@ -1189,7 +1591,7 @@ public class Fat32MountedVolume {
         }
         let dataSecs = effectiveTot - firstData
         let clusCount = dataSecs / uint64(secPerClus)
-        if clusCount < 2UL || clusCount > 0x0FFFFFF0UL || uint64(rootClus - 2U) >= clusCount {
+        if clusCount < MinFat32Clusters || clusCount > 0x0FFFFFF0UL || uint64(rootClus - 2U) >= clusCount {
             return false
         }
 
@@ -1204,161 +1606,7 @@ public class Fat32MountedVolume {
         return true
     }
 
-    /// Recursively indexes direct children of one FAT32 directory cluster chain, decoding VFAT LFN and 8.3 names.
-    /// @param dirIno Local directory inode ID (`1..256`).
-    /// @param startCluster Starting FAT32 cluster number of the directory.
-    /// @param depth Current recursion depth (capped at 8).
-    private func IndexDirectory(dirIno uint32, startCluster uint32, depth int32) void {
-        if depth >= 8 || startCluster < 2U || _nodeCount >= MaxNodes {
-            return
-        }
-        let lfnBuf = [260]uint8{}
-        var lfnValid = false
-        var lfnChecksum uint8 = 0U
-        var lfnLen int32 = 0
-
-        let secBuf = _dmaBase + 8192UL
-        let childDirs = [32]uint32{}
-        let childClusters = [32]uint32{}
-        var childDirCount int32 = 0
-        var directChildren uint64 = 0UL
-
-        var clus = startCluster
-        var hops int32 = 0
-        var reachedEnd = false
-        while clus >= 2U && (clus - 2U) < _totalClusters && clus < 0x0FFFFFF8U && hops < MaxClusterHops && !reachedEnd {
-            let clusLba = _partStartLba + _firstDataSec + (uint64(clus - 2U) * uint64(_secPerClus))
-            var s uint32 = 0U
-            while s < _secPerClus && !reachedEnd {
-                if !ReadSector512(clusLba + uint64(s), secBuf) {
-                    reachedEnd = true
-                    break
-                }
-                var entOff uint64 = 0UL
-                while entOff < 512UL {
-                    let ent = secBuf + entOff
-                    let firstByte = SipAbi.ReadU8(ent + 0UL)
-                    if firstByte == 0x00U {
-                        reachedEnd = true
-                        break
-                    }
-                    if firstByte == 0xE5U {
-                        lfnValid = false
-                        lfnLen = 0
-                        entOff = entOff + 32UL
-                        continue
-                    }
-                    let attr = SipAbi.ReadU8(ent + 11UL)
-                    if attr == 0x0FU {
-                        let seq = firstByte & 0x1FU
-                        let isLastLfn = (firstByte & 0x40U) != 0U
-                        let csum = SipAbi.ReadU8(ent + 13UL)
-                        if seq >= 1U && seq <= 10U {
-                            if isLastLfn {
-                                var z int32 = 0
-                                while z < 260 {
-                                    lfnBuf[z] = 0U
-                                    z = z + 1
-                                }
-                                lfnValid = true
-                                lfnChecksum = csum
-                                lfnLen = int32(seq) * 13
-                            } else if !lfnValid || csum != lfnChecksum {
-                                lfnValid = false
-                            }
-                            if lfnValid {
-                                DecodeLfnSlot(ent, lfnBuf, int32(seq - 1U) * 13)
-                            }
-                        } else {
-                            lfnValid = false
-                        }
-                        entOff = entOff + 32UL
-                        continue
-                    }
-                    if (attr & 0x08U) != 0U {
-                        lfnValid = false
-                        entOff = entOff + 32UL
-                        continue
-                    }
-
-                    let isDot = firstByte == 46U
-                    if !isDot && _nodeCount < MaxNodes {
-                        let shortCsum = ComputeShortNameChecksum(ent)
-                        let useLfn = lfnValid && shortCsum == lfnChecksum
-                        let nodeIdx = _nodeCount
-                        var nameLen int32 = 0
-                        if useLfn {
-                            var li int32 = 0
-                            while li < lfnLen && li < NameStride {
-                                let ch = lfnBuf[li]
-                                if ch == 0U {
-                                    break
-                                }
-                                _nodeNames[(nodeIdx * NameStride) + nameLen] = ch
-                                nameLen = nameLen + 1
-                                li = li + 1
-                            }
-                        }
-                        if nameLen == 0 {
-                            nameLen = DecodeShort83Name(ent, _nodeNames, nodeIdx * NameStride)
-                        }
-                        if nameLen > 0 && IsSafeFatEntryName(_nodeNames, nodeIdx * NameStride, nameLen) {
-                            let isDir = (attr & 0x10U) != 0U
-                            let hiClus = uint32(SipAbi.ReadU16(ent + 20UL))
-                            let loClus = uint32(SipAbi.ReadU16(ent + 26UL))
-                            let entryClus = (hiClus << 16) | loClus
-                            let fSize = uint64(SipAbi.ReadU32(ent + 28UL))
-                            let wrtTime = SipAbi.ReadU16(ent + 22UL)
-                            let wrtDate = SipAbi.ReadU16(ent + 24UL)
-
-                            _nodeParent[nodeIdx] = dirIno
-                            _nodeKind[nodeIdx] = if isDir {
-                                InodeTree.KindDirectory
-                            } else {
-                                InodeTree.KindFile
-                            }
-                            _nodeCluster[nodeIdx] = entryClus
-                            _nodeSize[nodeIdx] = if isDir {
-                                0UL
-                            } else {
-                                fSize
-                            }
-                            _nodeModUtc[nodeIdx] = DecodeFatTimestampUtc(wrtDate, wrtTime)
-                            _nodeNameLen[nodeIdx] = uint16(nameLen)
-                            _nodeCount = _nodeCount + 1
-                            directChildren = directChildren + 1UL
-
-                            if isDir && entryClus >= 2U && (entryClus - 2U) < _totalClusters && childDirCount < 32 {
-                                childDirs[childDirCount] = uint32(nodeIdx + 1)
-                                childClusters[childDirCount] = entryClus
-                                childDirCount = childDirCount + 1
-                            }
-                        }
-                    }
-                    lfnValid = false
-                    lfnLen = 0
-                    entOff = entOff + 32UL
-                }
-                s = s + 1U
-            }
-            if !reachedEnd {
-                clus = ReadNextCluster(clus)
-            }
-            hops = hops + 1
-        }
-        _nodeSize[int32(dirIno - 1U)] = directChildren
-        SipHeap.Release(lfnBuf)
-
-        var c int32 = 0
-        while c < childDirCount {
-            IndexDirectory(childDirs[c], childClusters[c], depth + 1)
-            c = c + 1
-        }
-        SipHeap.Release(childDirs)
-        SipHeap.Release(childClusters)
-    }
-
-    /// Reads <paramref name="length"/> bytes starting at <paramref name="byteOffset"/> from a FAT32 cluster chain into <paramref name="dstVaddr"/>.
+    /// Reads <paramref name="length"/> bytes starting at <paramref name="byteOffset"/> from a FAT32 cluster chain using Floyd cycle detection.
     /// @param startCluster Starting FAT32 cluster number.
     /// @param byteOffset Starting byte offset inside the file.
     /// @param length Exact byte count to copy.
@@ -1368,7 +1616,7 @@ public class Fat32MountedVolume {
         if length == 0UL {
             return true
         }
-        if startCluster < 2U {
+        if !IsValidDataCluster(startCluster) {
             return false
         }
         let clusBytes = uint64(_secPerClus) * 512UL
@@ -1376,26 +1624,26 @@ public class Fat32MountedVolume {
         var skipClusters = byteOffset / clusBytes
         var inClusOff = byteOffset % clusBytes
         var clus = startCluster
-        var hops int32 = 0
-        while skipClusters > 0UL &&
-            clus >= 2U &&
-            (clus - 2U) < _totalClusters &&
-            clus < 0x0FFFFFF8U &&
-            hops < MaxClusterHops {
+        var hare = startCluster
+        while skipClusters > 0UL && IsValidDataCluster(clus) {
             clus = ReadNextCluster(clus)
+            if IsValidDataCluster(hare) {
+                hare = ReadNextCluster(hare)
+                if IsValidDataCluster(hare) {
+                    hare = ReadNextCluster(hare)
+                }
+            }
+            if IsValidDataCluster(clus) && hare == clus {
+                return false
+            }
             skipClusters = skipClusters - 1UL
-            hops = hops + 1
         }
-        if skipClusters > 0UL || clus < 2U || (clus - 2U) >= _totalClusters || clus >= 0x0FFFFFF8U {
+        if skipClusters > 0UL || !IsValidDataCluster(clus) {
             return false
         }
 
         var copied uint64 = 0UL
-        while copied < length &&
-            clus >= 2U &&
-            (clus - 2U) < _totalClusters &&
-            clus < 0x0FFFFFF8U &&
-            hops < MaxClusterHops {
+        while copied < length && IsValidDataCluster(clus) {
             let clusLba = _partStartLba + _firstDataSec + (uint64(clus - 2U) * uint64(_secPerClus))
             var secIdx = uint32(inClusOff / 512UL)
             var inSecOff = inClusOff % 512UL
@@ -1415,7 +1663,15 @@ public class Fat32MountedVolume {
             inClusOff = 0UL
             if copied < length {
                 clus = ReadNextCluster(clus)
-                hops = hops + 1
+                if IsValidDataCluster(hare) {
+                    hare = ReadNextCluster(hare)
+                    if IsValidDataCluster(hare) {
+                        hare = ReadNextCluster(hare)
+                    }
+                }
+                if IsValidDataCluster(clus) && hare == clus {
+                    return false
+                }
             }
         }
         return copied == length
@@ -1425,7 +1681,7 @@ public class Fat32MountedVolume {
     /// @param cluster Current cluster number (`>= 2`).
     /// @returns Next cluster number, or `0x0FFFFFFFU` at end-of-chain or I/O error.
     private func ReadNextCluster(cluster uint32) uint32 {
-        if cluster < 2U || (cluster - 2U) >= _totalClusters {
+        if !IsValidDataCluster(cluster) {
             return 0x0FFFFFFFU
         }
         let fatByteOff = uint64(cluster) * 4UL
@@ -1443,12 +1699,12 @@ public class Fat32MountedVolume {
     }
 
     /// Validates that a decoded FAT32 entry filename contains no path separators, control bytes, or dot-traversal names.
-    /// @param buf Flat filename storage array.
+    /// @param buf UTF-8 filename buffer.
     /// @param off Starting offset inside <paramref name="buf"/>.
     /// @param len Decoded filename byte length.
     /// @returns True when the filename is safe to expose in the mount index.
     private func IsSafeFatEntryName(buf[]uint8, off int32, len int32) bool {
-        if len <= 0 || len > NameStride {
+        if len <= 0 || len > MaxUtf8NameBytes {
             return false
         }
         if (len == 1 && buf[off] == 46U) || (len == 2 && buf[off] == 46U && buf[off + 1] == 46U) {
@@ -1510,11 +1766,11 @@ public class Fat32MountedVolume {
         return true
     }
 
-    /// Decodes one 13-character VFAT LFN entry into ASCII/UTF-8 bytes at <paramref name="baseIdx"/> in <paramref name="dst"/>.
+    /// Decodes one 13-unit VFAT LFN entry into raw UTF-16 code units at <paramref name="baseIdx"/> in <paramref name="dst"/>.
     /// @param ent Readable virtual address of the 32-byte LFN directory entry.
-    /// @param dst Destination 260-byte LFN staging buffer.
+    /// @param dst Destination 260-unit UTF-16 staging buffer.
     /// @param baseIdx Starting character offset (`(seq - 1) * 13`).
-    private func DecodeLfnSlot(ent uint64, dst[]uint8, baseIdx int32) void {
+    private func DecodeLfnUtf16Slot(ent uint64, dst[]uint16, baseIdx int32) void {
         var k int32 = 0
         while k < 13 {
             let off = if k < 5 {
@@ -1524,18 +1780,77 @@ public class Fat32MountedVolume {
             } else {
                 28UL + (uint64(k - 11) * 2UL)
             }
-            let ch = SipAbi.ReadU16(ent + off)
-            if baseIdx + k < 260 {
-                if ch == 0x0000U || ch == 0xFFFFU {
-                    dst[baseIdx + k] = 0U
-                } else if ch <= 0x007FU {
-                    dst[baseIdx + k] = uint8(ch)
-                } else {
-                    dst[baseIdx + k] = 63U
-                }
+            if (baseIdx + k) < 260 {
+                dst[baseIdx + k] = SipAbi.ReadU16(ent + off)
             }
             k = k + 1
         }
+    }
+
+    /// Encodes a NUL-or-0xFFFF-terminated UTF-16 code-unit array into valid UTF-8 bytes including surrogate pairs.
+    /// @param src Source UTF-16 code-unit buffer.
+    /// @param maxUnits Maximum number of UTF-16 code units to inspect.
+    /// @param dst Destination UTF-8 byte buffer.
+    /// @param maxBytes Maximum writable UTF-8 bytes.
+    /// @returns Number of UTF-8 bytes written.
+    private func EncodeUtf16ToUtf8(src[]uint16, maxUnits int32, dst[]uint8, maxBytes int32) int32 {
+        var i int32 = 0
+        var outLen int32 = 0
+        while i < maxUnits && i < 260 {
+            let u = src[i]
+            if u == 0x0000U || u == 0xFFFFU {
+                break
+            }
+            var cp = uint32(u)
+            if u >= 0xD800U && u <= 0xDBFFU {
+                if (i + 1) < maxUnits && (i + 1) < 260 {
+                    let lo = src[i + 1]
+                    if lo >= 0xDC00U && lo <= 0xDFFFU {
+                        cp = 0x10000U + ((uint32(u - 0xD800U) << 10) | uint32(lo - 0xDC00U))
+                        i = i + 1
+                    } else {
+                        cp = 0xFFFDU
+                    }
+                } else {
+                    cp = 0xFFFDU
+                }
+            } else if u >= 0xDC00U && u <= 0xDFFFU {
+                cp = 0xFFFDU
+            }
+            if cp <= 0x7FU {
+                if (outLen + 1) > maxBytes {
+                    break
+                }
+                dst[outLen] = uint8(cp)
+                outLen = outLen + 1
+            } else if cp <= 0x7FFU {
+                if (outLen + 2) > maxBytes {
+                    break
+                }
+                dst[outLen] = uint8(0xC0U | (cp >> 6))
+                dst[outLen + 1] = uint8(0x80U | (cp & 0x3FU))
+                outLen = outLen + 2
+            } else if cp <= 0xFFFFU {
+                if (outLen + 3) > maxBytes {
+                    break
+                }
+                dst[outLen] = uint8(0xE0U | (cp >> 12))
+                dst[outLen + 1] = uint8(0x80U | ((cp >> 6) & 0x3FU))
+                dst[outLen + 2] = uint8(0x80U | (cp & 0x3FU))
+                outLen = outLen + 3
+            } else {
+                if (outLen + 4) > maxBytes {
+                    break
+                }
+                dst[outLen] = uint8(0xF0U | (cp >> 18))
+                dst[outLen + 1] = uint8(0x80U | ((cp >> 12) & 0x3FU))
+                dst[outLen + 2] = uint8(0x80U | ((cp >> 6) & 0x3FU))
+                dst[outLen + 3] = uint8(0x80U | (cp & 0x3FU))
+                outLen = outLen + 4
+            }
+            i = i + 1
+        }
+        return outLen
     }
 
     /// Computes the standard VFAT 8.3 short-name checksum over the 11-byte name field at <paramref name="ent"/>.
@@ -1568,16 +1883,16 @@ public class Fat32MountedVolume {
         }
         var len int32 = 0
         var i int32 = 0
-        while i < baseEnd && len < NameStride {
+        while i < baseEnd && len < MaxUtf8NameBytes {
             dst[dstOff + len] = SipAbi.ReadU8(ent + uint64(i))
             len = len + 1
             i = i + 1
         }
-        if extEnd > 0 && len < NameStride {
+        if extEnd > 0 && len < MaxUtf8NameBytes {
             dst[dstOff + len] = 46U
             len = len + 1
             var e int32 = 0
-            while e < extEnd && len < NameStride {
+            while e < extEnd && len < MaxUtf8NameBytes {
                 dst[dstOff + len] = SipAbi.ReadU8(ent + 8UL + uint64(e))
                 len = len + 1
                 e = e + 1

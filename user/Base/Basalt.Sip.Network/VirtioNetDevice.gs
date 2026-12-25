@@ -134,23 +134,30 @@ public shared class VirtioNetDevice {
         }
 
         var barVirt uint64 = 0UL
-        var dmaMapped uint64 = 0UL
+        var dmaMapped = false
+        var dmaBound = false
+        var dmaVirt uint64 = 0UL
         if SipAbi.MmioMapBar(_devCap, 4UL, Bar4VirtBase, out barVirt) != 0L {
             LastInitError = 0xDEAD7002UL
             return false
         }
         if SipAbi.VmoCreate(DmaVmoBytes, out _dmaVmo) != 0L {
             LastInitError = 0xDEAD7003UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
-        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaMapped) != 0L {
+        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaVirt) != 0L {
             LastInitError = 0xDEAD7004UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaMapped = true
         if SipAbi.IommuBindVmo(_devCap, _dmaVmo, DmaIovaBase, SipAbi.DmaReadWrite) != 0L {
             LastInitError = 0xDEAD7005UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaBound = true
         if SipAbi.IrqBindEvent(_devCap, 0UL, out _cfgIrq) != 0L || SipAbi.IrqBindEvent(
             _devCap,
             1UL,
@@ -158,6 +165,7 @@ public shared class VirtioNetDevice {
         ) != 0L ||
             SipAbi.IrqBindEvent(_devCap, 2UL, out _txIrq) != 0L {
             LastInitError = 0xDEAD7006UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -174,6 +182,7 @@ public shared class VirtioNetDevice {
         }
         if SipAbi.ReadU8(common + 0x14UL) != 0U {
             LastInitError = 0xDEAD7007UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -191,6 +200,7 @@ public shared class VirtioNetDevice {
         let feat1 = SipAbi.ReadU32(common + 0x04UL)
         if (feat1 & 0x03U) != 0x03U {
             LastInitError = 0xDEAD7008UL | (uint64(feat1) << 32)
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -208,6 +218,7 @@ public shared class VirtioNetDevice {
         SipAbi.MemoryFence()
         if (SipAbi.ReadU8(common + 0x14UL) & 8U) == 0U {
             LastInitError = 0xDEAD7009UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -215,15 +226,18 @@ public shared class VirtioNetDevice {
         SipAbi.MemoryFence()
         if SipAbi.ReadU16(common + 0x10UL) != 0U {
             LastInitError = 0xDEAD700AUL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
         if !ConfigureVirtqueue(0U, OffRxDesc, OffRxAvail, OffRxUsed, 1U, out _rxQueueSize, out _rxNotifyVirt) {
             LastInitError = 0xDEAD700BUL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
         if !ConfigureVirtqueue(1U, OffTxDesc, OffTxAvail, OffTxUsed, 2U, out _txQueueSize, out _txNotifyVirt) {
             LastInitError = 0xDEAD700CUL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -313,7 +327,7 @@ public shared class VirtioNetDevice {
         let totalLen = SipAbi.ReadU32(DmaVirtBase + elemOff + 4UL)
         _rxLastUsed = _rxLastUsed + 1U
 
-        if descId >= PacketSlotCount || totalLen <= VirtioNetHdrBytes {
+        if descId >= PacketSlotCount || totalLen <= VirtioNetHdrBytes || totalLen > uint32(PacketSlotStride) {
             if descId < PacketSlotCount {
                 RecycleRxBuffer(descId)
             }
@@ -354,6 +368,39 @@ public shared class VirtioNetDevice {
             SipAbi.WriteU16(DmaVirtBase + OffRxAvail, 0U)
             SipAbi.MemoryFence()
         }
+    }
+
+    /// Releases DMA VMO, mapping, IOMMU binding, and IRQ events on a failed Initialize call without revoking the caller's DeviceCap.
+    /// @param dmaMapped True when DmaVirtBase was mapped.
+    /// @param dmaBound True when DmaIovaBase was bound in the IOMMU.
+    private func CleanupInitResources(dmaMapped bool, dmaBound bool) void {
+        if _cfgIrq != 0UL {
+            let _ = SipAbi.CapRevoke(_cfgIrq, 0UL)
+            _cfgIrq = 0UL
+        }
+        if RxIrqHandle != 0UL {
+            let _ = SipAbi.CapRevoke(RxIrqHandle, 0UL)
+            RxIrqHandle = 0UL
+        }
+        if _txIrq != 0UL {
+            let _ = SipAbi.CapRevoke(_txIrq, 0UL)
+            _txIrq = 0UL
+        }
+        if _dmaVmo != 0UL {
+            if dmaBound && _devCap != 0UL {
+                let _ = SipAbi.IommuUnbindVmo(_devCap, _dmaVmo, DmaIovaBase)
+            }
+            if dmaMapped {
+                let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes)
+            }
+            let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
+            _dmaVmo = 0UL
+        }
+        _rxQueueSize = 0U
+        _txQueueSize = 0U
+        _rxNotifyVirt = 0UL
+        _txNotifyVirt = 0UL
+        _devCap = 0UL
     }
 
     /// Resets virtio-net-pci and releases all MSI-X IRQ handles, VT-d DMA bindings, and device capabilities.
@@ -417,7 +464,7 @@ public shared class VirtioNetDevice {
             SipAbi.MemoryFence()
             qSize = SipAbi.ReadU16(common + 0x18UL)
         }
-        if qSize < PacketSlotCount || qSize > 256U {
+        if qSize < PacketSlotCount || qSize > 256U || (qSize & (qSize - 1U)) != 0U {
             return false
         }
 

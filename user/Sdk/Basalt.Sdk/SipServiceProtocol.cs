@@ -466,13 +466,19 @@ namespace Basalt.Sip.Common
         /// <returns>Local 24-bit inode identifier.</returns>
         public static uint DecodeMountedLocalInode(uint inodeId) => inodeId & 0x00FFFFFFU;
 
-        /// <summary>Reads a little-endian 64-bit unsigned integer from <paramref name="buf"/> at <paramref name="off"/>.</summary>
+        /// <summary>Attempts to read a little-endian 64-bit unsigned integer from <paramref name="buf"/> at <paramref name="off"/> without throwing.</summary>
         /// <param name="buf">Source byte array.</param>
         /// <param name="off">Zero-based starting byte offset.</param>
-        /// <returns>Decoded 64-bit unsigned integer.</returns>
-        public static ulong ReadU64Le(byte[] buf, int off)
+        /// <param name="value">Receives the decoded 64-bit unsigned integer on success, or 0 on failure.</param>
+        /// <returns>True when 8 bytes were readable from <paramref name="buf"/> at <paramref name="off"/>.</returns>
+        public static bool TryReadU64Le(byte[] buf, int off, out ulong value)
         {
-            return (ulong)buf[off + 0]
+            if (buf == null || off < 0 || off > (buf.Length - 8))
+            {
+                value = 0UL;
+                return false;
+            }
+            value = (ulong)buf[off + 0]
                 | ((ulong)buf[off + 1] << 8)
                 | ((ulong)buf[off + 2] << 16)
                 | ((ulong)buf[off + 3] << 24)
@@ -480,14 +486,26 @@ namespace Basalt.Sip.Common
                 | ((ulong)buf[off + 5] << 40)
                 | ((ulong)buf[off + 6] << 48)
                 | ((ulong)buf[off + 7] << 56);
+            return true;
         }
 
-        /// <summary>Writes a little-endian 64-bit unsigned integer into <paramref name="buf"/> at <paramref name="off"/>.</summary>
+        /// <summary>Reads a little-endian 64-bit unsigned integer from <paramref name="buf"/> at <paramref name="off"/>, returning 0 when null or out of range.</summary>
+        /// <param name="buf">Source byte array.</param>
+        /// <param name="off">Zero-based starting byte offset.</param>
+        /// <returns>Decoded 64-bit unsigned integer, or 0 when <paramref name="buf"/> is null or out of bounds.</returns>
+        public static ulong ReadU64Le(byte[] buf, int off) => TryReadU64Le(buf, off, out ulong val) ? val : 0UL;
+
+        /// <summary>Attempts to write a little-endian 64-bit unsigned integer into <paramref name="buf"/> at <paramref name="off"/> without throwing.</summary>
         /// <param name="buf">Destination byte array.</param>
         /// <param name="off">Zero-based starting byte offset.</param>
         /// <param name="val">64-bit unsigned integer to write.</param>
-        public static void WriteU64Le(byte[] buf, int off, ulong val)
+        /// <returns>True when 8 bytes were written into <paramref name="buf"/> at <paramref name="off"/>.</returns>
+        public static bool TryWriteU64Le(byte[] buf, int off, ulong val)
         {
+            if (buf == null || off < 0 || off > (buf.Length - 8))
+            {
+                return false;
+            }
             buf[off + 0] = (byte)(val & 0xFFUL);
             buf[off + 1] = (byte)((val >> 8) & 0xFFUL);
             buf[off + 2] = (byte)((val >> 16) & 0xFFUL);
@@ -496,6 +514,16 @@ namespace Basalt.Sip.Common
             buf[off + 5] = (byte)((val >> 40) & 0xFFUL);
             buf[off + 6] = (byte)((val >> 48) & 0xFFUL);
             buf[off + 7] = (byte)((val >> 56) & 0xFFUL);
+            return true;
+        }
+
+        /// <summary>Writes a little-endian 64-bit unsigned integer into <paramref name="buf"/> at <paramref name="off"/>, ignoring null or out-of-range buffers.</summary>
+        /// <param name="buf">Destination byte array.</param>
+        /// <param name="off">Zero-based starting byte offset.</param>
+        /// <param name="val">64-bit unsigned integer to write.</param>
+        public static void WriteU64Le(byte[] buf, int off, ulong val)
+        {
+            _ = TryWriteU64Le(buf, off, val);
         }
 
         /// <summary>Initializes a 4 KB SPSC session ring VMO header and clears its sequence cursors.</summary>
@@ -920,7 +948,7 @@ namespace Basalt.Sip.Common
         /// <returns>True when the slice fit inside the ring path buffer and was written cleanly.</returns>
         public static bool WriteRingPathSlice(ulong ringVaddr, byte[] src, int off, int len)
         {
-            if (src == null || len <= 0 || (uint)len > RingPathMaxBytes)
+            if (src == null || len <= 0 || (uint)len > RingPathMaxBytes || off < 0 || off > (src.Length - len))
             {
                 return false;
             }

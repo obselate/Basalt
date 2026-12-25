@@ -34,6 +34,9 @@ public shared class HidInputState {
     /// Cumulative keyboard key press events decoded across all active input sources.
     public var TotalKeys uint64 = 0UL
 
+    /// Cumulative keyboard events dropped because the 64-entry event ring was full.
+    public var DroppedKeys uint64 = 0UL
+
     /// Cumulative pointer motion reports decoded across all active input sources.
     public var TotalPointerMoves uint64 = 0UL
 
@@ -80,6 +83,7 @@ public shared class HidInputState {
         CurrentButtons = 0U
         PointerDirty = 0U
         TotalKeys = 0UL
+        DroppedKeys = 0UL
         TotalPointerMoves = 0UL
         TotalButtonDowns = 0UL
         IrqCount = 0UL
@@ -140,6 +144,13 @@ public shared class HidInputState {
         if keyCode == 0U {
             return
         }
+        let nextTail = (_keyEvtTail + 1U) & 63U
+        if nextTail == _keyEvtHead {
+            DroppedKeys = DroppedKeys + 1UL
+            return
+        }
+        _keyEvtRing[int32(_keyEvtTail & 63U)] = (mods << 16) | (keyCode & 0xFFFFU)
+        _keyEvtTail = nextTail
         let isRelease = (mods & InputNetworkProtocol.ModRelease) != 0U
         let isStandaloneMod = keyCode == InputNetworkProtocol.KeySuper || keyCode == InputNetworkProtocol.KeyAlt
         if !isRelease && !isStandaloneMod {
@@ -147,11 +158,6 @@ public shared class HidInputState {
                 PackedAscii = PackedAscii | (uint64(keyCode) << int32(TotalKeys * 8UL))
             }
             TotalKeys = TotalKeys + 1UL
-        }
-        let nextTail = (_keyEvtTail + 1U) & 63U
-        if nextTail != _keyEvtHead {
-            _keyEvtRing[int32(_keyEvtTail & 63U)] = (mods << 16) | (keyCode & 0xFFFFU)
-            _keyEvtTail = nextTail
         }
     }
 
@@ -419,17 +425,17 @@ public shared class HidInputState {
         if dx == 0 && dy == 0 {
             return false
         }
-        var nx = int32(CursorX) + dx
-        if nx < 0 {
-            nx = 0
-        } else if nx > int32(MaxCursorX) {
-            nx = int32(MaxCursorX)
+        var nx = int64(CursorX) + int64(dx)
+        if nx < 0L {
+            nx = 0L
+        } else if nx > int64(MaxCursorX) {
+            nx = int64(MaxCursorX)
         }
-        var ny = int32(CursorY) + dy
-        if ny < 0 {
-            ny = 0
-        } else if ny > int32(MaxCursorY) {
-            ny = int32(MaxCursorY)
+        var ny = int64(CursorY) + int64(dy)
+        if ny < 0L {
+            ny = 0L
+        } else if ny > int64(MaxCursorY) {
+            ny = int64(MaxCursorY)
         }
         CursorX = uint32(nx)
         CursorY = uint32(ny)

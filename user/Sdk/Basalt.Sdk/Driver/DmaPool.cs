@@ -174,8 +174,8 @@ namespace Basalt.Sdk.Driver
         }
     }
 
-    /// <summary>Manages a dynamically growable, IOVA-recycling pool of owned <see cref="DmaBuffer"/> arenas and external VMO DMA bindings.</summary>
-    public sealed class DmaPool : IDisposable
+    /// <summary>Manages a thread-safe, dynamically growable, IOVA-recycling pool of owned <see cref="DmaBuffer"/> arenas and external VMO DMA bindings.</summary>
+    public sealed unsafe class DmaPool : IDisposable
     {
         /// <summary>Default non-4GB-crossing IOVA arena starting address (256 MB mark).</summary>
         public const ulong DefaultIovaBase = 0x0000_0000_1000_0000UL;
@@ -188,6 +188,9 @@ namespace Basalt.Sdk.Driver
 
         /// <summary>Target PCIe device owning the IOMMU domain.</summary>
         private readonly PcieDevice _device;
+
+        /// <summary>CAS spinlock word serializing concurrent IOVA and table mutations.</summary>
+        private uint _lock;
 
         /// <summary>Starting IOVA base preserved for top-cursor clamping.</summary>
         private readonly ulong _iovaBase;
@@ -272,6 +275,7 @@ namespace Basalt.Sdk.Driver
                 FreeIova(iova, alignedLen);
                 return st;
             }
+            AcquireLock();
             if (_count >= _buffers.Length)
             {
                 DmaBuffer[] next = new DmaBuffer[_buffers.Length * 2];
@@ -282,6 +286,7 @@ namespace Basalt.Sdk.Driver
                 _buffers = next;
             }
             _buffers[_count++] = created;
+            ReleaseLock();
             buffer = created;
             return BasaltStatus.Ok;
         }
@@ -295,24 +300,34 @@ namespace Basalt.Sdk.Driver
             {
                 return false;
             }
+            ulong iova = 0UL;
+            ulong len = 0UL;
+            bool found = false;
+            AcquireLock();
             for (int i = 0; i < _count; i++)
             {
                 if (ReferenceEquals(_buffers[i], buffer))
                 {
-                    ulong iova = buffer.Iova;
-                    ulong len = buffer.Length;
-                    buffer.Dispose();
+                    iova = buffer.Iova;
+                    len = buffer.Length;
                     _count--;
                     _buffers[i] = _buffers[_count];
                     _buffers[_count] = null;
-                    if (iova != 0UL && len != 0UL)
-                    {
-                        FreeIova(iova, len);
-                    }
-                    return true;
+                    found = true;
+                    break;
                 }
             }
-            return false;
+            ReleaseLock();
+            if (!found)
+            {
+                return false;
+            }
+            buffer.Dispose();
+            if (iova != 0UL && len != 0UL)
+            {
+                FreeIova(iova, len);
+            }
+            return true;
         }
 
         /// <summary>Binds an externally owned VMO handle into the device IOMMU domain and tracks its IOVA for recycling.</summary>
@@ -367,6 +382,7 @@ namespace Basalt.Sdk.Driver
                 FreeIova(assigned, alignedLen);
                 return st;
             }
+            AcquireLock();
             if (_extCount >= _extVmos.Length)
             {
                 int nextCap = _extVmos.Length * 2;
@@ -387,6 +403,7 @@ namespace Basalt.Sdk.Driver
             _extIovas[_extCount] = assigned;
             _extLens[_extCount] = alignedLen;
             _extCount++;
+            ReleaseLock();
             iova = assigned;
             return BasaltStatus.Ok;
         }
@@ -397,15 +414,18 @@ namespace Basalt.Sdk.Driver
         /// <returns>True when the external binding was found, unbound, and recycled.</returns>
         public bool UnbindExternal(ulong vmoHandle, ulong iova)
         {
+            if (_device == null && _extCount == 0)
+            {
+                return false;
+            }
+            ulong len = 0UL;
+            bool found = false;
+            AcquireLock();
             for (int i = 0; i < _extCount; i++)
             {
                 if (_extVmos[i] == vmoHandle && _extIovas[i] == iova)
                 {
-                    ulong len = _extLens[i];
-                    if (_device != null && _device.Handle != 0UL)
-                    {
-                        _ = BasaltAbi.IommuBindVmo(_device.Handle, vmoHandle, iova, DmaRights.None);
-                    }
+                    len = _extLens[i];
                     _extCount--;
                     _extVmos[i] = _extVmos[_extCount];
                     _extIovas[i] = _extIovas[_extCount];
@@ -413,38 +433,80 @@ namespace Basalt.Sdk.Driver
                     _extVmos[_extCount] = 0UL;
                     _extIovas[_extCount] = 0UL;
                     _extLens[_extCount] = 0UL;
-                    FreeIova(iova, len);
-                    return true;
+                    found = true;
+                    break;
                 }
             }
-            return false;
+            ReleaseLock();
+            if (!found)
+            {
+                return false;
+            }
+            if (_device != null && _device.Handle != 0UL)
+            {
+                _ = BasaltAbi.IommuBindVmo(_device.Handle, vmoHandle, iova, DmaRights.None);
+            }
+            FreeIova(iova, len);
+            return true;
         }
 
         /// <summary>Synchronously unbinds all external VMO bindings and disposes all owned DMA arenas managed by this pool.</summary>
         public void Dispose()
         {
-            for (int i = _extCount - 1; i >= 0; i--)
+            if (_device == null && _count == 0 && _extCount == 0 && _freeIovaCount == 0)
             {
-                if (_device != null && _device.Handle != 0UL && _extVmos[i] != 0UL && _extIovas[i] != 0UL)
-                {
-                    _ = BasaltAbi.IommuBindVmo(_device.Handle, _extVmos[i], _extIovas[i], DmaRights.None);
-                }
-                _extVmos[i] = 0UL;
-                _extIovas[i] = 0UL;
-                _extLens[i] = 0UL;
+                return;
             }
+            AcquireLock();
+            ulong[] extVmos = _extVmos;
+            ulong[] extIovas = _extIovas;
+            int extCount = _extCount;
+            DmaBuffer[] buffers = _buffers;
+            int count = _count;
+            _extVmos = new ulong[InitialCapacity];
+            _extIovas = new ulong[InitialCapacity];
+            _extLens = new ulong[InitialCapacity];
             _extCount = 0;
-            for (int i = _count - 1; i >= 0; i--)
-            {
-                if (_buffers[i] != null)
-                {
-                    _buffers[i].Dispose();
-                    _buffers[i] = null;
-                }
-            }
+            _buffers = new DmaBuffer[InitialCapacity];
             _count = 0;
             _freeIovaCount = 0;
             _nextIova = _iovaBase;
+            ReleaseLock();
+
+            for (int i = extCount - 1; i >= 0; i--)
+            {
+                if (_device != null && _device.Handle != 0UL && extVmos[i] != 0UL && extIovas[i] != 0UL)
+                {
+                    _ = BasaltAbi.IommuBindVmo(_device.Handle, extVmos[i], extIovas[i], DmaRights.None);
+                }
+            }
+            for (int i = count - 1; i >= 0; i--)
+            {
+                if (buffers[i] != null)
+                {
+                    buffers[i].Dispose();
+                    buffers[i] = null;
+                }
+            }
+        }
+
+        /// <summary>Acquires the pool CAS spinlock.</summary>
+        private void AcquireLock()
+        {
+            fixed (uint* lk = &_lock)
+            {
+                while (BasaltAbi.AtomicCmpXchgU32((ulong)lk, 0U, 1U) != 0U)
+                {
+                    BasaltAbi.SpinPause();
+                }
+            }
+        }
+
+        /// <summary>Releases the pool CAS spinlock with full memory ordering.</summary>
+        private void ReleaseLock()
+        {
+            BasaltAbi.MemoryFence();
+            _lock = 0U;
         }
 
         /// <summary>Validates byte length and power-of-two IOVA alignment with overflow checks.</summary>
@@ -478,6 +540,7 @@ namespace Basalt.Sdk.Driver
         private bool TryAllocIova(ulong alignedLen, ulong align, out ulong iova)
         {
             iova = 0UL;
+            AcquireLock();
             for (int i = 0; i < _freeIovaCount; i++)
             {
                 ulong baseIova = _freeIovaBases[i];
@@ -508,6 +571,7 @@ namespace Basalt.Sdk.Driver
                     _freeIovaSizes[i] = leading;
                     InsertFreeIovaAt(i + 1, aligned + alignedLen, trailing);
                 }
+                ReleaseLock();
                 iova = aligned;
                 return true;
             }
@@ -515,13 +579,15 @@ namespace Basalt.Sdk.Driver
             ulong start = BasaltVaAllocator.AlignUp(_nextIova, align);
             if (start == 0UL || start < _iovaBase || start >= MaxIovaLimit || alignedLen > (MaxIovaLimit - start))
             {
+                ReleaseLock();
                 return false;
             }
             if (start > _nextIova)
             {
-                FreeIova(_nextIova, start - _nextIova);
+                FreeIovaLocked(_nextIova, start - _nextIova);
             }
             _nextIova = start + alignedLen;
+            ReleaseLock();
             iova = start;
             return true;
         }
@@ -530,6 +596,16 @@ namespace Basalt.Sdk.Driver
         /// <param name="baseIova">Starting IOVA of the freed interval.</param>
         /// <param name="size">Length in bytes of the freed interval.</param>
         private void FreeIova(ulong baseIova, ulong size)
+        {
+            AcquireLock();
+            FreeIovaLocked(baseIova, size);
+            ReleaseLock();
+        }
+
+        /// <summary>Returns a freed IOVA range to the sorted coalescing free list while holding <see cref="_lock"/>.</summary>
+        /// <param name="baseIova">Starting IOVA of the freed interval.</param>
+        /// <param name="size">Length in bytes of the freed interval.</param>
+        private void FreeIovaLocked(ulong baseIova, ulong size)
         {
             if (baseIova < _iovaBase || size == 0UL || baseIova >= _nextIova)
             {

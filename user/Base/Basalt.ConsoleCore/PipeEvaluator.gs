@@ -212,10 +212,12 @@ public shared class PipeEvaluator {
                             table.SetError("Unknown column in select")
                             return false
                         }
-                        if selCount < ConsoleTable.MaxCols {
-                            colMap[selCount] = found
-                            selCount = selCount + 1
+                        if selCount >= ConsoleTable.MaxCols {
+                            table.SetError("Too many columns in select (max 8)")
+                            return false
                         }
+                        colMap[selCount] = found
+                        selCount = selCount + 1
                     }
                     start = k + 1
                 }

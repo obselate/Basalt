@@ -1,5 +1,7 @@
 package Basalt.ConsoleCore
 
+import Basalt.Sip.Common
+
 /// Parsed single command stage representing `<noun> <verb> [target] [key:value ...]` or one pipe stage after `|`.
 public class ParsedCommandStage {
     /// Maximum tokens stored per pipeline stage.
@@ -75,6 +77,72 @@ public class ParsedCommandStage {
             i = i + 1
         }
         return false
+    }
+
+    /// Grows the parallel option offset and length arrays dynamically when a stage carries more than MaxOptions key:value options.
+    /// @param needed Minimum option slot count required.
+    public func EnsureOptionCapacity(needed int32) void {
+        if needed <= OptKeyOffs.Length {
+            return
+        }
+        var newCap = OptKeyOffs.Length
+        if newCap <= 0 {
+            newCap = MaxOptions
+        }
+        while newCap < needed {
+            newCap = newCap * 2
+        }
+        let nextKeyOffs = [newCap]int32{}
+        let nextKeyLens = [newCap]int32{}
+        let nextValOffs = [newCap]int32{}
+        let nextValLens = [newCap]int32{}
+        var i int32 = 0
+        while i < OptionCount {
+            nextKeyOffs[i] = OptKeyOffs[i]
+            nextKeyLens[i] = OptKeyLens[i]
+            nextValOffs[i] = OptValOffs[i]
+            nextValLens[i] = OptValLens[i]
+            i = i + 1
+        }
+        SipHeap.Release(OptKeyOffs)
+        SipHeap.Release(OptKeyLens)
+        SipHeap.Release(OptValOffs)
+        SipHeap.Release(OptValLens)
+        OptKeyOffs = nextKeyOffs
+        OptKeyLens = nextKeyLens
+        OptValOffs = nextValOffs
+        OptValLens = nextValLens
+    }
+
+    /// Grows the parallel token offset, length, and quote-flag arrays dynamically when a stage carries more than MaxTokens tokens.
+    /// @param needed Minimum token slot count required.
+    public func EnsureTokenCapacity(needed int32) void {
+        if needed <= TokOffs.Length {
+            return
+        }
+        var newCap = TokOffs.Length
+        if newCap <= 0 {
+            newCap = MaxTokens
+        }
+        while newCap < needed {
+            newCap = newCap * 2
+        }
+        let nextOffs = [newCap]int32{}
+        let nextLens = [newCap]int32{}
+        let nextQuoted = [newCap]uint8{}
+        var i int32 = 0
+        while i < TokenCount {
+            nextOffs[i] = TokOffs[i]
+            nextLens[i] = TokLens[i]
+            nextQuoted[i] = TokQuoted[i]
+            i = i + 1
+        }
+        SipHeap.Release(TokOffs)
+        SipHeap.Release(TokLens)
+        SipHeap.Release(TokQuoted)
+        TokOffs = nextOffs
+        TokLens = nextLens
+        TokQuoted = nextQuoted
     }
 }
 
@@ -158,10 +226,7 @@ public shared class CommandParser {
             }
 
             let st = dst.Stages[stageIdx]
-            if st.TokenCount >= ParsedCommandStage.MaxTokens {
-                dst.HasSyntaxError = true
-                return false
-            }
+            st.EnsureTokenCapacity(st.TokenCount + 1)
 
             let tokIdx = st.TokenCount
             if line[pos] == 34U {
@@ -246,7 +311,8 @@ public shared class CommandParser {
             if quoted == 0U {
                 colonIdx = FindOptionColon(line, off, len)
             }
-            if colonIdx > 0 && stage.OptionCount < ParsedCommandStage.MaxOptions {
+            if colonIdx > 0 {
+                stage.EnsureOptionCapacity(stage.OptionCount + 1)
                 let optIdx = stage.OptionCount
                 stage.OptKeyOffs[optIdx] = off
                 stage.OptKeyLens[optIdx] = colonIdx

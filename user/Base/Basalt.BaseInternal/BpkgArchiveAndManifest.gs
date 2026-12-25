@@ -1,5 +1,78 @@
 package Basalt.Sip.Common
 
+import Basalt.Sip.Heap
+
+/// Per-call mutable staging buffers for thread-safe `.bpkg` validation, signature verification, manifest parsing, and local dev packing.
+public class BpkgWork {
+    /// Per-call Keccak sponge state for streaming SHAKE256 digests.
+    public var Sponge ShakeSpongeState = ShakeSpongeState()
+
+    /// Sorted index table for canonical `PayloadRootShake256` computation (up to 64 files).
+    public var SortIdx[]int32 = [64]int32{}
+
+    /// 104-byte directory-hash record staging buffer (`Path[64] || Len[8] || Shake256[32]`).
+    public var RootRec[]uint8 = [104]uint8{}
+
+    /// 64-byte primary SHAKE256 digest buffer.
+    public var HashTmp[]uint8 = [64]uint8{}
+
+    /// 64-byte secondary SHAKE256 digest buffer.
+    public var HashTmp2[]uint8 = [64]uint8{}
+
+    /// 4,096-byte `manifest.json` text staging buffer.
+    public var ManifestBuf[]uint8 = [4096]uint8{}
+
+    /// 2,649-byte signer hybrid public key staging buffer (`Ed448[57] || MlDsa87[2592]`).
+    public var SignerPub[]uint8 = [2649]uint8{}
+
+    /// 2,649-byte delegating or rotating hybrid public key staging buffer.
+    public var CertPub[]uint8 = [2649]uint8{}
+
+    /// 114-byte Ed448 signature staging buffer.
+    public var EdSig[]uint8 = [114]uint8{}
+
+    /// 4,627-byte ML-DSA-87 signature staging buffer.
+    public var MlSig[]uint8 = [4627]uint8{}
+
+    /// 2,752-byte signed message staging buffer for package, delegation, and rotation messages.
+    public var SigMsg[]uint8 = [2752]uint8{}
+
+    /// 64-byte Tier-1 Offline Root SHAKE256-512 anchor buffer.
+    public var RootAnchor[]uint8 = [64]uint8{}
+
+    /// 64-byte path comparison buffer A.
+    public var PathA[]uint8 = [64]uint8{}
+
+    /// 64-byte path comparison buffer B.
+    public var PathB[]uint8 = [64]uint8{}
+
+    /// 64-byte JSON token key/value staging buffer.
+    public var TokBuf[]uint8 = [64]uint8{}
+
+    /// Initializes a fresh per-call `.bpkg` working state buffer set.
+    public init() { }
+
+    /// Releases all heap arrays owned by this working state.
+    public func Release() void {
+        Sponge.Release()
+        SipHeap.Release(Sponge)
+        SipHeap.Release(SortIdx)
+        SipHeap.Release(RootRec)
+        SipHeap.Release(HashTmp)
+        SipHeap.Release(HashTmp2)
+        SipHeap.Release(ManifestBuf)
+        SipHeap.Release(SignerPub)
+        SipHeap.Release(CertPub)
+        SipHeap.Release(EdSig)
+        SipHeap.Release(MlSig)
+        SipHeap.Release(SigMsg)
+        SipHeap.Release(RootAnchor)
+        SipHeap.Release(PathA)
+        SipHeap.Release(PathB)
+        SipHeap.Release(TokBuf)
+    }
+}
+
 /// Parsed metadata and signature header fields extracted from a validated `.bpkg` archive.
 public class BpkgParsedManifest {
     /// Initializes an empty parsed `.bpkg` manifest container.
@@ -164,52 +237,10 @@ public class BpkgParsedManifest {
 
 /// Zero-recursion `.bpkg` archive validator, strict fixed-schema `manifest.json` parser, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG1`) verifier, and local dev bundle packer.
 public shared class BpkgArchiveAndManifest {
-    /// Reusable sorted index table for canonical `PayloadRootShake256` computation (up to 64 files).
-    private var _sortIdx[]int32 = [64]int32{}
-
-    /// Reusable 104-byte directory-hash record staging buffer (`Path[64] || Len[8] || Shake256[32]`).
-    private var _rootRec[]uint8 = [104]uint8{}
-
-    /// Reusable 64-byte SHAKE256 digest buffer.
-    private var _hashTmp[]uint8 = [64]uint8{}
-
-    /// Reusable 64-byte secondary SHAKE256 digest buffer.
-    private var _hashTmp2[]uint8 = [64]uint8{}
-
-    /// Reusable 4,096-byte `manifest.json` text staging buffer.
-    private var _manifestBuf[]uint8 = [4096]uint8{}
-
-    /// Reusable 2,649-byte signer hybrid public key staging buffer (`Ed448[57] || MlDsa87[2592]`).
-    private var _signerPub[]uint8 = [2649]uint8{}
-
-    /// Reusable 2,649-byte delegating or rotating hybrid public key staging buffer.
-    private var _certPub[]uint8 = [2649]uint8{}
-
-    /// Reusable 114-byte Ed448 signature staging buffer.
-    private var _edSig[]uint8 = [114]uint8{}
-
-    /// Reusable 4,627-byte ML-DSA-87 signature staging buffer.
-    private var _mlSig[]uint8 = [4627]uint8{}
-
-    /// Reusable 2,752-byte signed message staging buffer for package, delegation, and rotation messages.
-    private var _sigMsg[]uint8 = [2752]uint8{}
-
-    /// Reusable 64-byte Tier-1 Offline Root SHAKE256-512 anchor buffer.
-    private var _rootAnchor[]uint8 = [64]uint8{}
-
-    /// Reusable 64-byte path comparison buffer A.
-    private var _pathA[]uint8 = [64]uint8{}
-
-    /// Reusable 64-byte path comparison buffer B.
-    private var _pathB[]uint8 = [64]uint8{}
-
-    /// Reusable 64-byte JSON token key/value staging buffer.
-    private var _tokBuf[]uint8 = [64]uint8{}
-
-    /// True once static buffers and underlying crypto tables have been prewarmed.
+    /// True once underlying SHAKE256/Ed448/ML-DSA-87 tables have been prewarmed.
     private var _ready bool = false
 
-    /// Initializes all static buffers and underlying SHAKE256/Ed448/ML-DSA-87 tables before baseline audits.
+    /// Initializes underlying SHAKE256/Ed448/ML-DSA-87 tables and prewarms peak per-call working buffers before baseline audits.
     public func Prewarm() void {
         if _ready {
             return
@@ -217,7 +248,16 @@ public shared class BpkgArchiveAndManifest {
         Shake256AndCrypto.EnsureTables()
         Ed448.Prewarm()
         MlDsa87.Prewarm()
-        BpkgProtocol.WriteTier1RootAnchor(_rootAnchor)
+        let bw = BpkgWork()
+        let ew = Ed448Work()
+        let mw = MlDsa87Work(true)
+        mw.Release()
+        SipHeap.Release(mw)
+        ew.Release()
+        SipHeap.Release(ew)
+        bw.Release()
+        SipHeap.Release(bw)
+        SipAbi.MemoryFence()
         _ready = true
     }
 
@@ -228,6 +268,25 @@ public shared class BpkgArchiveAndManifest {
     /// @returns RpcOk on valid archive and manifest, or an explicit negative `RpcErrPkg*` error code.
     public func ValidateArchiveAndManifest(baseAddr uint64, totalBytes uint64, parsed BpkgParsedManifest) int32 {
         Prewarm()
+        let w = BpkgWork()
+        let st = ValidateArchiveAndManifestWithWork(w, baseAddr, totalBytes, parsed)
+        w.Release()
+        SipHeap.Release(w)
+        return st
+    }
+
+    /// Validates a mapped `.bpkg` v2 archive using caller-owned working state <paramref name="w"/>.
+    /// @param w Per-call staging buffers.
+    /// @param baseAddr Mapped readable virtual base address of the `.bpkg` VMO.
+    /// @param totalBytes Exact valid byte length of the `.bpkg` archive.
+    /// @param parsed Destination <see cref="BpkgParsedManifest"/> populated on success.
+    /// @returns RpcOk on valid archive and manifest, or an explicit negative `RpcErrPkg*` error code.
+    private func ValidateArchiveAndManifestWithWork(
+        w BpkgWork,
+        baseAddr uint64,
+        totalBytes uint64,
+        parsed BpkgParsedManifest
+    ) int32 {
         parsed.Reset()
         if totalBytes < BpkgProtocol.HeaderBytes || totalBytes > BpkgProtocol.MaxArchiveBytes {
             return BpkgProtocol.RpcErrPkgBadArchive
@@ -286,10 +345,10 @@ public shared class BpkgArchiveAndManifest {
                 prev = prev + 1
             }
 
-            Shake256AndCrypto.Shake256MappedOnce(baseAddr + dOff, dLen, _hashTmp, 0, 32)
+            Shake256AndCrypto.Shake256MappedOnce(baseAddr + dOff, dLen, w.HashTmp, 0, 32)
             var h int32 = 0
             while h < 32 {
-                if _hashTmp[h] != SipAbi.ReadU8(ent + 0x10UL + uint64(h)) {
+                if w.HashTmp[h] != SipAbi.ReadU8(ent + 0x10UL + uint64(h)) {
                     return BpkgProtocol.RpcErrPkgBadArchive
                 }
                 h = h + 1
@@ -305,7 +364,7 @@ public shared class BpkgArchiveAndManifest {
                 if EntryPathEqualsLiteral(ent + 0x40UL, pLen, "manifest.json") {
                     parsed.ManifestEntryIdx = i
                 }
-                _sortIdx[nonSigCount] = i
+                w.SortIdx[nonSigCount] = i
                 nonSigCount = nonSigCount + 1
             }
             i = i + 1
@@ -317,43 +376,43 @@ public shared class BpkgArchiveAndManifest {
 
         var s int32 = 1
         while s < nonSigCount {
-            let key = _sortIdx[s]
+            let key = w.SortIdx[s]
             let keyPath = baseAddr + dirOff + (uint64(key) * BpkgProtocol.DirEntryBytes) + 0x40UL
             var j = s - 1
             while j >= 0 {
-                let curPath = baseAddr + dirOff + (uint64(_sortIdx[j]) * BpkgProtocol.DirEntryBytes) + 0x40UL
+                let curPath = baseAddr + dirOff + (uint64(w.SortIdx[j]) * BpkgProtocol.DirEntryBytes) + 0x40UL
                 if CompareEntryPaths(curPath, keyPath) <= 0 {
                     break
                 }
-                _sortIdx[j + 1] = _sortIdx[j]
+                w.SortIdx[j + 1] = w.SortIdx[j]
                 j = j - 1
             }
-            _sortIdx[j + 1] = key
+            w.SortIdx[j + 1] = key
             s = s + 1
         }
 
-        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.InitState(w.Sponge, Shake256AndCrypto.Shake256Rate)
         var k int32 = 0
         while k < nonSigCount {
-            let ent = baseAddr + dirOff + (uint64(_sortIdx[k]) * BpkgProtocol.DirEntryBytes)
+            let ent = baseAddr + dirOff + (uint64(w.SortIdx[k]) * BpkgProtocol.DirEntryBytes)
             var p int32 = 0
             while p < 64 {
-                _rootRec[p] = SipAbi.ReadU8(ent + 0x40UL + uint64(p))
+                w.RootRec[p] = SipAbi.ReadU8(ent + 0x40UL + uint64(p))
                 p = p + 1
             }
-            BpkgProtocol.WriteU64Le(_rootRec, 64, SipAbi.ReadU64(ent + 0x08UL))
+            BpkgProtocol.WriteU64Le(w.RootRec, 64, SipAbi.ReadU64(ent + 0x08UL))
             p = 0
             while p < 32 {
-                _rootRec[72 + p] = SipAbi.ReadU8(ent + 0x10UL + uint64(p))
+                w.RootRec[72 + p] = SipAbi.ReadU8(ent + 0x10UL + uint64(p))
                 p = p + 1
             }
-            Shake256AndCrypto.ShakeAbsorb(_rootRec, 0, 104)
+            Shake256AndCrypto.AbsorbState(w.Sponge, w.RootRec, 0, 104)
             k = k + 1
         }
-        Shake256AndCrypto.ShakeFinalize()
-        Shake256AndCrypto.ShakeSqueeze(_hashTmp, 0, 64)
-        Shake256AndCrypto.ZeroSpongeState()
-        if !Shake256AndCrypto.ConstantTimeEquals(_hashTmp, 0, parsed.PayloadRootHash, 0, 64) {
+        Shake256AndCrypto.FinalizeState(w.Sponge)
+        Shake256AndCrypto.SqueezeState(w.Sponge, w.HashTmp, 0, 64)
+        Shake256AndCrypto.ZeroState(w.Sponge)
+        if !Shake256AndCrypto.ConstantTimeEquals(w.HashTmp, 0, parsed.PayloadRootHash, 0, 64) {
             return BpkgProtocol.RpcErrPkgBadArchive
         }
 
@@ -374,10 +433,10 @@ public shared class BpkgArchiveAndManifest {
         }
         var m int32 = 0
         while m < int32(manLen) {
-            _manifestBuf[m] = SipAbi.ReadU8(baseAddr + manOff + uint64(m))
+            w.ManifestBuf[m] = SipAbi.ReadU8(baseAddr + manOff + uint64(m))
             m = m + 1
         }
-        let parseSt = ParseManifestJson(_manifestBuf, int32(manLen), parsed)
+        let parseSt = ParseManifestJson(w, w.ManifestBuf, int32(manLen), parsed)
         if parseSt != SipServiceProtocol.RpcOk {
             return parseSt
         }
@@ -394,20 +453,20 @@ public shared class BpkgArchiveAndManifest {
                 if xLen > 0 {
                     var k int32 = 0
                     while k < xLen {
-                        _pathA[k] = parsed.CompEntryX64[baseOff + k]
+                        w.PathA[k] = parsed.CompEntryX64[baseOff + k]
                         k = k + 1
                     }
-                    if FindEntryByPath(baseAddr, fileCount, _pathA, xLen) < 0 {
+                    if FindEntryByPath(baseAddr, fileCount, w.PathA, xLen) < 0 {
                         return BpkgProtocol.RpcErrPkgInvalidManifest
                     }
                 }
                 if aLen > 0 {
                     var k int32 = 0
                     while k < aLen {
-                        _pathA[k] = parsed.CompEntryArm64[baseOff + k]
+                        w.PathA[k] = parsed.CompEntryArm64[baseOff + k]
                         k = k + 1
                     }
-                    if FindEntryByPath(baseAddr, fileCount, _pathA, aLen) < 0 {
+                    if FindEntryByPath(baseAddr, fileCount, w.PathA, aLen) < 0 {
                         return BpkgProtocol.RpcErrPkgInvalidManifest
                     }
                 }
@@ -450,15 +509,55 @@ public shared class BpkgArchiveAndManifest {
         out outRotatedPub bool
     ) int32 {
         Prewarm()
+        let w = BpkgWork()
+        let st = VerifyHybridSignatureWithWork(
+            w,
+            baseAddr,
+            parsed,
+            minTier1Stamp,
+            hasPinnedPub,
+            pinnedPub2649,
+            hasLocalDevPub,
+            localDevPub2649,
+            out outRotatedPub
+        )
+        w.Release()
+        SipHeap.Release(w)
+        return st
+    }
+
+    /// Performs hybrid signature verification inside caller-owned working state <paramref name="w"/>.
+    /// @param w Per-call staging buffers.
+    /// @param baseAddr Mapped readable virtual base address of the validated `.bpkg` archive.
+    /// @param parsed Validated <see cref="BpkgParsedManifest"/>.
+    /// @param minTier1Stamp Stored minimum Tier-1 anti-rollback timestamp.
+    /// @param hasPinnedPub True when a pinned publisher key is supplied.
+    /// @param pinnedPub2649 Pinned 2,649-byte publisher hybrid public key.
+    /// @param hasLocalDevPub True when a local-dev key is supplied.
+    /// @param localDevPub2649 Local-dev 2,649-byte hybrid public key.
+    /// @param outRotatedPub Receives true when a Tier-2 key rotation occurred.
+    /// @returns RpcOk or an explicit negative `RpcErrPkg*` error code.
+    private func VerifyHybridSignatureWithWork(
+        w BpkgWork,
+        baseAddr uint64,
+        parsed BpkgParsedManifest,
+        minTier1Stamp uint64,
+        hasPinnedPub bool,
+        pinnedPub2649[]uint8,
+        hasLocalDevPub bool,
+        localDevPub2649[]uint8,
+        out outRotatedPub bool
+    ) int32 {
         outRotatedPub = false
         let sigBase = baseAddr + parsed.SigFileOffset
+        BpkgProtocol.WriteTier1RootAnchor(w.RootAnchor)
 
-        ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffSignerEdPub, BpkgProtocol.SigOffSignerMlDsaPub, _signerPub)
-        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
-        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
+        ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffSignerEdPub, BpkgProtocol.SigOffSignerMlDsaPub, w.SignerPub)
+        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgEdSig, w.EdSig, 0, BpkgProtocol.Ed448SigBytes)
+        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgMlDsaSig, w.MlSig, 0, MlDsa87.SignatureBytes)
 
-        Shake256AndCrypto.Shake256Once(_signerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0, 32)
-        parsed.SignerFingerprint64 = BpkgProtocol.ReadU64Le(_hashTmp, 0)
+        Shake256AndCrypto.Shake256Once(w.SignerPub, 0, BpkgProtocol.HybridPubKeyBytes, w.HashTmp, 0, 32)
+        parsed.SignerFingerprint64 = BpkgProtocol.ReadU64Le(w.HashTmp, 0)
 
         let isBasaltNs = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "basalt")
         let isLocalNs = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "local")
@@ -472,11 +571,11 @@ public shared class BpkgArchiveAndManifest {
             return BpkgProtocol.RpcErrPkgNamespaceReserved
         }
 
-        let pkgMsgLen = BuildPackageSignMessage(parsed.Tier, parsed.TimestampUnixSec, parsed.PayloadRootHash, _sigMsg)
-        if !Ed448.Verify(_signerPub, 0, _sigMsg, 0, pkgMsgLen, _edSig, 0) {
+        let pkgMsgLen = BuildPackageSignMessage(parsed.Tier, parsed.TimestampUnixSec, parsed.PayloadRootHash, w.SigMsg)
+        if !Ed448.Verify(w.SignerPub, 0, w.SigMsg, 0, pkgMsgLen, w.EdSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
-        if !MlDsa87.Verify(_signerPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, pkgMsgLen, _mlSig, 0) {
+        if !MlDsa87.Verify(w.SignerPub, BpkgProtocol.Ed448KeyBytes, w.SigMsg, 0, pkgMsgLen, w.MlSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
 
@@ -486,18 +585,18 @@ public shared class BpkgArchiveAndManifest {
                 parsed.TimestampUnixSec < minTier1Stamp {
                 return BpkgProtocol.RpcErrPkgRollback
             }
-            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, _certPub)
-            Shake256AndCrypto.Shake256Once(_certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp2, 0, 64)
-            if !Shake256AndCrypto.ConstantTimeEquals(_hashTmp2, 0, _rootAnchor, 0, 64) {
+            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, w.CertPub)
+            Shake256AndCrypto.Shake256Once(w.CertPub, 0, BpkgProtocol.HybridPubKeyBytes, w.HashTmp2, 0, 64)
+            if !Shake256AndCrypto.ConstantTimeEquals(w.HashTmp2, 0, w.RootAnchor, 0, 64) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
-            let certMsgLen = BuildTier1CertMessage(parsed.CertExpiresUnixSec, _signerPub, _sigMsg)
-            if !Ed448.Verify(_certPub, 0, _sigMsg, 0, certMsgLen, _edSig, 0) {
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, w.EdSig, 0, BpkgProtocol.Ed448SigBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, w.MlSig, 0, MlDsa87.SignatureBytes)
+            let certMsgLen = BuildTier1CertMessage(parsed.CertExpiresUnixSec, w.SignerPub, w.SigMsg)
+            if !Ed448.Verify(w.CertPub, 0, w.SigMsg, 0, certMsgLen, w.EdSig, 0) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
-            if !MlDsa87.Verify(_certPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, certMsgLen, _mlSig, 0) {
+            if !MlDsa87.Verify(w.CertPub, BpkgProtocol.Ed448KeyBytes, w.SigMsg, 0, certMsgLen, w.MlSig, 0) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
             return SipServiceProtocol.RpcOk
@@ -505,7 +604,7 @@ public shared class BpkgArchiveAndManifest {
 
         if parsed.Tier == BpkgProtocol.TierLocalDev {
             if !hasLocalDevPub || !Shake256AndCrypto.ConstantTimeEquals(
-                _signerPub,
+                w.SignerPub,
                 0,
                 localDevPub2649,
                 0,
@@ -517,23 +616,23 @@ public shared class BpkgArchiveAndManifest {
         }
 
         if hasPinnedPub {
-            if Shake256AndCrypto.ConstantTimeEquals(_signerPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
+            if Shake256AndCrypto.ConstantTimeEquals(w.SignerPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
                 return SipServiceProtocol.RpcOk
             }
             if (parsed.SigFlags & BpkgProtocol.SigFlagHasRotationCert) == 0U {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, _certPub)
-            if !Shake256AndCrypto.ConstantTimeEquals(_certPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
+            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, w.CertPub)
+            if !Shake256AndCrypto.ConstantTimeEquals(w.CertPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
-            let rotMsgLen = BuildTier2RotateMessage(parsed.Publisher, parsed.PublisherLen, _signerPub, _sigMsg)
-            if !Ed448.Verify(_certPub, 0, _sigMsg, 0, rotMsgLen, _edSig, 0) {
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, w.EdSig, 0, BpkgProtocol.Ed448SigBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, w.MlSig, 0, MlDsa87.SignatureBytes)
+            let rotMsgLen = BuildTier2RotateMessage(parsed.Publisher, parsed.PublisherLen, w.SignerPub, w.SigMsg)
+            if !Ed448.Verify(w.CertPub, 0, w.SigMsg, 0, rotMsgLen, w.EdSig, 0) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            if !MlDsa87.Verify(_certPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, rotMsgLen, _mlSig, 0) {
+            if !MlDsa87.Verify(w.CertPub, BpkgProtocol.Ed448KeyBytes, w.SigMsg, 0, rotMsgLen, w.MlSig, 0) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
             outRotatedPub = true
@@ -589,9 +688,72 @@ public shared class BpkgArchiveAndManifest {
         out outTotalBytes uint64
     ) int32 {
         Prewarm()
+        let w = BpkgWork()
+        let st = BuildLocalDevArchiveWithWork(
+            w,
+            exeBaseAddr,
+            exeBytes,
+            hostMachine,
+            pkgId,
+            pkgIdLen,
+            kind,
+            serviceTag,
+            capsMask,
+            edSeed57,
+            mlSeed32,
+            localPub2649,
+            timestampSec,
+            outBaseAddr,
+            outMaxBytes,
+            out outTotalBytes
+        )
+        w.Release()
+        SipHeap.Release(w)
+        return st
+    }
+
+    /// Packs and signs a local developer PE32+ executable using caller-owned working state <paramref name="w"/>.
+    /// @param w Per-call staging buffers.
+    /// @param exeBaseAddr Mapped readable virtual address of the input PE32+ executable.
+    /// @param exeBytes Exact byte length of the input PE32+ executable.
+    /// @param hostMachine PE32+ machine code (`0x8664` for x64, `0xAA64` for ARM64).
+    /// @param pkgId Normalized `local.<name>` ASCII buffer.
+    /// @param pkgIdLen Byte length of <paramref name="pkgId"/>.
+    /// @param kind Package kind (`KindService` or `KindApp`).
+    /// @param serviceTag Optional 8-byte ASCII service tag.
+    /// @param capsMask Requested static capability bitmask.
+    /// @param edSeed57 57-byte local-dev Ed448 private seed.
+    /// @param mlSeed32 32-byte local-dev ML-DSA-87 private seed.
+    /// @param localPub2649 Precomputed 2,649-byte local-dev hybrid public key.
+    /// @param timestampSec Build UNIX timestamp.
+    /// @param outBaseAddr Mapped writable destination buffer.
+    /// @param outMaxBytes Maximum writable bytes.
+    /// @param outTotalBytes Receives generated archive byte length.
+    /// @returns RpcOk or an explicit negative `RpcErrPkg*` error code.
+    private func BuildLocalDevArchiveWithWork(
+        w BpkgWork,
+        exeBaseAddr uint64,
+        exeBytes uint64,
+        hostMachine uint16,
+        pkgId[]uint8,
+        pkgIdLen int32,
+        kind uint32,
+        serviceTag uint64,
+        capsMask uint32,
+        edSeed57[]uint8,
+        mlSeed32[]uint8,
+        localPub2649[]uint8,
+        timestampSec uint64,
+        outBaseAddr uint64,
+        outMaxBytes uint64,
+        out outTotalBytes uint64
+    ) int32 {
         outTotalBytes = 0UL
         if exeBytes < 128UL || pkgIdLen < 7 || pkgIdLen > 47 {
             return BpkgProtocol.RpcErrPkgInvalidManifest
+        }
+        if exeBytes > BpkgProtocol.MaxArchiveBytes {
+            return BpkgProtocol.RpcErrPkgBadArchive
         }
         if !SliceStartsWithLiteral(pkgId, pkgIdLen, "local.") {
             return BpkgProtocol.RpcErrPkgNamespaceReserved
@@ -608,37 +770,47 @@ public shared class BpkgArchiveAndManifest {
         }
 
         var manLen int32 = 0
-        AppendJsonLiteral(_manifestBuf, ref manLen, "{\"id\":\"")
-        AppendJsonSlice(_manifestBuf, ref manLen, pkgId, 0, pkgIdLen)
-        AppendJsonLiteral(_manifestBuf, ref manLen, "\",\"version\":\"1.0.0\",\"kind\":\"")
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, "{\"id\":\"")
+        AppendJsonSlice(w.ManifestBuf, ref manLen, pkgId, 0, pkgIdLen)
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, "\",\"version\":\"1.0.0\",\"kind\":\"")
         if kind == BpkgProtocol.KindService {
-            AppendJsonLiteral(_manifestBuf, ref manLen, "service")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, "service")
         } else {
-            AppendJsonLiteral(_manifestBuf, ref manLen, "app")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, "app")
         }
-        AppendJsonLiteral(_manifestBuf, ref manLen, "\"")
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, "\"")
         if kind == BpkgProtocol.KindService {
-            AppendJsonLiteral(_manifestBuf, ref manLen, ",\"service_tag\":\"")
-            AppendTag8(_manifestBuf, ref manLen, serviceTag)
-            AppendJsonLiteral(_manifestBuf, ref manLen, "\",\"auto_start\":true")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, ",\"service_tag\":\"")
+            AppendTag8(w.ManifestBuf, ref manLen, serviceTag)
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, "\",\"auto_start\":true")
         } else {
-            AppendJsonLiteral(_manifestBuf, ref manLen, ",\"auto_start\":false")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, ",\"auto_start\":false")
         }
         if isArm64 {
-            AppendJsonLiteral(_manifestBuf, ref manLen, ",\"entry_arm64\":\"")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, ",\"entry_arm64\":\"")
         } else {
-            AppendJsonLiteral(_manifestBuf, ref manLen, ",\"entry_x64\":\"")
+            AppendJsonLiteral(w.ManifestBuf, ref manLen, ",\"entry_x64\":\"")
         }
-        AppendJsonLiteral(_manifestBuf, ref manLen, entryPathLit)
-        AppendJsonLiteral(_manifestBuf, ref manLen, "\",\"capabilities\":[")
-        AppendCapsJsonArray(_manifestBuf, ref manLen, capsMask)
-        AppendJsonLiteral(_manifestBuf, ref manLen, "]}")
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, entryPathLit)
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, "\",\"capabilities\":[")
+        AppendCapsJsonArray(w.ManifestBuf, ref manLen, capsMask)
+        AppendJsonLiteral(w.ManifestBuf, ref manLen, "]}")
 
         let dirOff = BpkgProtocol.HeaderBytes
         let dataStart = dirOff + (3UL * BpkgProtocol.DirEntryBytes)
         let exeOff = dataStart
+        if exeBytes > (BpkgProtocol.MaxArchiveBytes - exeOff) {
+            return BpkgProtocol.RpcErrPkgBadArchive
+        }
         let manOff = (exeOff + exeBytes + 15UL) & 0xFFFFFFFFFFFFFFF0UL
+        if manOff > BpkgProtocol.MaxArchiveBytes || uint64(manLen) > (BpkgProtocol.MaxArchiveBytes - manOff) {
+            return BpkgProtocol.RpcErrPkgBadArchive
+        }
         let sigOff = (manOff + uint64(manLen) + 15UL) & 0xFFFFFFFFFFFFFFF0UL
+        if sigOff > BpkgProtocol.MaxArchiveBytes ||
+            BpkgProtocol.SignatureFileBytes > (BpkgProtocol.MaxArchiveBytes - sigOff) {
+            return BpkgProtocol.RpcErrPkgBadArchive
+        }
         let total = sigOff + BpkgProtocol.SignatureFileBytes
         if total > outMaxBytes || total > BpkgProtocol.MaxArchiveBytes {
             return BpkgProtocol.RpcErrPkgBadArchive
@@ -648,42 +820,42 @@ public shared class BpkgArchiveAndManifest {
         SipAbi.MemCopy(outBaseAddr + exeOff, exeBaseAddr, exeBytes)
         var i int32 = 0
         while i < manLen {
-            SipAbi.WriteU8(outBaseAddr + manOff + uint64(i), _manifestBuf[i])
+            SipAbi.WriteU8(outBaseAddr + manOff + uint64(i), w.ManifestBuf[i])
             i = i + 1
         }
 
-        Shake256AndCrypto.Shake256MappedOnce(outBaseAddr + exeOff, exeBytes, _hashTmp, 0, 32)
+        Shake256AndCrypto.Shake256MappedOnce(outBaseAddr + exeOff, exeBytes, w.HashTmp, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (0UL * BpkgProtocol.DirEntryBytes),
             exeOff,
             exeBytes,
-            _hashTmp,
+            w.HashTmp,
             entryPathLit,
             BpkgProtocol.EntryFlagExecutable
         )
 
-        Shake256AndCrypto.Shake256Once(_manifestBuf, 0, manLen, _hashTmp2, 0, 32)
+        Shake256AndCrypto.Shake256Once(w.ManifestBuf, 0, manLen, w.HashTmp2, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (1UL * BpkgProtocol.DirEntryBytes),
             manOff,
             uint64(manLen),
-            _hashTmp2,
+            w.HashTmp2,
             "manifest.json",
             0U
         )
 
-        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
-        HashDirEntryForRoot(outBaseAddr + dirOff + (0UL * BpkgProtocol.DirEntryBytes))
-        HashDirEntryForRoot(outBaseAddr + dirOff + (1UL * BpkgProtocol.DirEntryBytes))
-        Shake256AndCrypto.ShakeFinalize()
-        Shake256AndCrypto.ShakeSqueeze(_hashTmp2, 0, 64)
-        Shake256AndCrypto.ZeroSpongeState()
+        Shake256AndCrypto.InitState(w.Sponge, Shake256AndCrypto.Shake256Rate)
+        HashDirEntryForRoot(w, outBaseAddr + dirOff + (0UL * BpkgProtocol.DirEntryBytes))
+        HashDirEntryForRoot(w, outBaseAddr + dirOff + (1UL * BpkgProtocol.DirEntryBytes))
+        Shake256AndCrypto.FinalizeState(w.Sponge)
+        Shake256AndCrypto.SqueezeState(w.Sponge, w.HashTmp2, 0, 64)
+        Shake256AndCrypto.ZeroState(w.Sponge)
 
-        let msgLen = BuildPackageSignMessage(BpkgProtocol.TierLocalDev, timestampSec, _hashTmp2, _sigMsg)
-        if !Ed448.SignWithSeed(edSeed57, 0, _sigMsg, 0, msgLen, _edSig, 0) {
+        let msgLen = BuildPackageSignMessage(BpkgProtocol.TierLocalDev, timestampSec, w.HashTmp2, w.SigMsg)
+        if !Ed448.SignWithSeed(edSeed57, 0, w.SigMsg, 0, msgLen, w.EdSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
-        if !MlDsa87.SignFromSeed(mlSeed32, 0, _sigMsg, 0, msgLen, _mlSig, 0) {
+        if !MlDsa87.SignFromSeed(mlSeed32, 0, w.SigMsg, 0, msgLen, w.MlSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
 
@@ -700,15 +872,15 @@ public shared class BpkgArchiveAndManifest {
             BpkgProtocol.Ed448KeyBytes,
             MlDsa87.PublicKeyBytes
         )
-        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
-        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
+        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgEdSig, w.EdSig, 0, BpkgProtocol.Ed448SigBytes)
+        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgMlDsaSig, w.MlSig, 0, MlDsa87.SignatureBytes)
 
-        Shake256AndCrypto.Shake256MappedOnce(sAddr, BpkgProtocol.SignatureFileBytes, _hashTmp, 0, 32)
+        Shake256AndCrypto.Shake256MappedOnce(sAddr, BpkgProtocol.SignatureFileBytes, w.HashTmp, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (2UL * BpkgProtocol.DirEntryBytes),
             sigOff,
             BpkgProtocol.SignatureFileBytes,
-            _hashTmp,
+            w.HashTmp,
             "signature.sig",
             BpkgProtocol.EntryFlagSignature
         )
@@ -718,7 +890,7 @@ public shared class BpkgArchiveAndManifest {
         SipAbi.WriteU32(outBaseAddr + 0x0CUL, 3U)
         SipAbi.WriteU64(outBaseAddr + 0x10UL, total)
         SipAbi.WriteU64(outBaseAddr + 0x18UL, dirOff)
-        WriteMemBytes(outBaseAddr + 0x20UL, _hashTmp2, 0, 64)
+        WriteMemBytes(outBaseAddr + 0x20UL, w.HashTmp2, 0, 64)
         outTotalBytes = total
         return SipServiceProtocol.RpcOk
     }
@@ -872,15 +1044,20 @@ public shared class BpkgArchiveAndManifest {
     public func ParseManifestBytes(json[]uint8, len int32, parsed BpkgParsedManifest) int32 {
         Prewarm()
         parsed.Reset()
-        return ParseManifestJson(json, len, parsed)
+        let w = BpkgWork()
+        let st = ParseManifestJson(w, json, len, parsed)
+        w.Release()
+        SipHeap.Release(w)
+        return st
     }
 
     /// Validates a fixed-schema `manifest.json` buffer and populates <paramref name="parsed"/>.
+    /// @param w Per-call staging buffers.
     /// @param json Raw UTF-8 JSON bytes.
     /// @param len Byte length of <paramref name="json"/>.
     /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
     /// @returns RpcOk when the manifest is well-formed and complete, or `RpcErrPkgInvalidManifest`.
-    private func ParseManifestJson(json[]uint8, len int32, parsed BpkgParsedManifest) int32 {
+    private func ParseManifestJson(w BpkgWork, json[]uint8, len int32, parsed BpkgParsedManifest) int32 {
         var pos int32 = 0
         SkipWs(json, len, ref pos)
         if pos >= len || json[pos] != 123U {
@@ -902,7 +1079,7 @@ public shared class BpkgArchiveAndManifest {
                 break
             }
             var keyLen int32 = 0
-            if !ReadJsonString(json, len, ref pos, _tokBuf, 64, out keyLen) {
+            if !ReadJsonString(json, len, ref pos, w.TokBuf, 64, out keyLen) {
                 return BpkgProtocol.RpcErrPkgInvalidManifest
             }
             SkipWs(json, len, ref pos)
@@ -912,7 +1089,7 @@ public shared class BpkgArchiveAndManifest {
             pos = pos + 1
             SkipWs(json, len, ref pos)
 
-            if SliceEqualsLiteral(_tokBuf, 0, keyLen, "id") {
+            if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "id") {
                 if (seenKeys & 0x001U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -924,7 +1101,7 @@ public shared class BpkgArchiveAndManifest {
                 }
                 parsed.IdLen = vLen
                 seenId = true
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "version") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "version") {
                 if (seenKeys & 0x002U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -935,38 +1112,38 @@ public shared class BpkgArchiveAndManifest {
                 }
                 parsed.VersionLen = vLen
                 seenVer = true
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "kind") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "kind") {
                 if (seenKeys & 0x004U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x004U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
-                if SliceEqualsLiteral(_pathA, 0, vLen, "service") {
+                if SliceEqualsLiteral(w.PathA, 0, vLen, "service") {
                     parsed.Kind = BpkgProtocol.KindService
-                } else if SliceEqualsLiteral(_pathA, 0, vLen, "app") {
+                } else if SliceEqualsLiteral(w.PathA, 0, vLen, "app") {
                     parsed.Kind = BpkgProtocol.KindApp
-                } else if SliceEqualsLiteral(_pathA, 0, vLen, "fs") {
+                } else if SliceEqualsLiteral(w.PathA, 0, vLen, "fs") {
                     parsed.Kind = BpkgProtocol.KindFsDriver
-                } else if SliceEqualsLiteral(_pathA, 0, vLen, "bundle") {
+                } else if SliceEqualsLiteral(w.PathA, 0, vLen, "bundle") {
                     parsed.Kind = BpkgProtocol.KindBundle
                 } else {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKind = true
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "service_tag") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "service_tag") {
                 if (seenKeys & 0x008U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x008U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) || vLen > 8 {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) || vLen > 8 {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
-                parsed.ServiceTag = PackTag8(_pathA, vLen)
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_x64") {
+                parsed.ServiceTag = PackTag8(w.PathA, vLen)
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "entry_x64") {
                 if (seenKeys & 0x010U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -976,7 +1153,7 @@ public shared class BpkgArchiveAndManifest {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 parsed.EntryX64Len = vLen
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_arm64") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "entry_arm64") {
                 if (seenKeys & 0x020U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -986,7 +1163,7 @@ public shared class BpkgArchiveAndManifest {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 parsed.EntryArm64Len = vLen
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "auto_start") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "auto_start") {
                 if (seenKeys & 0x040U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -1000,36 +1177,36 @@ public shared class BpkgArchiveAndManifest {
                 } else {
                     0U
                 }
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "capabilities") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "capabilities") {
                 if (seenKeys & 0x080U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x080U
-                if !ReadCapabilitiesArray(json, len, ref pos, out parsed.Capabilities) {
+                if !ReadCapabilitiesArray(w, json, len, ref pos, out parsed.Capabilities) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "media_types") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "media_types") {
                 if (seenKeys & 0x100U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x100U
-                if !ReadMediaTypesArray(json, len, ref pos, parsed.MediaFormats, out parsed.MediaFormatCount) {
+                if !ReadMediaTypesArray(w, json, len, ref pos, parsed.MediaFormats, out parsed.MediaFormatCount) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "requires") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "requires") {
                 if (seenKeys & 0x200U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x200U
-                if !ReadRequiresArray(json, len, ref pos, parsed) {
+                if !ReadRequiresArray(w, json, len, ref pos, parsed) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "components") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "components") {
                 if (seenKeys & 0x400U) != 0U {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 seenKeys = seenKeys | 0x400U
-                if !ReadComponentsArray(json, len, ref pos, parsed) {
+                if !ReadComponentsArray(w, json, len, ref pos, parsed) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
             } else {
@@ -1383,20 +1560,21 @@ public shared class BpkgArchiveAndManifest {
     }
 
     /// Absorbs one mapped `.bpkg` directory entry into the active streaming SHAKE256 payload-root digest.
+    /// @param w Per-call staging buffers.
     /// @param entAddr Mapped address of the 128-byte directory entry.
-    private func HashDirEntryForRoot(entAddr uint64) void {
+    private func HashDirEntryForRoot(w BpkgWork, entAddr uint64) void {
         var i int32 = 0
         while i < 64 {
-            _rootRec[i] = SipAbi.ReadU8(entAddr + 0x40UL + uint64(i))
+            w.RootRec[i] = SipAbi.ReadU8(entAddr + 0x40UL + uint64(i))
             i = i + 1
         }
-        BpkgProtocol.WriteU64Le(_rootRec, 64, SipAbi.ReadU64(entAddr + 0x08UL))
+        BpkgProtocol.WriteU64Le(w.RootRec, 64, SipAbi.ReadU64(entAddr + 0x08UL))
         i = 0
         while i < 32 {
-            _rootRec[72 + i] = SipAbi.ReadU8(entAddr + 0x10UL + uint64(i))
+            w.RootRec[72 + i] = SipAbi.ReadU8(entAddr + 0x10UL + uint64(i))
             i = i + 1
         }
-        Shake256AndCrypto.ShakeAbsorb(_rootRec, 0, 104)
+        Shake256AndCrypto.AbsorbState(w.Sponge, w.RootRec, 0, 104)
     }
 
     /// Reads an 8-byte-aligned Ed448 + ML-DSA-87 hybrid public key pair from mapped `signature.sig` into a contiguous 2,649-byte buffer.
@@ -1485,12 +1663,13 @@ public shared class BpkgArchiveAndManifest {
     }
 
     /// Parses a JSON string array of static capability names into a bitmask, rejecting any unknown capability name.
+    /// @param w Per-call staging buffers.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past closing bracket.
     /// @param outMask Receives OR-combined capability bitmask.
     /// @returns True when the array syntax and every capability string were valid.
-    private func ReadCapabilitiesArray(json[]uint8, len int32, ref pos int32, out outMask uint32) bool {
+    private func ReadCapabilitiesArray(w BpkgWork, json[]uint8, len int32, ref pos int32, out outMask uint32) bool {
         outMask = 0U
         if pos >= len || json[pos] != 91U {
             return false
@@ -1505,10 +1684,10 @@ public shared class BpkgArchiveAndManifest {
         while pos < len && count < 16 {
             SkipWs(json, len, ref pos)
             var sLen int32 = 0
-            if !ReadJsonString(json, len, ref pos, _pathB, 64, out sLen) {
+            if !ReadJsonString(json, len, ref pos, w.PathB, 64, out sLen) {
                 return false
             }
-            let flag = ParseCapabilityFlag(_pathB, 0, sLen)
+            let flag = ParseCapabilityFlag(w.PathB, 0, sLen)
             if flag == 0U {
                 return false
             }
@@ -1527,14 +1706,22 @@ public shared class BpkgArchiveAndManifest {
         return false
     }
 
-    /// Parses a JSON string array of up to 4 handled MIME media types into `FileFormatInspector` format codes.
+    /// Parses a JSON string array of up to 4 handled MIME media types into `FileFormatInspector` format codes, failing closed when more than 4 recognized entries appear.
+    /// @param w Per-call staging buffers.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past closing bracket.
     /// @param outFmts Destination 4-element format code array.
     /// @param outCount Receives number of recognized media types parsed.
-    /// @returns True when the array syntax was valid.
-    private func ReadMediaTypesArray(json[]uint8, len int32, ref pos int32, outFmts[]uint32, out outCount int32) bool {
+    /// @returns True when the array syntax was valid and at most 4 recognized media types were declared.
+    private func ReadMediaTypesArray(
+        w BpkgWork,
+        json[]uint8,
+        len int32,
+        ref pos int32,
+        outFmts[]uint32,
+        out outCount int32
+    ) bool {
         outCount = 0
         if pos >= len || json[pos] != 91U {
             return false
@@ -1548,11 +1735,14 @@ public shared class BpkgArchiveAndManifest {
         while pos < len {
             SkipWs(json, len, ref pos)
             var sLen int32 = 0
-            if !ReadJsonString(json, len, ref pos, _pathB, 64, out sLen) {
+            if !ReadJsonString(json, len, ref pos, w.PathB, 64, out sLen) {
                 return false
             }
-            let code = ParseMediaTypeCode(_pathB, 0, sLen)
-            if code != 0U && outCount < 4 {
+            let code = ParseMediaTypeCode(w.PathB, 0, sLen)
+            if code != 0U {
+                if outCount >= 4 {
+                    return false
+                }
                 outFmts[outCount] = code
                 outCount = outCount + 1
             }
@@ -1570,12 +1760,13 @@ public shared class BpkgArchiveAndManifest {
     }
 
     /// Parses a JSON string array of up to 4 required `<publisher>.<name>` package identifiers into <paramref name="parsed"/>.
+    /// @param w Per-call staging buffers.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past closing bracket.
     /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
     /// @returns True when the array syntax and every package ID were valid.
-    private func ReadRequiresArray(json[]uint8, len int32, ref pos int32, parsed BpkgParsedManifest) bool {
+    private func ReadRequiresArray(w BpkgWork, json[]uint8, len int32, ref pos int32, parsed BpkgParsedManifest) bool {
         parsed.RequiresCount = 0
         if pos >= len || json[pos] != 91U {
             return false
@@ -1589,18 +1780,18 @@ public shared class BpkgArchiveAndManifest {
         while pos < len && parsed.RequiresCount < BpkgProtocol.MaxPackageRequires {
             SkipWs(json, len, ref pos)
             var sLen int32 = 0
-            if !ReadJsonString(json, len, ref pos, _pathB, 48, out sLen) {
+            if !ReadJsonString(json, len, ref pos, w.PathB, 48, out sLen) {
                 return false
             }
             var dummyPubLen int32 = 0
-            if !ValidateAndSplitPackageId(_pathB, sLen, _pathA, out dummyPubLen) {
+            if !ValidateAndSplitPackageId(w.PathB, sLen, w.PathA, out dummyPubLen) {
                 return false
             }
             let idx = parsed.RequiresCount
             let baseOff = idx * 48
             var k int32 = 0
             while k < sLen {
-                parsed.RequiresIds[baseOff + k] = _pathB[k]
+                parsed.RequiresIds[baseOff + k] = w.PathB[k]
                 k = k + 1
             }
             parsed.RequiresLens[idx] = sLen
@@ -1619,12 +1810,19 @@ public shared class BpkgArchiveAndManifest {
     }
 
     /// Parses a JSON array of up to 4 isolated component objects inside a multi-component bundle manifest.
+    /// @param w Per-call staging buffers.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past closing bracket.
     /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
     /// @returns True when every component object was valid.
-    private func ReadComponentsArray(json[]uint8, len int32, ref pos int32, parsed BpkgParsedManifest) bool {
+    private func ReadComponentsArray(
+        w BpkgWork,
+        json[]uint8,
+        len int32,
+        ref pos int32,
+        parsed BpkgParsedManifest
+    ) bool {
         parsed.ComponentCount = 0
         if pos >= len || json[pos] != 91U {
             return false
@@ -1638,7 +1836,7 @@ public shared class BpkgArchiveAndManifest {
         while pos < len && parsed.ComponentCount < BpkgProtocol.MaxBundleComponents {
             SkipWs(json, len, ref pos)
             let idx = parsed.ComponentCount
-            if !ReadSingleComponentObject(json, len, ref pos, parsed, idx) {
+            if !ReadSingleComponentObject(w, json, len, ref pos, parsed, idx) {
                 return false
             }
             parsed.ComponentCount = idx + 1
@@ -1656,6 +1854,7 @@ public shared class BpkgArchiveAndManifest {
     }
 
     /// Parses one JSON object describing a single isolated component inside `components[]`.
+    /// @param w Per-call staging buffers.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past closing brace.
@@ -1663,6 +1862,7 @@ public shared class BpkgArchiveAndManifest {
     /// @param idx Zero-based component index (0..3).
     /// @returns True when the component object was well-formed.
     private func ReadSingleComponentObject(
+        w BpkgWork,
         json[]uint8,
         len int32,
         ref pos int32,
@@ -1685,7 +1885,7 @@ public shared class BpkgArchiveAndManifest {
                 break
             }
             var keyLen int32 = 0
-            if !ReadJsonString(json, len, ref pos, _tokBuf, 64, out keyLen) {
+            if !ReadJsonString(json, len, ref pos, w.TokBuf, 64, out keyLen) {
                 return false
             }
             SkipWs(json, len, ref pos)
@@ -1695,36 +1895,36 @@ public shared class BpkgArchiveAndManifest {
             pos = pos + 1
             SkipWs(json, len, ref pos)
 
-            if SliceEqualsLiteral(_tokBuf, 0, keyLen, "kind") {
+            if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "kind") {
                 if (seenCompKeys & 0x01U) != 0U {
                     return false
                 }
                 seenCompKeys = seenCompKeys | 0x01U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) {
                     return false
                 }
-                if SliceEqualsLiteral(_pathA, 0, vLen, "service") {
+                if SliceEqualsLiteral(w.PathA, 0, vLen, "service") {
                     parsed.CompKinds[idx] = BpkgProtocol.KindService
-                } else if SliceEqualsLiteral(_pathA, 0, vLen, "app") {
+                } else if SliceEqualsLiteral(w.PathA, 0, vLen, "app") {
                     parsed.CompKinds[idx] = BpkgProtocol.KindApp
-                } else if SliceEqualsLiteral(_pathA, 0, vLen, "fs") {
+                } else if SliceEqualsLiteral(w.PathA, 0, vLen, "fs") {
                     parsed.CompKinds[idx] = BpkgProtocol.KindFsDriver
                 } else {
                     return false
                 }
                 seenKind = true
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "service_tag") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "service_tag") {
                 if (seenCompKeys & 0x02U) != 0U {
                     return false
                 }
                 seenCompKeys = seenCompKeys | 0x02U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) || vLen > 8 {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) || vLen > 8 {
                     return false
                 }
-                parsed.CompServiceTags[idx] = PackTag8(_pathA, vLen)
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "auto_start") {
+                parsed.CompServiceTags[idx] = PackTag8(w.PathA, vLen)
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "auto_start") {
                 if (seenCompKeys & 0x04U) != 0U {
                     return false
                 }
@@ -1738,45 +1938,45 @@ public shared class BpkgArchiveAndManifest {
                 } else {
                     0U
                 }
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_x64") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "entry_x64") {
                 if (seenCompKeys & 0x08U) != 0U {
                     return false
                 }
                 seenCompKeys = seenCompKeys | 0x08U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) {
                     return false
                 }
                 let baseOff = idx * 64
                 var k int32 = 0
                 while k < vLen {
-                    parsed.CompEntryX64[baseOff + k] = _pathA[k]
+                    parsed.CompEntryX64[baseOff + k] = w.PathA[k]
                     k = k + 1
                 }
                 parsed.CompEntryX64Lens[idx] = vLen
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_arm64") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "entry_arm64") {
                 if (seenCompKeys & 0x10U) != 0U {
                     return false
                 }
                 seenCompKeys = seenCompKeys | 0x10U
                 var vLen int32 = 0
-                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                if !ReadJsonString(json, len, ref pos, w.PathA, 64, out vLen) {
                     return false
                 }
                 let baseOff = idx * 64
                 var k int32 = 0
                 while k < vLen {
-                    parsed.CompEntryArm64[baseOff + k] = _pathA[k]
+                    parsed.CompEntryArm64[baseOff + k] = w.PathA[k]
                     k = k + 1
                 }
                 parsed.CompEntryArm64Lens[idx] = vLen
-            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "capabilities") {
+            } else if SliceEqualsLiteral(w.TokBuf, 0, keyLen, "capabilities") {
                 if (seenCompKeys & 0x20U) != 0U {
                     return false
                 }
                 seenCompKeys = seenCompKeys | 0x20U
                 var mask uint32 = 0U
-                if !ReadCapabilitiesArray(json, len, ref pos, out mask) {
+                if !ReadCapabilitiesArray(w, json, len, ref pos, out mask) {
                     return false
                 }
                 parsed.CompCaps[idx] = mask
@@ -1809,18 +2009,40 @@ public shared class BpkgArchiveAndManifest {
         return true
     }
 
-    /// Skips one unknown scalar JSON value (string, boolean, number, or null) during forward-compatible manifest parsing.
+    /// Streams past an arbitrary-length plain JSON string without buffering into a fixed-size array.
+    /// @param json JSON byte buffer.
+    /// @param len Total length of <paramref name="json"/>.
+    /// @param pos Cursor offset updated past closing quote.
+    /// @returns True when a properly terminated string without raw control characters or escapes was skipped.
+    private func SkipJsonString(json[]uint8, len int32, ref pos int32) bool {
+        if pos >= len || json[pos] != 34U {
+            return false
+        }
+        pos = pos + 1
+        while pos < len {
+            let ch = json[pos]
+            pos = pos + 1
+            if ch == 34U {
+                return true
+            }
+            if ch < 32U || ch == 92U {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Skips one unknown scalar JSON value (arbitrary-length string, boolean, number, or null) during forward-compatible manifest parsing.
     /// @param json JSON byte buffer.
     /// @param len Total length of <paramref name="json"/>.
     /// @param pos Cursor offset updated past scalar.
-    /// @returns True when a bounded scalar was skipped.
+    /// @returns True when a scalar was skipped cleanly.
     private func SkipJsonScalar(json[]uint8, len int32, ref pos int32) bool {
         if pos >= len {
             return false
         }
         if json[pos] == 34U {
-            var tmpLen int32 = 0
-            return ReadJsonString(json, len, ref pos, _pathB, 64, out tmpLen)
+            return SkipJsonString(json, len, ref pos)
         }
         while pos < len {
             let c = json[pos]

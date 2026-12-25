@@ -119,13 +119,15 @@ public shared class HidReportDescriptorParser {
             return false
         }
 
-        let stkPage = [4]uint32{}
-        let stkSize = [4]uint32{}
-        let stkCount = [4]uint32{}
+        var stkCap int32 = 16
+        var stkPage = [16]uint32{}
+        var stkSize = [16]uint32{}
+        var stkCount = [16]uint32{}
+        var stkReportId = [16]uint32{}
         var stkDepth int32 = 0
 
-        let bitPos = [16]uint32{}
-        let bitInit = [16]uint32{}
+        let bitPos = [256]uint32{}
+        let bitInit = [256]uint32{}
         let usages = [8]uint32{}
 
         var usagePage uint32 = 0U
@@ -185,18 +187,42 @@ public shared class HidReportDescriptorParser {
             } else if tagType == 0x84U {
                 curReportId = uVal & 0xFFU
             } else if tagType == 0xA4U {
-                if stkDepth < 4 {
-                    stkPage[stkDepth] = usagePage
-                    stkSize[stkDepth] = reportSize
-                    stkCount[stkDepth] = reportCount
-                    stkDepth = stkDepth + 1
+                if stkDepth >= stkCap {
+                    let newCap = stkCap * 2
+                    let nextPage = [newCap]uint32{}
+                    let nextSize = [newCap]uint32{}
+                    let nextCount = [newCap]uint32{}
+                    let nextReportId = [newCap]uint32{}
+                    var si int32 = 0
+                    while si < stkDepth {
+                        nextPage[si] = stkPage[si]
+                        nextSize[si] = stkSize[si]
+                        nextCount[si] = stkCount[si]
+                        nextReportId[si] = stkReportId[si]
+                        si = si + 1
+                    }
+                    SipHeap.Release(stkPage)
+                    SipHeap.Release(stkSize)
+                    SipHeap.Release(stkCount)
+                    SipHeap.Release(stkReportId)
+                    stkPage = nextPage
+                    stkSize = nextSize
+                    stkCount = nextCount
+                    stkReportId = nextReportId
+                    stkCap = newCap
                 }
+                stkPage[stkDepth] = usagePage
+                stkSize[stkDepth] = reportSize
+                stkCount[stkDepth] = reportCount
+                stkReportId[stkDepth] = curReportId
+                stkDepth = stkDepth + 1
             } else if tagType == 0xB4U {
                 if stkDepth > 0 {
                     stkDepth = stkDepth - 1
                     usagePage = stkPage[stkDepth]
                     reportSize = stkSize[stkDepth]
                     reportCount = stkCount[stkDepth]
+                    curReportId = stkReportId[stkDepth]
                 }
             } else if tagType == 0x08U {
                 if usageCount < 8 {
@@ -242,14 +268,17 @@ public shared class HidReportDescriptorParser {
             } else if tagType == 0x80U {
                 if reportSize > 64U || reportCount > 256U {
                     outFmt.Reset()
+                    SipHeap.Release(stkPage)
+                    SipHeap.Release(stkSize)
+                    SipHeap.Release(stkCount)
+                    SipHeap.Release(stkReportId)
+                    SipHeap.Release(bitPos)
+                    SipHeap.Release(bitInit)
+                    SipHeap.Release(usages)
                     return false
                 }
                 let totalBits = reportSize * reportCount
-                let idSlot int32 = if curReportId < 16U {
-                    int32(curReportId)
-                } else {
-                    15
-                }
+                let idSlot = int32(curReportId & 0xFFU)
                 if bitInit[idSlot] == 0U {
                     bitInit[idSlot] = 1U
                     bitPos[idSlot] = if curReportId != 0U {
@@ -261,6 +290,13 @@ public shared class HidReportDescriptorParser {
                 let startBit = bitPos[idSlot]
                 if startBit > 8192U || totalBits > (8192U - startBit) {
                     outFmt.Reset()
+                    SipHeap.Release(stkPage)
+                    SipHeap.Release(stkSize)
+                    SipHeap.Release(stkCount)
+                    SipHeap.Release(stkReportId)
+                    SipHeap.Release(bitPos)
+                    SipHeap.Release(bitInit)
+                    SipHeap.Release(usages)
                     return false
                 }
                 let isConst = (uVal & 1U) != 0U
@@ -369,6 +405,13 @@ public shared class HidReportDescriptorParser {
             }
         }
 
+        SipHeap.Release(stkPage)
+        SipHeap.Release(stkSize)
+        SipHeap.Release(stkCount)
+        SipHeap.Release(stkReportId)
+        SipHeap.Release(bitPos)
+        SipHeap.Release(bitInit)
+        SipHeap.Release(usages)
         if outFmt.Kind == 1U && (outFmt.ArrayCount > 0U || outFmt.BitmapBitCount > 0U) {
             return true
         }

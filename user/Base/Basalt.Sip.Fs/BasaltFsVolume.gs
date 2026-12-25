@@ -304,6 +304,7 @@ public class BasaltFsVolume {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
+            CleanupInitHandles()
             return false
         }
         if SipAbi.VmoCreate(4096UL, out _pathScratchVmo) != 0L || SipAbi.VmoMap(
@@ -315,9 +316,11 @@ public class BasaltFsVolume {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
+            CleanupInitHandles()
             return false
         }
         if !ConnectBlockService() {
+            CleanupInitHandles()
             return false
         }
         let mode = if allowFormat && !_readOnly {
@@ -325,7 +328,28 @@ public class BasaltFsVolume {
         } else {
             FormatModeNever
         }
-        return MountOrFormatInternal(mode, false)
+        if !MountOrFormatInternal(mode, false) {
+            CleanupInitHandles()
+            return false
+        }
+        return true
+    }
+
+    /// Unmaps and revokes DMA, path-scratch, and block session handles allocated during mount initialization.
+    private func CleanupInitHandles() void {
+        if _blkEp != 0UL {
+            DisconnectBlockSession()
+        }
+        if _pathScratchVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _pathScratchVmo, PathScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_pathScratchVmo, 1UL)
+            _pathScratchVmo = 0UL
+        }
+        if _dmaVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaStagingBase, 0UL, DmaStagingBytes)
+            let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
+            _dmaVmo = 0UL
+        }
     }
 
     /// Returns true when this volume was mounted read-only.
@@ -1866,7 +1890,8 @@ public class BasaltFsVolume {
             let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
-        _dirs.ListLegacy64(dirRoot, dirInodeId, _inodes, ClientScratchBase, out outCount)
+        var truncated = false
+        _dirs.ListLegacy64Checked(dirRoot, dirInodeId, _inodes, ClientScratchBase, out outCount, out truncated)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, ClientScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
@@ -2047,7 +2072,7 @@ public class BasaltFsVolume {
 
     /// Flushes any pending writes, closes cached VMOs, disconnects the block driver, and releases internal resources cleanly.
     public func Shutdown() void {
-        if !_readOnly {
+        if !_readOnly && _dmaVmo != 0UL {
             let _ = SyncVolume()
         }
         InvalidateAllCaches()

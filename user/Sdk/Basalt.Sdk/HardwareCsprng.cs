@@ -23,6 +23,9 @@ namespace Basalt.Sip.Common
         /// <summary>Number of generation calls between automatic CPU hardware entropy reseeds.</summary>
         private const uint ReseedInterval = 64U;
 
+        /// <summary>CAS spinlock word serializing concurrent CSPRNG state access and fast-key erasure.</summary>
+        private static uint _lock;
+
         /// <summary>Active 256-bit ChaCha20 CSPRNG key erased and replaced on every output generation.</summary>
         private static readonly uint[] _key = new uint[8];
 
@@ -82,11 +85,31 @@ namespace Basalt.Sip.Common
             SipAbi.MemoryFence();
         }
 
+        /// <summary>Acquires the CSPRNG CAS spinlock.</summary>
+        private static unsafe void AcquireLock()
+        {
+            fixed (uint* lk = &_lock)
+            {
+                while (SipAbi.AtomicCmpXchgU32((ulong)lk, 0U, 1U) != 0U)
+                {
+                    SipAbi.SpinPause();
+                }
+            }
+        }
+
+        /// <summary>Releases the CSPRNG CAS spinlock with full memory ordering.</summary>
+        private static void ReleaseLock()
+        {
+            SipAbi.MemoryFence();
+            _lock = 0U;
+        }
+
         /// <summary>Initializes the fast-key-erasure ChaCha20 CSPRNG from a validated 128-byte BasaltBootPlatformExt block.</summary>
         /// <param name="extVaddr">Mapped readable virtual address of BasaltBootPlatformExt.</param>
         /// <returns>True when a valid BasaltBootPlatformExt block with non-zero hardware entropy flags and seed words was consumed.</returns>
         public static bool SeedFromPlatformExt(ulong extVaddr)
         {
+            AcquireLock();
             for (int i = 0; i < 8; i++)
             {
                 _key[i] = 0U;
@@ -100,6 +123,7 @@ namespace Basalt.Sip.Common
                 SipAbi.ReadU32(extVaddr + 0x08UL) != (uint)PlatformExtBytes)
             {
                 CpuFeatureFlags = 0UL;
+                ReleaseLock();
                 return false;
             }
 
@@ -107,6 +131,7 @@ namespace Basalt.Sip.Common
             uint flags = SipAbi.ReadU32(extVaddr + 0x0CUL) & (SourceUefiRng | SourceCpuRng | SourceCpuRdSeed);
             if (flags == 0U)
             {
+                ReleaseLock();
                 return false;
             }
 
@@ -123,18 +148,28 @@ namespace Basalt.Sip.Common
                 {
                     _key[i] = 0U;
                 }
+                ReleaseLock();
                 return false;
             }
 
             EntropyFlags = flags;
             MixSeedWord(0, SipAbi.ReadTsc());
             IsSeeded = true;
-            Reseed();
+            ReseedLocked();
+            ReleaseLock();
             return true;
         }
 
         /// <summary>Mixes fresh CPU hardware random words (when supported) and cycle counter jitter into the active key and immediately ratchets state.</summary>
         public static void Reseed()
+        {
+            AcquireLock();
+            ReseedLocked();
+            ReleaseLock();
+        }
+
+        /// <summary>Performs a hardware entropy reseed while the caller holds <see cref="_lock"/>.</summary>
+        private static void ReseedLocked()
         {
             if (EntropyFlags == 0U)
             {
@@ -158,13 +193,14 @@ namespace Basalt.Sip.Common
         /// <param name="word">64-bit auxiliary entropy word.</param>
         public static void MixAuxEntropy(ulong domainTag, ulong word)
         {
-            if (!IsSeeded || EntropyFlags == 0U)
+            AcquireLock();
+            if (IsSeeded && EntropyFlags != 0U)
             {
-                return;
+                MixSeedWord(0, word);
+                MixSeedWord(1, domainTag);
+                AdvanceStateFastErase(domainTag ^ 0x4155584D49583031UL);
             }
-            MixSeedWord(0, word);
-            MixSeedWord(1, domainTag);
-            AdvanceStateFastErase(domainTag ^ 0x4155584D49583031UL);
+            ReleaseLock();
         }
 
         /// <summary>Generates 32 cryptographically strong random bytes when seeded from hardware entropy.</summary>
@@ -177,8 +213,10 @@ namespace Basalt.Sip.Common
             {
                 return false;
             }
+            AcquireLock();
             if (!IsSeeded || EntropyFlags == 0U)
             {
+                ReleaseLock();
                 for (int i = 0; i < 32; i++)
                 {
                     out32[i] = 0;
@@ -187,7 +225,7 @@ namespace Basalt.Sip.Common
             }
             if (_reseedCountdown == 0U)
             {
-                Reseed();
+                ReseedLocked();
             }
             _reseedCountdown--;
             RunBlockAndErase(domainTag);
@@ -200,6 +238,7 @@ namespace Basalt.Sip.Common
                 out32[(i * 4) + 3] = (byte)((w >> 24) & 0xFFU);
             }
             ClearWorkingState();
+            ReleaseLock();
             return true;
         }
 
@@ -211,43 +250,55 @@ namespace Basalt.Sip.Common
             _ = TryFillBytes32(domainTag, out32);
         }
 
-        /// <summary>Generates up to 32 cryptographically strong random bytes into <paramref name="destination"/> when seeded from hardware entropy.</summary>
+        /// <summary>Generates cryptographically strong random bytes filling the entire <paramref name="destination"/> span when seeded from hardware entropy.</summary>
         /// <param name="domainTag">64-bit caller domain separation tag.</param>
-        /// <param name="destination">Destination byte span (up to 32 bytes filled per call).</param>
-        /// <returns>True when random bytes were written, or false when hardware entropy is unavailable.</returns>
+        /// <param name="destination">Destination byte span of any length.</param>
+        /// <returns>True when the full span was filled with random bytes, or false when hardware entropy is unavailable.</returns>
         public static bool TryFillBytes(ulong domainTag, Span<byte> destination)
         {
             if (destination.Length <= 0)
             {
-                return IsSeeded && EntropyFlags != 0U;
+                AcquireLock();
+                bool ok = IsSeeded && EntropyFlags != 0U;
+                ReleaseLock();
+                return ok;
             }
-            int limit = destination.Length < 32 ? destination.Length : 32;
+            AcquireLock();
             if (!IsSeeded || EntropyFlags == 0U)
             {
-                for (int i = 0; i < limit; i++)
+                ReleaseLock();
+                for (int i = 0; i < destination.Length; i++)
                 {
                     destination[i] = 0;
                 }
                 return false;
             }
-            if (_reseedCountdown == 0U)
+            int offset = 0;
+            while (offset < destination.Length)
             {
-                Reseed();
+                if (_reseedCountdown == 0U)
+                {
+                    ReseedLocked();
+                }
+                _reseedCountdown--;
+                RunBlockAndErase(domainTag);
+                int remaining = destination.Length - offset;
+                int chunk = remaining < 32 ? remaining : 32;
+                for (int i = 0; i < chunk; i++)
+                {
+                    uint w = _work[8 + (i >> 2)];
+                    destination[offset + i] = (byte)((w >> ((i & 3) * 8)) & 0xFFU);
+                }
+                ClearWorkingState();
+                offset += chunk;
             }
-            _reseedCountdown--;
-            RunBlockAndErase(domainTag);
-            for (int i = 0; i < limit; i++)
-            {
-                uint w = _work[8 + (i >> 2)];
-                destination[i] = (byte)((w >> ((i & 3) * 8)) & 0xFFU);
-            }
-            ClearWorkingState();
+            ReleaseLock();
             return true;
         }
 
-        /// <summary>Generates up to 32 cryptographically strong random bytes directly into <paramref name="destination"/>, or zeroes it when unseeded.</summary>
+        /// <summary>Generates cryptographically strong random bytes filling the entire <paramref name="destination"/> span, or zeroes it when unseeded.</summary>
         /// <param name="domainTag">64-bit caller domain separation tag.</param>
-        /// <param name="destination">Destination byte span (up to 32 bytes filled per call).</param>
+        /// <param name="destination">Destination byte span of any length.</param>
         public static void FillBytes(ulong domainTag, Span<byte> destination)
         {
             _ = TryFillBytes(domainTag, destination);
@@ -259,20 +310,23 @@ namespace Basalt.Sip.Common
         /// <returns>True when a random word was generated, or false when hardware entropy is unavailable.</returns>
         public static bool TryNextU64(ulong domainTag, out ulong value)
         {
+            AcquireLock();
             if (!IsSeeded || EntropyFlags == 0U)
             {
+                ReleaseLock();
                 value = 0UL;
                 return false;
             }
             if (_reseedCountdown == 0U)
             {
-                Reseed();
+                ReseedLocked();
             }
             _reseedCountdown--;
             RunBlockAndErase(domainTag);
             ulong lo = _work[8];
             ulong hi = _work[9];
             ClearWorkingState();
+            ReleaseLock();
             value = lo | (hi << 32);
             return true;
         }

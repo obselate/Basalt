@@ -4319,101 +4319,247 @@ public shared class PackageServiceHost {
         }
     }
 
-    /// Recursively deletes all files and subdirectories inside <paramref name="dirInode"/> up to <paramref name="maxDepth"/>.
+    /// Iteratively deletes all files and subdirectories inside <paramref name="dirInode"/> using a dynamically growing worklist, paginated UTF-8 directory listing, and full 255-byte filenames.
     /// @param dirInode Target BasaltFS directory inode.
-    /// @param maxDepth Remaining recursion depth guard.
+    /// @param maxDepth Unused legacy depth parameter retained for caller compatibility.
     private func ClearDirectoryRecursive(dirInode uint32, maxDepth int32) void {
-        if dirInode <= 1U || maxDepth <= 0 {
+        let _ = maxDepth
+        if dirInode <= 1U {
             return
         }
         let listBytes uint64 = 16384UL
         var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
-            if outVmo != 0UL {
-                let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            }
-            return
-        }
-        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, outGrant) {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            return
-        }
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let st = SipServiceProtocol.CallSessionBlocking(
-            _fsClientEp,
-            SupFsClientRingBase,
-            SipServiceProtocol.FsOpListDirUtf8,
-            0U,
-            NextFsReqId(),
-            uint64(dirInode),
-            0UL,
-            listBytes,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
-            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L {
             return
         }
 
-        let childInos = [32]uint32{}
-        let childKinds = [32]uint32{}
-        let childNames = [2048]uint8{}
-        let childLens = [32]int32{}
-        var count int32 = 0
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) == 0L {
-            var off uint64 = 0UL
-            var i uint64 = 0UL
-            while i < r0 && off < listBytes && count < 32 {
-                let rec = PkgScratchSmallBase + off
-                let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
-                if recLen < 32UL || (off + recLen) > listBytes {
+        var stackCap int32 = 32
+        var stackIno = [32]uint32{}
+        var stackParent = [32]uint32{}
+        var stackExpanded = [32]uint8{}
+        var stackNameOff = [32]int32{}
+        var stackNameLen = [32]int32{}
+        var stackTop int32 = 1
+        stackIno[0] = dirInode
+        stackParent[0] = 0U
+        stackExpanded[0] = 0U
+        stackNameOff[0] = 0
+        stackNameLen[0] = 0
+
+        var dirPoolCap int32 = 2048
+        var dirPool = [2048]uint8{}
+        var dirPoolPos int32 = 0
+
+        while stackTop > 0 {
+            let fIdx = stackTop - 1
+            let curDir = stackIno[fIdx]
+            if stackExpanded[fIdx] != 0U {
+                stackTop = stackTop - 1
+                let par = stackParent[fIdx]
+                if par != 0U {
+                    let _ = FsRmdirSlice(par, dirPool, stackNameOff[fIdx], stackNameLen[fIdx])
+                }
+                continue
+            }
+            stackExpanded[fIdx] = 1U
+
+            var fileCap int32 = 64
+            var fileNameOff = [64]int32{}
+            var fileNameLen = [64]int32{}
+            var fileCount int32 = 0
+            var filePoolCap int32 = 4096
+            var filePool = [4096]uint8{}
+            var filePoolPos int32 = 0
+
+            var cursor uint64 = 0UL
+            var done = false
+            while !done {
+                outGrant = 0UL
+                if SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
                     break
                 }
-                let nLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
-                if nLen > 0 && nLen <= 64 {
-                    childInos[count] = SipAbi.ReadU32(rec + 0x00UL)
-                    childKinds[count] = SipAbi.ReadU32(rec + 0x04UL)
-                    childLens[count] = nLen
-                    var b int32 = 0
-                    while b < nLen {
-                        childNames[(count * 64) + b] = SipAbi.ReadU8(rec + 0x20UL + uint64(b))
-                        b = b + 1
-                    }
-                    count = count + 1
+                if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, outGrant) {
+                    let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                    break
                 }
-                off = off + recLen
-                i = i + 1UL
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = SipServiceProtocol.CallSessionBlocking(
+                    _fsClientEp,
+                    SupFsClientRingBase,
+                    SipServiceProtocol.FsOpListDirUtf8,
+                    0U,
+                    NextFsReqId(),
+                    uint64(curDir),
+                    cursor,
+                    listBytes,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+                    break
+                }
+                var mapped uint64 = 0UL
+                if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) != 0L {
+                    break
+                }
+                var off uint64 = 0UL
+                var i uint64 = 0UL
+                while i < r0 && off < listBytes {
+                    let rec = PkgScratchSmallBase + off
+                    let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+                    if recLen < 32UL || (off + recLen) > listBytes {
+                        break
+                    }
+                    let nLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
+                    if nLen >= 1 && nLen <= 255 && (off + 32UL + uint64(nLen)) <= listBytes {
+                        let cIno = SipAbi.ReadU32(rec + 0x00UL)
+                        let cKind = SipAbi.ReadU32(rec + 0x04UL)
+                        if cKind == 1U {
+                            if stackTop >= stackCap {
+                                let nextCap = stackCap * 2
+                                let nIno = [nextCap]uint32{}
+                                let nPar = [nextCap]uint32{}
+                                let nExp = [nextCap]uint8{}
+                                let nOff = [nextCap]int32{}
+                                let nLenArr = [nextCap]int32{}
+                                var k int32 = 0
+                                while k < stackTop {
+                                    nIno[k] = stackIno[k]
+                                    nPar[k] = stackParent[k]
+                                    nExp[k] = stackExpanded[k]
+                                    nOff[k] = stackNameOff[k]
+                                    nLenArr[k] = stackNameLen[k]
+                                    k = k + 1
+                                }
+                                let oIno = stackIno
+                                let oPar = stackParent
+                                let oExp = stackExpanded
+                                let oOff = stackNameOff
+                                let oLen = stackNameLen
+                                stackIno = nIno
+                                stackParent = nPar
+                                stackExpanded = nExp
+                                stackNameOff = nOff
+                                stackNameLen = nLenArr
+                                stackCap = nextCap
+                                SipHeap.Release(oIno)
+                                SipHeap.Release(oPar)
+                                SipHeap.Release(oExp)
+                                SipHeap.Release(oOff)
+                                SipHeap.Release(oLen)
+                            }
+                            if (dirPoolPos + nLen) > dirPoolCap {
+                                var nextPoolCap = dirPoolCap * 2
+                                while (dirPoolPos + nLen) > nextPoolCap {
+                                    nextPoolCap = nextPoolCap * 2
+                                }
+                                let nPool = [nextPoolCap]uint8{}
+                                var k int32 = 0
+                                while k < dirPoolPos {
+                                    nPool[k] = dirPool[k]
+                                    k = k + 1
+                                }
+                                let oPool = dirPool
+                                dirPool = nPool
+                                dirPoolCap = nextPoolCap
+                                SipHeap.Release(oPool)
+                            }
+                            var b int32 = 0
+                            while b < nLen {
+                                dirPool[dirPoolPos + b] = SipAbi.ReadU8(rec + 0x20UL + uint64(b))
+                                b = b + 1
+                            }
+                            stackIno[stackTop] = cIno
+                            stackParent[stackTop] = curDir
+                            stackExpanded[stackTop] = 0U
+                            stackNameOff[stackTop] = dirPoolPos
+                            stackNameLen[stackTop] = nLen
+                            dirPoolPos = dirPoolPos + nLen
+                            stackTop = stackTop + 1
+                        } else {
+                            if fileCount >= fileCap {
+                                let nextCap = fileCap * 2
+                                let nOff = [nextCap]int32{}
+                                let nLenArr = [nextCap]int32{}
+                                var k int32 = 0
+                                while k < fileCount {
+                                    nOff[k] = fileNameOff[k]
+                                    nLenArr[k] = fileNameLen[k]
+                                    k = k + 1
+                                }
+                                let oOff = fileNameOff
+                                let oLen = fileNameLen
+                                fileNameOff = nOff
+                                fileNameLen = nLenArr
+                                fileCap = nextCap
+                                SipHeap.Release(oOff)
+                                SipHeap.Release(oLen)
+                            }
+                            if (filePoolPos + nLen) > filePoolCap {
+                                var nextPoolCap = filePoolCap * 2
+                                while (filePoolPos + nLen) > nextPoolCap {
+                                    nextPoolCap = nextPoolCap * 2
+                                }
+                                let nPool = [nextPoolCap]uint8{}
+                                var k int32 = 0
+                                while k < filePoolPos {
+                                    nPool[k] = filePool[k]
+                                    k = k + 1
+                                }
+                                let oPool = filePool
+                                filePool = nPool
+                                filePoolCap = nextPoolCap
+                                SipHeap.Release(oPool)
+                            }
+                            var b int32 = 0
+                            while b < nLen {
+                                filePool[filePoolPos + b] = SipAbi.ReadU8(rec + 0x20UL + uint64(b))
+                                b = b + 1
+                            }
+                            fileNameOff[fileCount] = filePoolPos
+                            fileNameLen[fileCount] = nLen
+                            filePoolPos = filePoolPos + nLen
+                            fileCount = fileCount + 1
+                        }
+                    }
+                    off = off + recLen
+                    i = i + 1UL
+                }
+                let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes)
+                if r1 == 0UL || r1 <= cursor {
+                    done = true
+                } else {
+                    cursor = r1
+                }
             }
-            let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes)
-        }
-        let _ = SipAbi.CapRevoke(outVmo, 1UL)
 
-        var c int32 = 0
-        while c < count {
-            if childKinds[c] == 1U {
-                ClearDirectoryRecursive(childInos[c], maxDepth - 1)
-                let _ = FsRmdirSlice(dirInode, childNames, c * 64, childLens[c])
-            } else {
-                let _ = FsUnlinkSlice(dirInode, childNames, c * 64, childLens[c])
+            var f int32 = 0
+            while f < fileCount {
+                let _ = FsUnlinkSlice(curDir, filePool, fileNameOff[f], fileNameLen[f])
+                f = f + 1
             }
-            c = c + 1
+            SipHeap.Release(fileNameOff)
+            SipHeap.Release(fileNameLen)
+            SipHeap.Release(filePool)
         }
-        SipHeap.Release(childInos)
-        SipHeap.Release(childKinds)
-        SipHeap.Release(childNames)
-        SipHeap.Release(childLens)
+
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        SipHeap.Release(stackIno)
+        SipHeap.Release(stackParent)
+        SipHeap.Release(stackExpanded)
+        SipHeap.Release(stackNameOff)
+        SipHeap.Release(stackNameLen)
+        SipHeap.Release(dirPool)
     }
 
     /// Ensures `/apps/<id>`, `/apps/<id>/config`, `/apps/<id>/data`, and `/apps/<id>/cache` exist and returns `/apps/<id>`'s inode.

@@ -65,6 +65,9 @@ public class FsWriteStreamTable {
         out outStreamId uint64
     ) bool {
         outStreamId = 0UL
+        if nameLen < 1U || nameLen > 255U || nameVaddr == 0UL {
+            return false
+        }
         var s int32 = 0
         while s < MaxStreams {
             if Active[s] == 0U {

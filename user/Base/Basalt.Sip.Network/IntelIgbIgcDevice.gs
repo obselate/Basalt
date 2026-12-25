@@ -94,25 +94,33 @@ public shared class IntelIgbIgcDevice {
         }
 
         var barVirt uint64 = 0UL
-        var dmaMapped uint64 = 0UL
+        var dmaMapped = false
+        var dmaBound = false
+        var dmaVirt uint64 = 0UL
         if SipAbi.MmioMapBar(_devCap, 0UL, Bar0VirtBase, out barVirt) != 0L {
             LastInitError = 0xDEAD7302UL
             return false
         }
         if SipAbi.VmoCreate(DmaVmoBytes, out _dmaVmo) != 0L {
             LastInitError = 0xDEAD7303UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
-        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaMapped) != 0L {
+        if SipAbi.VmoMap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes, SipAbi.ProtReadWrite, out dmaVirt) != 0L {
             LastInitError = 0xDEAD7304UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaMapped = true
         if SipAbi.IommuBindVmo(_devCap, _dmaVmo, DmaIovaBase, SipAbi.DmaReadWrite) != 0L {
             LastInitError = 0xDEAD7305UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
+        dmaBound = true
         if SipAbi.IrqBindEvent(_devCap, 0UL, out RxIrqHandle) != 0L {
             LastInitError = 0xDEAD7306UL
+            CleanupInitResources(dmaMapped, dmaBound)
             return false
         }
 
@@ -367,6 +375,28 @@ public shared class IntelIgbIgcDevice {
                 SipAbi.MemoryFence()
             }
         }
+    }
+
+    /// Releases DMA VMO, mapping, IOMMU binding, and IRQ event on a failed Initialize call without revoking the caller's DeviceCap.
+    /// @param dmaMapped True when DmaVirtBase was mapped.
+    /// @param dmaBound True when DmaIovaBase was bound in the IOMMU.
+    private func CleanupInitResources(dmaMapped bool, dmaBound bool) void {
+        if RxIrqHandle != 0UL {
+            let _ = SipAbi.CapRevoke(RxIrqHandle, 0UL)
+            RxIrqHandle = 0UL
+        }
+        if _dmaVmo != 0UL {
+            if dmaBound && _devCap != 0UL {
+                let _ = SipAbi.IommuUnbindVmo(_devCap, _dmaVmo, DmaIovaBase)
+            }
+            if dmaMapped {
+                let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes)
+            }
+            let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
+            _dmaVmo = 0UL
+        }
+        _msixActive = false
+        _devCap = 0UL
     }
 
     /// Disables RXQ0/TXQ0 and releases the IRQ handle, IOMMU DMA binding, and DeviceCap lease.
