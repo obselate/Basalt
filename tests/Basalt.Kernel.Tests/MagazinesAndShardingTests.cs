@@ -21,6 +21,8 @@ namespace Basalt.Kernel.Tests
             TestRemoteDrainDefeatsIdleCoreHoardingOom(resetKernelWorld);
             TestCanonicalPairOrderAndSubtreeRevokeBarrier(resetKernelWorld);
             TestSixteenThreadRevokeTransferAndMagazineFuzzer(resetKernelWorld);
+            TestCrossCpuDoubleFreeRejected(resetKernelWorld);
+            TestSparse64TbCompactRegions(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -429,6 +431,60 @@ namespace Basalt.Kernel.Tests
                 $"16-thread fuzzer final audit failed (delta={finalAudit.FrameAccountingDelta}, h={finalAudit.HandleIntegrityViolations})");
             Assert(PhysicalAllocator.FreeFrameCount == baseline,
                 $"16-thread fuzzer frame conservation mismatch: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies F16 atomic AllocatedBitmap rejects a cross-CPU double free without corrupting frame accounting or audit state.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestCrossCpuDoubleFreeRejected(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            ulong frame = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(frame != 0UL, "Frame alloc failed");
+
+            Thread cpuA = new Thread(() => PhysicalAllocator.FreeFrame4K(frame));
+            cpuA.Start();
+            Assert(cpuA.Join(5000), "CPU A free timed out");
+
+            Thread cpuB = new Thread(() => PhysicalAllocator.FreeFrame4K(frame));
+            cpuB.Start();
+            Assert(cpuB.Join(5000), "CPU B duplicate free timed out");
+
+            Assert(PhysicalAllocator.FreeFrameCount == baseline,
+                $"Cross-CPU double free corrupted FreeFrameCount: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL && audit.HandleIntegrityViolations == 0UL,
+                $"Audit failed after cross-CPU double free: delta={audit.FrameAccountingDelta} h={audit.HandleIntegrityViolations}");
+        }
+
+        /// <summary>Verifies F20 compact sorted RAM regions map 64 MB plus a sparse 4 KB page at 64 TB using only 264 bitmap words.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestSparse64TbCompactRegions(Action resetKernelWorld)
+        {
+            KernelPlatform.ResetArena();
+            ulong totalFrames = 16384UL + 1UL;
+            int wordCount = PhysicalAllocator.ComputeCompactBitmapWordCount(totalFrames);
+            Assert(wordCount == 264, $"Expected 264 compact words for 16385 frames, got {wordCount}");
+
+            ulong highPhys = 0x3FFF_FFFF_F000UL;
+            ulong freePhys = 0x0040_0000UL;
+            ulong seenPhys = freePhys + 4096UL;
+            ulong qPhys = seenPhys + 4096UL;
+            ulong allocPhys = qPhys + 4096UL;
+            ulong regionsPhys = allocPhys + 4096UL;
+
+            PhysRamRegion* regions = (PhysRamRegion*)KernelPlatform.PhysToVirt(regionsPhys);
+            regions[0] = new PhysRamRegion { BaseFrame = 0x200UL, FrameCount = 16384UL, BitmapBaseBit = 0UL };
+            regions[1] = new PhysRamRegion { BaseFrame = highPhys >> 12, FrameCount = 1UL, BitmapBaseBit = 16384UL };
+
+            PhysicalAllocator.BindDynamicBitmaps(freePhys, seenPhys, qPhys, allocPhys, wordCount, 0x4000_0000_0000UL);
+            PhysicalAllocator.BindRamRegions(regionsPhys, 2u);
+
+            Assert(PhysicalAllocator.TryPhysToCompactBit(0x0020_0000UL, out ulong loBit) && loBit == 0UL, "Low region bit mapping failed");
+            Assert(PhysicalAllocator.TryPhysToCompactBit(highPhys, out ulong hiBit) && hiBit == 16384UL, "Sparse 64 TB bit mapping failed");
+            Assert(PhysicalAllocator.CompactBitToPhys(hiBit) == highPhys, "Sparse 64 TB reverse mapping failed");
+            Assert(!PhysicalAllocator.TryPhysToCompactBit(0x1000_0000_0000UL, out _), "Unmapped sparse gap address must be rejected");
+            resetKernelWorld();
         }
     }
 }

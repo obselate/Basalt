@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Reflection.Metadata;
@@ -8,6 +9,9 @@ namespace Basalt.Verify
     /// <summary>Decodes ECMA-335 method and property signatures into Roslyn XML documentation ID type strings.</summary>
     internal sealed class XmlDocSignatureProvider : ISignatureTypeProvider<string, object?>
     {
+        /// <summary>Tracks active metadata handles during signature decoding to reject cyclic references.</summary>
+        private readonly HashSet<EntityHandle> _visitedHandles = new HashSet<EntityHandle>();
+
         /// <summary>Initializes a new instance of <see cref="XmlDocSignatureProvider"/>.</summary>
         internal XmlDocSignatureProvider() { }
 
@@ -54,15 +58,26 @@ namespace Basalt.Verify
         /// <returns>Full dotted type name.</returns>
         public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
         {
-            TypeReference tr = reader.GetTypeReference(handle);
-            string name = reader.GetString(tr.Name);
-            string ns = reader.GetString(tr.Namespace);
-            if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            if (!_visitedHandles.Add(handle))
             {
-                string parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
-                return parent + "." + name;
+                throw new BadImageFormatException("Cyclic TypeReference resolution scope detected");
             }
-            return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+            try
+            {
+                TypeReference tr = reader.GetTypeReference(handle);
+                string name = reader.GetString(tr.Name);
+                string ns = reader.GetString(tr.Namespace);
+                if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+                {
+                    string parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
+                    return parent + "." + name;
+                }
+                return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+            }
+            finally
+            {
+                _visitedHandles.Remove(handle);
+            }
         }
 
         /// <summary>Resolves a type specification handle.</summary>
@@ -73,7 +88,18 @@ namespace Basalt.Verify
         /// <returns>Decoded type string.</returns>
         public string GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind)
         {
-            return reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+            if (!_visitedHandles.Add(handle))
+            {
+                throw new BadImageFormatException("Cyclic TypeSpecification metadata detected");
+            }
+            try
+            {
+                return reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+            }
+            finally
+            {
+                _visitedHandles.Remove(handle);
+            }
         }
 
         /// <summary>Formats a single-dimensional zero-based array type.</summary>

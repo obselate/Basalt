@@ -102,7 +102,7 @@ namespace Basalt.ImageBuilder
             mbr[off + 6] = 0xFF;
             mbr[off + 7] = 0xFF;
             BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 8, 4), 1u);
-            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 12, 4), (uint)(totalSectors - 1UL));
+            BinaryPrimitives.WriteUInt32LittleEndian(mbr.AsSpan(off + 12, 4), (uint)Math.Min(totalSectors - 1UL, uint.MaxValue));
             mbr[510] = 0x55;
             mbr[511] = 0xAA;
             return mbr;

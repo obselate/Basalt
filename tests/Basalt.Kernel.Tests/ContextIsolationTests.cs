@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Basalt.ImageBuilder;
 using Basalt.Kernel.Arch;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
@@ -7,6 +10,7 @@ using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
+using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Tests
 {
@@ -23,6 +27,9 @@ namespace Basalt.Kernel.Tests
             TestBootOptionsKptiParsing();
             TestDirectHandoffPolicyAndChannelCapture(resetKernelWorld);
             TestRangeShootdownNoOpReprotectAndLocalTagPreserve(resetKernelWorld);
+            TestAcpiSdtRsdpLengthValidation(resetKernelWorld);
+            TestSlotStateReservedFlagsRejected();
+            TestBootSetRejectsLinesAfterSignature();
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -345,6 +352,230 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(task);
             AuditReport audit = KernelAudit.VerifyAll();
             Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "Range shootdown test must conserve every frame");
+        }
+
+        /// <summary>Builds a minimal checksummed ACPI v2 RSDP and XSDT pair and verifies bounded rsdpLen validation.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestAcpiSdtRsdpLengthValidation(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            const ulong rsdpPhys = 0x0010_0000UL;
+            const ulong xsdtPhys = 0x0010_2000UL;
+            byte* rsdp = (byte*)KernelPlatform.PhysToVirt(rsdpPhys);
+            byte* xsdt = (byte*)KernelPlatform.PhysToVirt(xsdtPhys);
+
+            *(uint*)(xsdt + 0) = AcpiSdt.XsdtSignature;
+            *(uint*)(xsdt + 4) = 36u;
+            xsdt[9] = ComputeAcpiChecksumByte(xsdt, 36u);
+
+            WriteValidRsdpV2(rsdp, xsdtPhys, 36u);
+            Assert(AcpiSdt.TryResolveRootSdt(rsdpPhys, out _, out uint entryCount, out bool is64) && is64 && entryCount == 0u,
+                "Valid 36-byte ACPI v2 RSDP with valid checksums must resolve XSDT");
+
+            WriteValidRsdpV2(rsdp, xsdtPhys, 4096u);
+            Assert(!AcpiSdt.TryResolveRootSdt(rsdpPhys, out _, out _, out _),
+                "Oversized 4096-byte ACPI v2 RSDP must be rejected even with matching checksum");
+
+            WriteValidRsdpV2(rsdp, xsdtPhys, 35u);
+            Assert(!AcpiSdt.TryResolveRootSdt(rsdpPhys, out _, out _, out _),
+                "Truncated 35-byte ACPI v2 RSDP must be rejected");
+
+            WriteValidRsdpV2(rsdp, xsdtPhys, 36u);
+            rsdp[21] ^= 0xFF;
+            Assert(!AcpiSdt.TryResolveRootSdt(rsdpPhys, out _, out _, out _),
+                "ACPI v2 RSDP with corrupted extended checksum must be rejected");
+        }
+
+        /// <summary>Populates a synthetic ACPI v2 RSDP buffer with valid v1 and extended checksum bytes.</summary>
+        /// <param name="rsdp">Destination writable RSDP buffer.</param>
+        /// <param name="xsdtPhys">Physical address of the synthetic XSDT.</param>
+        /// <param name="rsdpLen">Length field encoded in the RSDP.</param>
+        private static void WriteValidRsdpV2(byte* rsdp, ulong xsdtPhys, uint rsdpLen)
+        {
+            uint clearLen = rsdpLen > 36u ? rsdpLen : 36u;
+            for (uint i = 0; i < clearLen; i++)
+            {
+                rsdp[i] = 0;
+            }
+            *(ulong*)(rsdp + 0) = AcpiSdt.RsdpSignature;
+            rsdp[15] = 2;
+            *(uint*)(rsdp + 20) = rsdpLen;
+            *(ulong*)(rsdp + 24) = xsdtPhys;
+            rsdp[8] = ComputeAcpiChecksumByte(rsdp, 20u);
+            rsdp[32] = ComputeAcpiChecksumByte(rsdp, rsdpLen);
+        }
+
+        /// <summary>Computes the byte value that makes the sum of <paramref name="len"/> bytes equal 0 modulo 256.</summary>
+        /// <param name="ptr">Buffer start pointer.</param>
+        /// <param name="len">Total byte count.</param>
+        /// <returns>Checksum byte value.</returns>
+        private static byte ComputeAcpiChecksumByte(byte* ptr, uint len)
+        {
+            byte sum = 0;
+            for (uint i = 0; i < len; i++)
+            {
+                sum = (byte)(sum + ptr[i]);
+            }
+            return (byte)(0 - sum);
+        }
+
+        /// <summary>Verifies version 1 BASALT.SLOT parsing accepts zero ReservedFlags and rejects non-zero ReservedFlags even with a valid CRC-32.</summary>
+        private static void TestSlotStateReservedFlagsRejected()
+        {
+            byte* buf = stackalloc byte[BasaltSlotState.SlotRecordBytes];
+            BasaltSlotRecord validRec = default;
+            validRec.Magic = BasaltSlotState.ExpectedMagic;
+            validRec.Version = BasaltSlotState.ExpectedVersion;
+            validRec.State = BootSlotLifecycleState.Confirmed;
+            validRec.ReservedFlags = 0u;
+            BasaltSlotState.Serialize(in validRec, buf);
+            Assert(BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out _),
+                "Valid version 1 BASALT.SLOT record with ReservedFlags=0 must parse");
+
+            BasaltSlotRecord badRec = validRec;
+            badRec.ReservedFlags = 0xDEAD_BEEFu;
+            BasaltSlotState.Serialize(in badRec, buf);
+            Assert(!BasaltSlotState.TryParse(buf, BasaltSlotState.SlotRecordBytes, out _),
+                "Version 1 BASALT.SLOT record with non-zero ReservedFlags must be rejected");
+        }
+
+        /// <summary>Verifies signed BOOT.CFG verification rejects trailing non-empty lines and hash lines placed after # sig_rsa2048=.</summary>
+        private static void TestBootSetRejectsLinesAfterSignature()
+        {
+            byte[] kernel = MakeSyntheticPe32Plus(0x8664, 0x01);
+            byte[][] sips = new byte[BootSetAuthenticator.RequiredBaseSipCount][];
+            for (int i = 0; i < sips.Length; i++)
+            {
+                sips[i] = MakeSyntheticPe32Plus(0x8664, (byte)(0x10 + i));
+            }
+            ulong[] tags = new ulong[]
+            {
+                0x0000_0000_4943_4841UL,
+                0x0045_4C4F_534E_4F43UL,
+                0x0000_0000_0000_5346UL,
+                0x0000_0000_0054_454EUL,
+                0x0000_0000_454D_564EUL,
+                0x5349_5652_4550_5553UL,
+                0x0000_0000_4943_4858UL
+            };
+
+            string validCfg = BootSetManifestBuilder.BuildSignedBootCfg(
+                isArm64: false,
+                "root=SUPERVISOR profile=default auto_halt=0",
+                "1.0.0",
+                kernel,
+                sips);
+            Assert(InvokeBootSetAuth(Encoding.ASCII.GetBytes(validCfg), 0x8664u, kernel, tags, sips) == BootSetAuthResult.Ok,
+                "Valid signed BOOT.CFG must pass VerifyBootSet");
+
+            string trailingCfg = validCfg + "# kernel_sha256=" + new string('a', 64) + "\n";
+            Assert(InvokeBootSetAuth(Encoding.ASCII.GetBytes(trailingCfg), 0x8664u, kernel, tags, sips) == BootSetAuthResult.InvalidManifest,
+                "BOOT.CFG with # kernel_sha256= after # sig_rsa2048= must return InvalidManifest");
+
+            string[] lines = validCfg.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            StringBuilder moved = new StringBuilder();
+            string sigLine = string.Empty;
+            string kernelLine = string.Empty;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].StartsWith("# sig_rsa2048=", StringComparison.Ordinal))
+                {
+                    sigLine = lines[i];
+                }
+                else if (lines[i].StartsWith("# kernel_sha256=", StringComparison.Ordinal))
+                {
+                    kernelLine = lines[i];
+                }
+            }
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].StartsWith("# sig_rsa2048=", StringComparison.Ordinal) ||
+                    lines[i].StartsWith("# kernel_sha256=", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                moved.Append(lines[i]).Append('\n');
+            }
+            moved.Append(sigLine).Append('\n').Append(kernelLine).Append('\n');
+            Assert(InvokeBootSetAuth(Encoding.ASCII.GetBytes(moved.ToString()), 0x8664u, kernel, tags, sips) == BootSetAuthResult.InvalidManifest,
+                "BOOT.CFG with # sig_rsa2048= placed before # kernel_sha256= must return InvalidManifest");
+        }
+
+        /// <summary>Creates a minimal 256-byte PE32+ image header suitable for BootSetAuthenticator unit tests.</summary>
+        /// <param name="machine">PE32+ COFF machine value.</param>
+        /// <param name="seedByte">Distinct payload byte.</param>
+        /// <returns>Synthetic PE32+ image bytes.</returns>
+        private static byte[] MakeSyntheticPe32Plus(ushort machine, byte seedByte)
+        {
+            byte[] img = new byte[256];
+            img[0] = (byte)'M';
+            img[1] = (byte)'Z';
+            img[0x3C] = 0x40;
+            img[0x40] = (byte)'P';
+            img[0x41] = (byte)'E';
+            img[0x44] = (byte)(machine & 0xFFu);
+            img[0x45] = (byte)((machine >> 8) & 0xFFu);
+            img[0x58] = 0x0B;
+            img[0x59] = 0x02;
+            img[0x80] = seedByte;
+            return img;
+        }
+
+        /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>
+        /// <param name="cfgBytes">ASCII BOOT.CFG bytes.</param>
+        /// <param name="expectedMachine">Expected PE32+ machine code.</param>
+        /// <param name="kernelBytes">Kernel image bytes.</param>
+        /// <param name="tags">Canonical staged SIP tags.</param>
+        /// <param name="sips">Canonical staged SIP byte arrays.</param>
+        /// <returns>Authentication result code.</returns>
+        private static BootSetAuthResult InvokeBootSetAuth(
+            byte[] cfgBytes,
+            uint expectedMachine,
+            byte[] kernelBytes,
+            ulong[] tags,
+            byte[][] sips)
+        {
+            BootConfig parsed = BootOptions.CreateDefault();
+            fixed (byte* cfgPtr = cfgBytes)
+            fixed (byte* kernPtr = kernelBytes)
+            fixed (ulong* tagPtr = tags)
+            {
+                BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref parsed);
+                byte** dataPtrs = stackalloc byte*[sips.Length];
+                nuint* lens = stackalloc nuint[sips.Length];
+                GCHandle[] pins = new GCHandle[sips.Length];
+                try
+                {
+                    for (int i = 0; i < sips.Length; i++)
+                    {
+                        pins[i] = GCHandle.Alloc(sips[i], GCHandleType.Pinned);
+                        dataPtrs[i] = (byte*)pins[i].AddrOfPinnedObject();
+                        lens[i] = (nuint)sips[i].Length;
+                    }
+                    return BootSetAuthenticator.VerifyBootSet(
+                        cfgPtr,
+                        cfgBytes.Length,
+                        in parsed,
+                        loadOptionsOverrideForbidden: false,
+                        expectedMachine,
+                        kernPtr,
+                        (nuint)kernelBytes.Length,
+                        (uint)sips.Length,
+                        tagPtr,
+                        dataPtrs,
+                        lens);
+                }
+                finally
+                {
+                    for (int i = 0; i < pins.Length; i++)
+                    {
+                        if (pins[i].IsAllocated)
+                        {
+                            pins[i].Free();
+                        }
+                    }
+                }
+            }
         }
     }
 }

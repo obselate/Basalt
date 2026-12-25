@@ -166,6 +166,11 @@ namespace Basalt.Verify
                 _workerThread.Join(1000);
             }
             _cts.Dispose();
+            foreach (TcpSessionState sess in _tcpSessions.Values)
+            {
+                sess.Dispose();
+            }
+            _tcpSessions.Clear();
             if (_enableHidQmp)
             {
                 try
@@ -851,11 +856,16 @@ namespace Basalt.Verify
                     dialState.ServerSeq += 1u;
                     return;
                 }
+                if ((flags & 0x04) != 0)
+                {
+                    RemoveAndDisposeSession(key);
+                    return;
+                }
                 if ((flags & 0x01) != 0)
                 {
                     dialState.ClientExpectedSeq += 1u;
                     SendSessionTcpSegment(dialState, dialState.ServerSeq, dialState.ClientExpectedSeq, 0x10, Array.Empty<byte>());
-                    _tcpSessions.Remove(key);
+                    RemoveAndDisposeSession(key);
                 }
                 return;
             }
@@ -883,6 +893,7 @@ namespace Basalt.Verify
                 sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450 or 8451 or 8452 or 8453 or 8454
                     ? new Tls13TestServer(dstPort, () => sess.PendingHttpsCompletion = true)
                     : null;
+                RemoveAndDisposeSession(key);
                 _tcpSessions[key] = sess;
                 SendSessionTcpSegment(sess, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>());
                 return;
@@ -890,6 +901,12 @@ namespace Basalt.Verify
 
             if (!_tcpSessions.TryGetValue(key, out TcpSessionState? state))
             {
+                return;
+            }
+
+            if ((flags & 0x04) != 0)
+            {
+                RemoveAndDisposeSession(key);
                 return;
             }
 
@@ -993,6 +1010,12 @@ namespace Basalt.Verify
 
                 if (dstPort == 9103)
                 {
+                    if ((state.TxStreamData?.Length ?? 0) + 5 + payload.Length > MaxEchoTxStreamBytes)
+                    {
+                        SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x04, Array.Empty<byte>());
+                        RemoveAndDisposeSession(key);
+                        return;
+                    }
                     byte[] echoResp = new byte[5 + payload.Length];
                     Encoding.ASCII.GetBytes("ECHO:").CopyTo(echoResp, 0);
                     payload.CopyTo(echoResp.AsSpan(5));
@@ -1002,14 +1025,20 @@ namespace Basalt.Verify
 
                 if (dstPort == 53)
                 {
-                    state.DnsTcpRx.Write(payload);
-                    byte[] buf = state.DnsTcpRx.ToArray();
-                    if (buf.Length >= 2)
+                    if (state.DnsTcpRx.Length + payload.Length > MaxDnsTcpBytes)
                     {
-                        int reqLen = (buf[0] << 8) | buf[1];
-                        if (buf.Length >= 2 + reqLen)
+                        SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x04, Array.Empty<byte>());
+                        RemoveAndDisposeSession(key);
+                        return;
+                    }
+                    state.DnsTcpRx.Write(payload);
+                    if (state.DnsTcpRx.TryGetBuffer(out ArraySegment<byte> dnsSeg) && dnsSeg.Count >= 2)
+                    {
+                        int reqLen = (dnsSeg.Array![dnsSeg.Offset] << 8) | dnsSeg.Array[dnsSeg.Offset + 1];
+                        if (dnsSeg.Count >= 2 + reqLen)
                         {
-                            byte[] dnsAns = BuildDnsReply(buf.AsSpan(2, reqLen), isTcp: true);
+                            byte[] dnsAns = BuildDnsReply(dnsSeg.AsSpan(2, reqLen), isTcp: true);
+                            state.DnsTcpRx.SetLength(0);
                             byte[] framed = new byte[2 + dnsAns.Length];
                             framed[0] = (byte)(dnsAns.Length >> 8);
                             framed[1] = (byte)(dnsAns.Length & 0xFF);
@@ -1050,7 +1079,23 @@ namespace Basalt.Verify
                 }
                 state.ClientExpectedSeq += 1u;
                 SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>());
-                _tcpSessions.Remove(key);
+                RemoveAndDisposeSession(key);
+            }
+        }
+
+        /// <summary>Maximum buffered TCP DNS message bytes per RFC 1035 (2-byte length prefix plus 65,535-byte payload).</summary>
+        private const int MaxDnsTcpBytes = 65537;
+
+        /// <summary>Maximum retained outbound TCP echo stream bytes per session (16 KB).</summary>
+        private const int MaxEchoTxStreamBytes = 16384;
+
+        /// <summary>Removes and disposes the TCP session state associated with <paramref name="key"/> if present.</summary>
+        /// <param name="key">Session lookup key.</param>
+        private void RemoveAndDisposeSession(uint key)
+        {
+            if (_tcpSessions.Remove(key, out TcpSessionState? removed))
+            {
+                removed.Dispose();
             }
         }
 
@@ -1122,6 +1167,16 @@ namespace Basalt.Verify
                 state.DupAckCount = 0;
                 state.RetransmitCount = 0;
                 return;
+            }
+            if (ackedSpan > 0 && ackedSpan >= data.Length / 2 && data.Length >= 65536)
+            {
+                int remain = data.Length - ackedSpan;
+                byte[] trimmed = new byte[remain];
+                Buffer.BlockCopy(data, ackedSpan, trimmed, 0, remain);
+                state.TxStreamData = trimmed;
+                state.TxStreamStartSeq = state.ServerAckedSeq;
+                state.TxStreamSentOff = Math.Clamp(state.TxStreamSentOff - ackedSpan, 0, remain);
+                data = trimmed;
             }
             while (state.TxStreamSentOff < data.Length || (state.TxStreamFin && !state.TxStreamFinSent))
             {
@@ -1557,7 +1612,7 @@ namespace Basalt.Verify
         }
 
         /// <summary>Tracks per-connection TCP sequence numbers, loss-injection state, and optional TLS 1.3 session state.</summary>
-        private sealed class TcpSessionState
+        private sealed class TcpSessionState : IDisposable
         {
             /// <summary>Initializes an empty per-connection TCP and optional TLS session state.</summary>
             internal TcpSessionState()
@@ -1641,6 +1696,15 @@ namespace Basalt.Verify
 
             /// <summary>Active TLS 1.3 server session for ports 443 and 8443..8446, or null for plaintext ports.</summary>
             internal Tls13TestServer? TlsServer;
+
+            /// <summary>Releases managed buffers owned by this TCP session.</summary>
+            public void Dispose()
+            {
+                DnsTcpRx.Dispose();
+                TlsServer?.Dispose();
+                TlsServer = null;
+                TxStreamData = null;
+            }
         }
     }
 }

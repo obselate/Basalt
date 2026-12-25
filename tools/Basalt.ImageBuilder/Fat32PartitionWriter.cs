@@ -168,32 +168,35 @@ namespace Basalt.ImageBuilder
 
             var rootEntries = new List<byte>();
             AppendVolumeLabelEntry(rootEntries, "BASALT ESP ");
-            AppendDirectoryEntry(rootEntries, "EFI", AttrDirectory, efiCluster, 0u, new HashSet<string>(StringComparer.Ordinal));
+            AppendDirectoryEntry(rootEntries, "EFI", AttrDirectory, efiCluster, 0u, new HashSet<string>(StringComparer.Ordinal), new Dictionary<string, int>(StringComparer.Ordinal));
 
             var efiEntries = new List<byte>();
             AppendDotEntries(efiEntries, efiCluster, 0u);
             var efiShortNames = new HashSet<string>(StringComparer.Ordinal);
-            AppendDirectoryEntry(efiEntries, "BOOT", AttrDirectory, bootCluster, 0u, efiShortNames);
-            AppendDirectoryEntry(efiEntries, "BASALT", AttrDirectory, basaltCluster, 0u, efiShortNames);
+            var efiAliasCounters = new Dictionary<string, int>(StringComparer.Ordinal);
+            AppendDirectoryEntry(efiEntries, "BOOT", AttrDirectory, bootCluster, 0u, efiShortNames, efiAliasCounters);
+            AppendDirectoryEntry(efiEntries, "BASALT", AttrDirectory, basaltCluster, 0u, efiShortNames, efiAliasCounters);
 
             var bootEntries = new List<byte>();
             AppendDotEntries(bootEntries, bootCluster, efiCluster);
             var bootShortNames = new HashSet<string>(StringComparer.Ordinal);
+            var bootAliasCounters = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 0; i < bootFiles.Count; i++)
             {
                 byte[] content = File.ReadAllBytes(bootFiles[i].SourcePath);
                 uint firstCl = AllocateClusterChain(content);
-                AppendDirectoryEntry(bootEntries, bootFiles[i].FileName, AttrArchive, firstCl, (uint)content.Length, bootShortNames);
+                AppendDirectoryEntry(bootEntries, bootFiles[i].FileName, AttrArchive, firstCl, (uint)content.Length, bootShortNames, bootAliasCounters);
             }
 
             var basaltEntries = new List<byte>();
             AppendDotEntries(basaltEntries, basaltCluster, efiCluster);
             var basaltShortNames = new HashSet<string>(StringComparer.Ordinal);
+            var basaltAliasCounters = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 0; i < basaltFiles.Count; i++)
             {
                 byte[] content = File.ReadAllBytes(basaltFiles[i].SourcePath);
                 uint firstCl = AllocateClusterChain(content);
-                AppendDirectoryEntry(basaltEntries, basaltFiles[i].FileName, AttrArchive, firstCl, (uint)content.Length, basaltShortNames);
+                AppendDirectoryEntry(basaltEntries, basaltFiles[i].FileName, AttrArchive, firstCl, (uint)content.Length, basaltShortNames, basaltAliasCounters);
             }
 
             WriteDirectoryClusters(rootCluster, rootEntries.ToArray(), fat, clusterPayloads, ref nextCluster, clusterCount, bytesPerCluster);
@@ -324,18 +327,24 @@ namespace Basalt.ImageBuilder
         /// <param name="firstCluster">Starting cluster number.</param>
         /// <param name="fileSize">File size in bytes, or 0 for directories.</param>
         /// <param name="usedShortNames">Set of already allocated 11-byte short names in this directory.</param>
+        /// <param name="aliasCounters">Per-prefix cache of the next numeric alias suffix to probe.</param>
         private static void AppendDirectoryEntry(
             List<byte> dir,
             string name,
             byte attributes,
             uint firstCluster,
             uint fileSize,
-            HashSet<string> usedShortNames)
+            HashSet<string> usedShortNames,
+            Dictionary<string, int> aliasCounters)
         {
+            if (name.Length > 255)
+            {
+                throw new ArgumentOutOfRangeException(nameof(name), "VFAT filename exceeds 255 characters");
+            }
             bool needsLfn = !TryFormatPureShortName(name, out byte[] shortName11);
             if (needsLfn)
             {
-                shortName11 = GenerateShortAlias(name, usedShortNames);
+                shortName11 = GenerateShortAlias(name, usedShortNames, aliasCounters);
                 byte checksum = ComputeShortNameChecksum(shortName11);
                 int lfnCount = (name.Length + 12) / 13;
                 for (int seq = lfnCount; seq >= 1; seq--)
@@ -402,8 +411,9 @@ namespace Basalt.ImageBuilder
         /// <summary>Generates a unique 11-byte numeric-tail 8.3 alias for a long filename.</summary>
         /// <param name="name">Original long filename.</param>
         /// <param name="usedShortNames">Set of allocated 11-byte short names in the same directory.</param>
+        /// <param name="aliasCounters">Per-prefix cache of the next numeric alias suffix to probe.</param>
         /// <returns>The unique 11-byte short name.</returns>
-        private static byte[] GenerateShortAlias(string name, HashSet<string> usedShortNames)
+        private static byte[] GenerateShortAlias(string name, HashSet<string> usedShortNames, Dictionary<string, int> aliasCounters)
         {
             int lastDot = name.LastIndexOf('.');
             string rawBase = lastDot > 0 ? name.Substring(0, lastDot) : name;
@@ -433,7 +443,11 @@ namespace Basalt.ImageBuilder
                 }
             }
 
-            for (int n = 1; n <= 999999; n++)
+            string stemPrefix = baseChars.ToString(0, Math.Min(6, baseChars.Length));
+            string counterKey = stemPrefix + "\0" + extChars.ToString();
+            int start = aliasCounters.TryGetValue(counterKey, out int cached) ? cached : 1;
+
+            for (int n = start; n <= 999999; n++)
             {
                 string suffix = "~" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 int prefixLen = Math.Min(8 - suffix.Length, baseChars.Length);
@@ -451,6 +465,7 @@ namespace Basalt.ImageBuilder
                 string key = Encoding.ASCII.GetString(candidate);
                 if (usedShortNames.Add(key))
                 {
+                    aliasCounters[counterKey] = n + 1;
                     return candidate;
                 }
             }

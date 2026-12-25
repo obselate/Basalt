@@ -5,6 +5,7 @@ using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
@@ -24,6 +25,10 @@ namespace Basalt.Kernel.Tests
             TestSuperpage2MDisabledFlagFallback(resetKernelWorld);
             TestDestroyedVmoHoldingPenAndSynchronousCapRevoke(resetKernelWorld);
             TestHoldingPenDrainTimeoutQuarantinesFrames(resetKernelWorld);
+            TestSlpt2MSplitOomPreservesSiblingPage(resetKernelWorld);
+            TestPermanentFrameChainPast8192AndAudit(resetKernelWorld);
+            TestRmrrBuildFailureRollsBackFrames(resetKernelWorld);
+            TestIommuBindingDynamicGrowthAndOverlap(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -309,6 +314,141 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(task);
             AuditReport afterDestroy = KernelAudit.VerifyAll();
             Assert(afterDestroy.Passed && afterDestroy.FrameAccountingDelta == 0UL, "Post-destroy quarantine audit failed");
+        }
+
+        /// <summary>Verifies F01 UnmapSlptRange preserves the 2 MB PDE and sibling DMA mappings when SplitSlpt2MTo4K fails under quota exhaustion.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestSlpt2MSplitOomPreservesSiblingPage(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true, supportsSuperpage2M: true);
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            uint devId = RegisterAndGrantSyntheticDevice(task, out ulong devHandle);
+            Assert(VmoStore.Create(task, PageTables.Page2M, 0UL, out ulong vmo2M) == KernelStatus.Ok, "2 MB VMO create failed");
+            ulong iova2M = 0x0000_0020_0000_0000UL;
+            Assert(IommuDomainStore.BindVmo(task, devHandle, vmo2M, iova2M, DmaRights.ReadWrite) == KernelStatus.Ok, "2 MB bind failed");
+
+            DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(devId);
+            Assert(IommuDomainStore.TryLookupSlptMapping(dev->SlptRootPhys, iova2M, out ulong origPhys, out bool is2M) && is2M, "Expected 2 MB superpage leaf");
+
+            uint tightQg = 0u;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskQuotaStore.TryBindChildGroupLocked(0u, requestNewGroup: true, maxFrames: 1UL, maxHandles: 0u, maxThreads: 0u, out tightQg), "Create tight quota group failed");
+                Assert(TaskQuotaStore.TryChargeFramesLocked(tightQg, 1UL), "Exhaust tight quota group failed");
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            bool cleared = IommuDomainStore.UnmapSlptRange(dev->SlptRootPhys, iova2M, 1u, &dev->SlptFrameCount, tightQg, out bool touched2M);
+            Assert(!cleared && !touched2M, "UnmapSlptRange must fail cleanly without clearing 2 MB PDE when split runs out of quota");
+            Assert(IommuDomainStore.TryLookupSlptMapping(dev->SlptRootPhys, iova2M + PageTables.Page4K, out ulong siblingPhys, out bool siblingIs2M) &&
+                siblingIs2M && siblingPhys == origPhys + PageTables.Page4K,
+                "Sibling DMA page must remain mapped when 2 MB split fails");
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                TaskQuotaStore.RefundFramesLocked(tightQg, 1UL);
+                TaskQuotaStore.ReleaseReferenceLocked(tightQg);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            TaskManager.DestroyHostTask(task);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, $"Post-F01 audit failed delta={audit.FrameAccountingDelta}");
+        }
+
+        /// <summary>Verifies F13 RegisterPermanentHardwareFrame chains 8,193 permanent frames cleanly with zero audit delta.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestPermanentFrameChainPast8192AndAudit(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            const int TargetFrames = 8193;
+            for (int i = 0; i < TargetFrames; i++)
+            {
+                ulong f = PhysicalAllocator.AllocZeroFrame4K();
+                Assert(f != 0UL, $"Frame allocation {i} failed");
+                Assert(IommuDomainStore.RegisterPermanentHardwareFrame(f), $"RegisterPermanentHardwareFrame failed at {i}");
+            }
+            Assert(IommuDomainStore.PermanentHwFrameCount == (uint)TargetFrames,
+                $"Expected {TargetFrames} registered permanent frames, got {IommuDomainStore.PermanentHwFrameCount}");
+            Assert(IommuDomainStore.GetPermanentHwFramePhys(8192u) != 0UL, "Frame index 8192 must be retrievable from chained page list");
+
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL,
+                $"KernelAudit failed with 8193 permanent frames: delta={audit.FrameAccountingDelta} h={audit.HandleIntegrityViolations}");
+            IommuDomainStore.ResetAllForTests();
+            AuditReport after = KernelAudit.VerifyAll();
+            Assert(after.Passed && after.FrameAccountingDelta == 0UL, "ResetAllForTests leaked chained permanent frames");
+        }
+
+        /// <summary>Verifies F19 TryBuildPermanentRmrrSlpt rolls back all newly allocated frames when a region fails validation or mapping.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestRmrrBuildFailureRollsBackFrames(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            AcpiIommu.Reset();
+            Assert(AcpiIommu.TryRegisterSyntheticRmrr(0, 0x0010, 0x0040_0000UL, 0x0040_0FFFUL), "Synthetic RMRR registration failed");
+            DmarRmrrRegion* reg = AcpiIommu.GetRmrrRegion(0u);
+            reg->BasePhys = 0x0050_0000UL;
+            reg->LimitPhys = 0x0040_0000UL;
+
+            DeviceDescriptor dev = default;
+            dev.Active = 1u;
+            dev.Segment = 0;
+            dev.Bdf = 0x0010;
+            dev.HasRmrr = 1;
+
+            uint permBefore = IommuDomainStore.PermanentHwFrameCount;
+            ulong allocBefore = IommuDomainStore.AllocatedFrameCount;
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+
+            Assert(!IommuDomainStore.TryBuildPermanentRmrrSlpt(&dev, IommuBackendKind.IntelVtd, 4, coherent: true, out ulong badRoot) && badRoot == 0UL,
+                "Invalid inverted RMRR range must fail TryBuildPermanentRmrrSlpt");
+            Assert(IommuDomainStore.PermanentHwFrameCount == permBefore &&
+                IommuDomainStore.AllocatedFrameCount == allocBefore &&
+                PhysicalAllocator.FreeFrameCount == freeBefore &&
+                dev.RmrrSlptRootPhys == 0UL,
+                "Failed TryBuildPermanentRmrrSlpt must leak zero frames");
+
+            reg->BasePhys = 0x0040_0000UL;
+            reg->LimitPhys = 0x0040_1FFFUL;
+            Assert(IommuDomainStore.TryBuildPermanentRmrrSlpt(&dev, IommuBackendKind.IntelVtd, 4, coherent: true, out ulong okRoot) && okRoot != 0UL,
+                "Valid 2-page RMRR range must build permanent SLPT");
+            IommuDomainStore.ResetAllForTests();
+            AcpiIommu.Reset();
+        }
+
+        /// <summary>Verifies F56 IommuDomainStore demand-paged binding blocks scale past 256 bindings and reject overlaps in O(log n).</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestIommuBindingDynamicGrowthAndOverlap(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true, supportsSuperpage2M: true);
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            _ = RegisterAndGrantSyntheticDevice(task, out ulong devHandle);
+
+            const int BindCount = 320;
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong sharedVmo) == KernelStatus.Ok, "Shared VMO create failed");
+            for (int i = 0; i < BindCount; i++)
+            {
+                ulong iova = 0x0000_0030_0000_0000UL + ((ulong)i * 0x2000UL);
+                Assert(IommuDomainStore.BindVmo(task, devHandle, sharedVmo, iova, DmaRights.ReadWrite) == KernelStatus.Ok, $"Bind {i} failed");
+            }
+            Assert(IommuDomainStore.BindVmo(task, devHandle, sharedVmo, 0x0000_0030_0000_0000UL + (150UL * 0x2000UL), DmaRights.ReadWrite) == KernelStatus.Busy,
+                "Overlapping IOVA must be rejected with Busy");
+
+            AuditReport mid = KernelAudit.VerifyAll();
+            Assert(mid.Passed && mid.FrameAccountingDelta == 0UL, $"Audit with 320 bindings failed delta={mid.FrameAccountingDelta} h={mid.HandleIntegrityViolations}");
+
+            for (int i = 0; i < BindCount; i++)
+            {
+                ulong iova = 0x0000_0030_0000_0000UL + ((ulong)i * 0x2000UL);
+                Assert(IommuDomainStore.BindVmo(task, devHandle, sharedVmo, iova, DmaRights.None) == KernelStatus.Ok, $"Unbind {i} failed");
+            }
+            TaskManager.DestroyHostTask(task);
+            AuditReport after = KernelAudit.VerifyAll();
+            Assert(after.Passed && after.FrameAccountingDelta == 0UL, $"Post-320-binding audit failed delta={after.FrameAccountingDelta}");
         }
     }
 }

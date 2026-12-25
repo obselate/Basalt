@@ -857,7 +857,14 @@ namespace Basalt.Sdk.Cli
                     }
                 }
             }
-            catch
+            catch (System.Xml.XmlException ex)
+            {
+                throw new InvalidOperationException($"Malformed MSBuild XML in {projPath}: {ex.Message}", ex);
+            }
+            catch (FileNotFoundException)
+            {
+            }
+            catch (DirectoryNotFoundException)
             {
             }
             return Path.GetFileNameWithoutExtension(projPath);

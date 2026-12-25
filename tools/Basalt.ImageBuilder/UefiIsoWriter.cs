@@ -55,12 +55,6 @@ namespace Basalt.ImageBuilder
         /// <summary>ISO-9660 /EFI/BASALT directory extent sector index.</summary>
         private const uint BasaltDirLba = 24u;
 
-        /// <summary>ISO-9660 /EFI/BOOT directory extent sector index.</summary>
-        private const uint BootDirLba = 25u;
-
-        /// <summary>First ISO sector used for ISO-9660 file payloads.</summary>
-        private const uint FirstFileDataLba = 26u;
-
         /// <summary>Alignment granularity in ISO sectors for the embedded FAT32 ESP (1 MB).</summary>
         private const uint EspAlignIsoSectors = 512u;
 
@@ -119,7 +113,10 @@ namespace Basalt.ImageBuilder
                 .OrderBy(f => f.FileName.ToUpperInvariant(), StringComparer.Ordinal)
                 .ToList();
 
-            uint cursorLba = FirstFileDataLba;
+            uint basaltDirSectors = ComputeFileDirectorySectors(sortedBasalt);
+            uint bootDirLba = BasaltDirLba + basaltDirSectors;
+            uint bootDirSectors = ComputeFileDirectorySectors(sortedBoot);
+            uint cursorLba = bootDirLba + bootDirSectors;
             List<IsoFileExtent> bootExtents = AllocateExtents(sortedBoot, ref cursorLba);
             List<IsoFileExtent> basaltExtents = AllocateExtents(sortedBasalt, ref cursorLba);
 
@@ -128,16 +125,16 @@ namespace Basalt.ImageBuilder
             ulong totalSectors512 = (ulong)totalIsoSectors * Sectors512PerIso;
             ulong espStartLba512 = (ulong)espStartIsoSector * Sectors512PerIso;
 
-            byte[] pathTableL = BuildPathTable(bigEndian: false);
-            byte[] pathTableM = BuildPathTable(bigEndian: true);
+            byte[] pathTableL = BuildPathTable(bigEndian: false, bootDirLba);
+            byte[] pathTableM = BuildPathTable(bigEndian: true, bootDirLba);
             byte[] pvd = BuildPrimaryVolumeDescriptor(volumeLabel, totalIsoSectors, (uint)pathTableL.Length);
             byte[] bootRecord = BuildElToritoBootRecord();
             byte[] terminator = BuildVolumeTerminator();
             byte[] bootCatalog = BuildElToritoBootCatalog(espStartIsoSector);
             byte[] rootDir = BuildRootDirectorySector(espStartIsoSector);
-            byte[] efiDir = BuildEfiDirectorySector();
-            byte[] basaltDir = BuildFileDirectorySector(BasaltDirLba, EfiDirLba, basaltExtents);
-            byte[] bootDir = BuildFileDirectorySector(BootDirLba, EfiDirLba, bootExtents);
+            byte[] efiDir = BuildEfiDirectorySector(basaltDirSectors * (uint)IsoSectorBytes, bootDirLba, bootDirSectors * (uint)IsoSectorBytes);
+            byte[] basaltDir = BuildFileDirectorySectors(BasaltDirLba, EfiDirLba, basaltExtents, basaltDirSectors);
+            byte[] bootDir = BuildFileDirectorySectors(bootDirLba, EfiDirLba, bootExtents, bootDirSectors);
 
             using var fs = new FileStream(isoPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             fs.SetLength((long)totalIsoSectors * IsoSectorBytes);
@@ -150,8 +147,8 @@ namespace Basalt.ImageBuilder
             WriteIsoSector(fs, PathTableMLba, pathTableM);
             WriteIsoSector(fs, RootDirLba, rootDir);
             WriteIsoSector(fs, EfiDirLba, efiDir);
-            WriteIsoSector(fs, BasaltDirLba, basaltDir);
-            WriteIsoSector(fs, BootDirLba, bootDir);
+            WriteIsoExtentBytes(fs, BasaltDirLba, basaltDir);
+            WriteIsoExtentBytes(fs, bootDirLba, bootDir);
 
             WriteFileExtents(fs, bootExtents);
             WriteFileExtents(fs, basaltExtents);
@@ -215,6 +212,20 @@ namespace Basalt.ImageBuilder
             if (payload.Length > IsoSectorBytes)
             {
                 throw new InvalidOperationException($"ISO sector payload exceeds {IsoSectorBytes} bytes");
+            }
+            fs.Seek((long)lba * IsoSectorBytes, SeekOrigin.Begin);
+            fs.Write(payload);
+        }
+
+        /// <summary>Writes a contiguous multi-sector ISO-9660 extent aligned to 2048-byte sector boundaries.</summary>
+        /// <param name="fs">Open writable ISO output stream.</param>
+        /// <param name="lba">Starting zero-based 2048-byte ISO sector index.</param>
+        /// <param name="payload">Contiguous extent bytes.</param>
+        private static void WriteIsoExtentBytes(FileStream fs, uint lba, byte[] payload)
+        {
+            if ((payload.Length % IsoSectorBytes) != 0)
+            {
+                throw new InvalidOperationException($"ISO extent payload must be a multiple of {IsoSectorBytes} bytes");
             }
             fs.Seek((long)lba * IsoSectorBytes, SeekOrigin.Begin);
             fs.Write(payload);
@@ -312,14 +323,15 @@ namespace Basalt.ImageBuilder
 
         /// <summary>Builds the ISO-9660 L-table or M-table covering root, `/EFI`, `/EFI/BASALT`, and `/EFI/BOOT`.</summary>
         /// <param name="bigEndian">True for the big-endian M-table, false for the little-endian L-table.</param>
+        /// <param name="bootDirLba">Starting ISO sector LBA of `/EFI/BOOT`.</param>
         /// <returns>Serialized ISO-9660 path table bytes.</returns>
-        private static byte[] BuildPathTable(bool bigEndian)
+        private static byte[] BuildPathTable(bool bigEndian, uint bootDirLba)
         {
             var buf = new List<byte>(64);
             AppendPathTableEntry(buf, [0x00], RootDirLba, 1, bigEndian);
             AppendPathTableEntry(buf, Encoding.ASCII.GetBytes("EFI"), EfiDirLba, 1, bigEndian);
             AppendPathTableEntry(buf, Encoding.ASCII.GetBytes("BASALT"), BasaltDirLba, 2, bigEndian);
-            AppendPathTableEntry(buf, Encoding.ASCII.GetBytes("BOOT"), BootDirLba, 2, bigEndian);
+            AppendPathTableEntry(buf, Encoding.ASCII.GetBytes("BOOT"), bootDirLba, 2, bigEndian);
             return buf.ToArray();
         }
 
@@ -336,6 +348,10 @@ namespace Basalt.ImageBuilder
             ushort parentIndex,
             bool bigEndian)
         {
+            if (name.Length > byte.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(name), "ISO-9660 path table identifier exceeds 255 bytes");
+            }
             dst.Add((byte)name.Length);
             dst.Add(0);
             byte[] lbaBytes = new byte[4];
@@ -377,35 +393,83 @@ namespace Basalt.ImageBuilder
         }
 
         /// <summary>Builds the ISO-9660 `/EFI` directory sector containing `.`, `..`, `BASALT`, and `BOOT`.</summary>
+        /// <param name="basaltDirBytes">Byte length of the `/EFI/BASALT` directory extent.</param>
+        /// <param name="bootDirLba">Starting ISO sector LBA of `/EFI/BOOT`.</param>
+        /// <param name="bootDirBytes">Byte length of the `/EFI/BOOT` directory extent.</param>
         /// <returns>The 2048-byte `/EFI` directory sector.</returns>
-        private static byte[] BuildEfiDirectorySector()
+        private static byte[] BuildEfiDirectorySector(uint basaltDirBytes, uint bootDirLba, uint bootDirBytes)
         {
             byte[] sec = new byte[IsoSectorBytes];
             int off = 0;
             off += CopyRecord(sec, off, BuildDirectoryRecord([0x00], EfiDirLba, IsoSectorBytes, isDirectory: true));
             off += CopyRecord(sec, off, BuildDirectoryRecord([0x01], RootDirLba, IsoSectorBytes, isDirectory: true));
-            off += CopyRecord(sec, off, BuildDirectoryRecord(Encoding.ASCII.GetBytes("BASALT"), BasaltDirLba, IsoSectorBytes, isDirectory: true));
-            _ = CopyRecord(sec, off, BuildDirectoryRecord(Encoding.ASCII.GetBytes("BOOT"), BootDirLba, IsoSectorBytes, isDirectory: true));
+            off += CopyRecord(sec, off, BuildDirectoryRecord(Encoding.ASCII.GetBytes("BASALT"), BasaltDirLba, basaltDirBytes, isDirectory: true));
+            _ = CopyRecord(sec, off, BuildDirectoryRecord(Encoding.ASCII.GetBytes("BOOT"), bootDirLba, bootDirBytes, isDirectory: true));
             return sec;
         }
 
-        /// <summary>Builds an ISO-9660 directory sector populated with file records.</summary>
+        /// <summary>Computes the number of contiguous 2048-byte sectors required to store a directory containing <paramref name="files"/> without splitting any record across sectors.</summary>
+        /// <param name="files">Files placed inside the directory.</param>
+        /// <returns>Required directory sector count (minimum 1).</returns>
+        private static uint ComputeFileDirectorySectors(List<Fat32PartitionWriter.StagedFile> files)
+        {
+            uint sectors = 1u;
+            int secOff = 34 + 34;
+            foreach (Fat32PartitionWriter.StagedFile file in files)
+            {
+                int nameLen = Encoding.ASCII.GetByteCount(file.FileName.ToUpperInvariant() + ";1");
+                if (nameLen > 221)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(files), "ISO-9660 directory identifier exceeds 221 bytes");
+                }
+                int pad = (nameLen & 1) == 0 ? 1 : 0;
+                int recLen = 33 + nameLen + pad;
+                if (secOff + recLen > IsoSectorBytes)
+                {
+                    sectors++;
+                    secOff = 0;
+                }
+                secOff += recLen;
+            }
+            return sectors;
+        }
+
+        /// <summary>Builds one or more contiguous ISO-9660 directory sectors populated with file records.</summary>
         /// <param name="selfLba">Extent LBA of this directory.</param>
         /// <param name="parentLba">Extent LBA of the parent directory.</param>
         /// <param name="extents">Sorted file extents placed inside this directory.</param>
-        /// <returns>The 2048-byte directory sector.</returns>
-        private static byte[] BuildFileDirectorySector(uint selfLba, uint parentLba, List<IsoFileExtent> extents)
+        /// <param name="dirSectors">Allocated contiguous directory sector count.</param>
+        /// <returns>Contiguous directory extent bytes sized to <paramref name="dirSectors"/> times 2048.</returns>
+        private static byte[] BuildFileDirectorySectors(uint selfLba, uint parentLba, List<IsoFileExtent> extents, uint dirSectors)
         {
-            byte[] sec = new byte[IsoSectorBytes];
-            int off = 0;
-            off += CopyRecord(sec, off, BuildDirectoryRecord([0x00], selfLba, IsoSectorBytes, isDirectory: true));
-            off += CopyRecord(sec, off, BuildDirectoryRecord([0x01], parentLba, IsoSectorBytes, isDirectory: true));
+            uint totalBytes = dirSectors * (uint)IsoSectorBytes;
+            byte[] buf = new byte[totalBytes];
+            int secIdx = 0;
+            int secOff = 0;
+            void EmitRecord(byte[] record)
+            {
+                if (secOff + record.Length > IsoSectorBytes)
+                {
+                    secIdx++;
+                    secOff = 0;
+                }
+                int absOff = (secIdx * IsoSectorBytes) + secOff;
+                if (absOff + record.Length > buf.Length)
+                {
+                    throw new InvalidOperationException("ISO-9660 directory exceeded allocated sector extent");
+                }
+                Buffer.BlockCopy(record, 0, buf, absOff, record.Length);
+                secOff += record.Length;
+            }
+
+            EmitRecord(BuildDirectoryRecord([0x00], selfLba, totalBytes, isDirectory: true));
+            EmitRecord(BuildDirectoryRecord([0x01], parentLba, IsoSectorBytes, isDirectory: true));
             foreach (IsoFileExtent ext in extents)
             {
                 byte[] name = Encoding.ASCII.GetBytes(ext.UpperName + ";1");
-                off += CopyRecord(sec, off, BuildDirectoryRecord(name, ext.ExtentLba, ext.ByteLength, isDirectory: false));
+                EmitRecord(BuildDirectoryRecord(name, ext.ExtentLba, ext.ByteLength, isDirectory: false));
             }
-            return sec;
+            return buf;
         }
 
         /// <summary>Copies one directory record into <paramref name="sector"/> and verifies it fits within 2048 bytes.</summary>
@@ -431,6 +495,10 @@ namespace Basalt.ImageBuilder
         /// <returns>Even-length ISO-9660 directory record.</returns>
         private static byte[] BuildDirectoryRecord(byte[] name, uint extentLba, uint dataLength, bool isDirectory)
         {
+            if (name.Length > 221)
+            {
+                throw new ArgumentOutOfRangeException(nameof(name), "ISO-9660 directory identifier exceeds 221 bytes");
+            }
             int pad = (name.Length & 1) == 0 ? 1 : 0;
             int totalLen = 33 + name.Length + pad;
             byte[] rec = new byte[totalLen];

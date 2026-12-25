@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 
 namespace Basalt.Sdk.Cli
 {
@@ -171,23 +172,31 @@ namespace Basalt.Sdk.Cli
             return new string(chars, 0, n);
         }
 
-        /// <summary>Builds an uppercase 8.3-friendly PE32+ output filename from a package ID.</summary>
+        /// <summary>Builds an uppercase PE32+ output filename preserving the full valid package tail (VFAT LFN supported).</summary>
         /// <param name="packageId">Normalized package identifier.</param>
         /// <returns>Executable filename ending in `.EXE`.</returns>
         private static string BuildExeName(string packageId)
         {
             int dot = packageId.IndexOf('.', StringComparison.Ordinal);
             string tail = dot >= 0 ? packageId.Substring(dot + 1) : packageId;
-            char[] buf = new char[8];
-            int n = 0;
+            var sb = new StringBuilder(tail.Length + 4);
             foreach (char ch in tail)
             {
-                if (char.IsLetterOrDigit(ch) && n < 8)
+                if (char.IsLetterOrDigit(ch))
                 {
-                    buf[n++] = char.ToUpperInvariant(ch);
+                    sb.Append(char.ToUpperInvariant(ch));
                 }
             }
-            return n == 0 ? "APP.EXE" : new string(buf, 0, n) + ".EXE";
+            if (sb.Length == 0)
+            {
+                return "APP.EXE";
+            }
+            if (sb.Length > 251)
+            {
+                throw new ArgumentOutOfRangeException(nameof(packageId), "Derived executable filename exceeds 255 characters");
+            }
+            sb.Append(".EXE");
+            return sb.ToString();
         }
 
         /// <summary>Builds a minimal C# `.csproj` referencing `Basalt.Sdk` via in-tree props/targets or NuGet `PackageReference`.</summary>

@@ -134,9 +134,11 @@ static int EnrollFromFile(
     UINTN sz = sizeof(g_buf);
     st = f->Read(f, &sz, g_buf);
     f->Close(f);
-    if (st != 0 || sz < 64) {
+    if (st != 0 || sz < 64 || sz >= sizeof(g_buf)) {
         SerialWrite("[SECENROL] FAIL read st=");
         SerialWriteHex(st);
+        SerialWrite(" sz=");
+        SerialWriteHex(sz);
         SerialWrite("\n");
         return 0;
     }

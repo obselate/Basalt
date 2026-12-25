@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 
 namespace Basalt.Sdk.Cli
@@ -239,69 +238,80 @@ namespace Basalt.Sdk.Cli
         /// <returns>Canonical UTF-8 bytes of `.bpkg` `manifest.json`.</returns>
         internal byte[] ToBpkgManifestJson(bool includeX64, bool includeArm64)
         {
-            var sb = new StringBuilder();
-            sb.Append("{\"id\":\"").Append(Id).Append('"');
-            sb.Append(",\"version\":\"").Append(Version).Append('"');
-            sb.Append(",\"kind\":\"").Append(Kind).Append('"');
-            if (Kind != "bundle")
+            using var ms = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(ms))
             {
-                if (Kind == "service" && !string.IsNullOrEmpty(ServiceTag))
+                writer.WriteStartObject();
+                writer.WriteString("id", Id);
+                writer.WriteString("version", Version);
+                writer.WriteString("kind", Kind);
+                if (Kind != "bundle")
                 {
-                    sb.Append(",\"service_tag\":\"").Append(ServiceTag).Append('"');
-                }
-                sb.Append(",\"auto_start\":").Append(AutoStart ? "true" : "false");
-                if (includeX64)
-                {
-                    sb.Append(",\"entry_x64\":\"bin/x64/").Append(OutputExe).Append('"');
-                }
-                if (includeArm64)
-                {
-                    sb.Append(",\"entry_arm64\":\"bin/arm64/").Append(OutputExe).Append('"');
-                }
-                sb.Append(",\"capabilities\":[");
-                AppendQuotedList(sb, Capabilities);
-                sb.Append(']');
-            }
-            else
-            {
-                sb.Append(",\"auto_start\":").Append(AutoStart ? "true" : "false");
-                sb.Append(",\"components\":[");
-                for (int i = 0; i < Components.Count; i++)
-                {
-                    if (i > 0)
+                    if (Kind == "service" && !string.IsNullOrEmpty(ServiceTag))
                     {
-                        sb.Append(',');
+                        writer.WriteString("service_tag", ServiceTag);
                     }
-                    PackageComponentConfig c = Components[i];
-                    sb.Append("{\"kind\":\"").Append(c.Kind).Append('"');
-                    if (c.Kind == "service" && !string.IsNullOrEmpty(c.ServiceTag))
-                    {
-                        sb.Append(",\"service_tag\":\"").Append(c.ServiceTag).Append('"');
-                    }
-                    sb.Append(",\"auto_start\":").Append(c.AutoStart ? "true" : "false");
+                    writer.WriteBoolean("auto_start", AutoStart);
                     if (includeX64)
                     {
-                        sb.Append(",\"entry_x64\":\"bin/x64/").Append(c.OutputExe).Append('"');
+                        writer.WriteString("entry_x64", "bin/x64/" + OutputExe);
                     }
                     if (includeArm64)
                     {
-                        sb.Append(",\"entry_arm64\":\"bin/arm64/").Append(c.OutputExe).Append('"');
+                        writer.WriteString("entry_arm64", "bin/arm64/" + OutputExe);
                     }
-                    sb.Append(",\"capabilities\":[");
-                    AppendQuotedList(sb, c.Capabilities);
-                    sb.Append("]}");
+                    writer.WriteStartArray("capabilities");
+                    for (int i = 0; i < Capabilities.Count; i++)
+                    {
+                        writer.WriteStringValue(Capabilities[i]);
+                    }
+                    writer.WriteEndArray();
                 }
-                sb.Append(']');
-            }
+                else
+                {
+                    writer.WriteBoolean("auto_start", AutoStart);
+                    writer.WriteStartArray("components");
+                    for (int i = 0; i < Components.Count; i++)
+                    {
+                        PackageComponentConfig c = Components[i];
+                        writer.WriteStartObject();
+                        writer.WriteString("kind", c.Kind);
+                        if (c.Kind == "service" && !string.IsNullOrEmpty(c.ServiceTag))
+                        {
+                            writer.WriteString("service_tag", c.ServiceTag);
+                        }
+                        writer.WriteBoolean("auto_start", c.AutoStart);
+                        if (includeX64)
+                        {
+                            writer.WriteString("entry_x64", "bin/x64/" + c.OutputExe);
+                        }
+                        if (includeArm64)
+                        {
+                            writer.WriteString("entry_arm64", "bin/arm64/" + c.OutputExe);
+                        }
+                        writer.WriteStartArray("capabilities");
+                        for (int j = 0; j < c.Capabilities.Count; j++)
+                        {
+                            writer.WriteStringValue(c.Capabilities[j]);
+                        }
+                        writer.WriteEndArray();
+                        writer.WriteEndObject();
+                    }
+                    writer.WriteEndArray();
+                }
 
-            if (Requires.Count > 0)
-            {
-                sb.Append(",\"requires\":[");
-                AppendQuotedList(sb, Requires);
-                sb.Append(']');
+                if (Requires.Count > 0)
+                {
+                    writer.WriteStartArray("requires");
+                    for (int i = 0; i < Requires.Count; i++)
+                    {
+                        writer.WriteStringValue(Requires[i]);
+                    }
+                    writer.WriteEndArray();
+                }
+                writer.WriteEndObject();
             }
-            sb.Append('}');
-            return Encoding.UTF8.GetBytes(sb.ToString());
+            return ms.ToArray();
         }
 
         /// <summary>Validates a normalized lowercase `&lt;publisher&gt;.&lt;name&gt;` package identifier.</summary>
@@ -324,21 +334,6 @@ namespace Basalt.Sdk.Cli
                 {
                     throw new InvalidOperationException($"Package ID '{pkgId}' contains invalid character '{ch}'");
                 }
-            }
-        }
-
-        /// <summary>Appends comma-separated JSON quoted strings to <paramref name="sb"/>.</summary>
-        /// <param name="sb">Destination string builder.</param>
-        /// <param name="items">Strings to append.</param>
-        private static void AppendQuotedList(StringBuilder sb, List<string> items)
-        {
-            for (int i = 0; i < items.Count; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(',');
-                }
-                sb.Append('"').Append(items[i]).Append('"');
             }
         }
 

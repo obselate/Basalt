@@ -4,7 +4,10 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
+using System.Xml;
 using Basalt.ImageBuilder;
+using Basalt.Sdk.Cli;
 
 namespace Basalt.Kernel.Tests
 {
@@ -19,14 +22,16 @@ namespace Basalt.Kernel.Tests
             VerifyPe32PlusAuthenticodeSignVerifyAndTamperRejection(0xAA64);
             VerifyUefiSecureBootAuthPayloads();
             VerifyNvramRequestAndBootOrderWireContract();
+            VerifyImageBuilderAndCliHardeningContracts();
         }
 
         /// <summary>Verifies PK, KEK, and DB X.509v3 certificates parse cleanly under System.Security.Cryptography and match the pinned 256-byte DB modulus.</summary>
         private static void VerifyDeterministicCertificatesAndModulus()
         {
+            byte[] dbCertDer = AuthenticodePeSigner.GetDbCertDer();
             using X509Certificate2 pkCert = X509CertificateLoader.LoadCertificate(AuthenticodePeSigner.PkCertDer);
             using X509Certificate2 kekCert = X509CertificateLoader.LoadCertificate(AuthenticodePeSigner.KekCertDer);
-            using X509Certificate2 dbCert = X509CertificateLoader.LoadCertificate(AuthenticodePeSigner.DbCertDer);
+            using X509Certificate2 dbCert = X509CertificateLoader.LoadCertificate(dbCertDer);
 
             Assert(pkCert.Subject.Contains("Basalt OS Platform Key 2026", StringComparison.Ordinal), "Unexpected PK subject");
             Assert(kekCert.Subject.Contains("Basalt OS KEK 2026", StringComparison.Ordinal), "Unexpected KEK subject");
@@ -72,13 +77,14 @@ namespace Basalt.Kernel.Tests
         /// <summary>Verifies EFI_SIGNATURE_LIST and EFI_VARIABLE_AUTHENTICATION_2 wire layouts for PK, KEK, and db.</summary>
         private static void VerifyUefiSecureBootAuthPayloads()
         {
+            byte[] dbCertDer = AuthenticodePeSigner.GetDbCertDer();
             byte[] pkEsl = AuthenticodePeSigner.BuildEfiX509SignatureList(AuthenticodePeSigner.PkCertDer);
             byte[] kekEsl = AuthenticodePeSigner.BuildEfiX509SignatureList(AuthenticodePeSigner.KekCertDer);
-            byte[] dbEsl = AuthenticodePeSigner.BuildEfiX509SignatureList(AuthenticodePeSigner.DbCertDer);
+            byte[] dbEsl = AuthenticodePeSigner.BuildEfiX509SignatureList(dbCertDer);
 
             AssertEslLayout(pkEsl, AuthenticodePeSigner.PkCertDer.Length);
             AssertEslLayout(kekEsl, AuthenticodePeSigner.KekCertDer.Length);
-            AssertEslLayout(dbEsl, AuthenticodePeSigner.DbCertDer.Length);
+            AssertEslLayout(dbEsl, dbCertDer.Length);
 
             string runTag = $"{Environment.ProcessId}-{Guid.NewGuid():N}";
             string tmp1 = Path.Combine(Path.GetTempPath(), $"basalt-suite24-sb1-{runTag}");
@@ -204,6 +210,128 @@ namespace Basalt.Kernel.Tests
                 pe[0x2000 + i] = (byte)(0x41 + (i & 31));
             }
             return pe;
+        }
+
+        /// <summary>Verifies null guards, defensive DB cert cloning, X.509 validation, section overflow checks, bundle bounds, JSON escaping, XML error propagation, and LFN exe names.</summary>
+        private static void VerifyImageBuilderAndCliHardeningContracts()
+        {
+            byte[] copy1 = AuthenticodePeSigner.GetDbCertDer();
+            copy1[0] ^= 0xFF;
+            byte[] copy2 = AuthenticodePeSigner.GetDbCertDer();
+            Assert(copy1[0] != copy2[0], "GetDbCertDer must return a defensive clone");
+
+            AssertThrows<ArgumentNullException>(() => AuthenticodePeSigner.SignPeBytes(null), "SignPeBytes(null) must throw ArgumentNullException");
+            AssertThrows<ArgumentNullException>(() => AuthenticodePeSigner.VerifyPeBytes(null), "VerifyPeBytes(null) must throw ArgumentNullException");
+            AssertThrows<ArgumentNullException>(() => AuthenticodePeSigner.BuildEfiX509SignatureList(null), "BuildEfiX509SignatureList(null) must throw ArgumentNullException");
+            AssertThrows<ArgumentNullException>(() => AuthenticodePeSigner.SignSha256Pkcs1v15(null), "SignSha256Pkcs1v15(null) must throw ArgumentNullException");
+
+            AssertThrows<ArgumentException>(() => AuthenticodePeSigner.BuildEfiX509SignatureList([0x30, 0x03, 0x01, 0x02, 0x03]), "BuildEfiX509SignatureList must reject corrupt DER");
+            byte[] trailing = new byte[copy2.Length + 1];
+            Buffer.BlockCopy(copy2, 0, trailing, 0, copy2.Length);
+            AssertThrows<ArgumentException>(() => AuthenticodePeSigner.BuildEfiX509SignatureList(trailing), "BuildEfiX509SignatureList must reject trailing bytes");
+
+            byte[] badSecPe = BuildSyntheticPe32Plus(0x8664);
+            int sec0Off = 0x80 + 24 + 0xF0;
+            BinaryPrimitives.WriteUInt32LittleEndian(badSecPe.AsSpan(sec0Off + 16, 4), 0x80000000u);
+            BinaryPrimitives.WriteUInt32LittleEndian(badSecPe.AsSpan(sec0Off + 20, 4), 0x80001000u);
+            AssertThrows<InvalidOperationException>(() => AuthenticodePeSigner.ComputePeAuthenticodeSha256(badSecPe, out _, out _, out _), "Overflowing PE section must throw InvalidOperationException");
+
+            AssertThrows<ArgumentOutOfRangeException>(() =>
+                BpkgBundleBuilder.BuildSignedBundle(
+                    [new BpkgFileEntry(new string('a', 64), [1], 0)],
+                    BpkgBundleBuilder.TierPublisher,
+                    1800000100UL,
+                    0UL,
+                    BpkgBundleBuilder.Tier1RelEdSeed,
+                    BpkgBundleBuilder.Tier1RelMlSeed,
+                    Array.Empty<byte>(),
+                    Array.Empty<byte>(),
+                    string.Empty),
+                "BuildSignedBundle must reject entry paths longer than 63 bytes");
+
+            AssertThrows<ArgumentOutOfRangeException>(() =>
+                BpkgBundleBuilder.BuildSignedBundle(
+                    [new BpkgFileEntry(string.Empty, [1], 0)],
+                    BpkgBundleBuilder.TierPublisher,
+                    1800000100UL,
+                    0UL,
+                    BpkgBundleBuilder.Tier1RelEdSeed,
+                    BpkgBundleBuilder.Tier1RelMlSeed,
+                    Array.Empty<byte>(),
+                    Array.Empty<byte>(),
+                    string.Empty),
+                "BuildSignedBundle must reject empty entry paths");
+
+            var cfg = new PackageManifestConfig
+            {
+                Id = "acme.escape-test",
+                Version = "1.0.0",
+                Kind = "app",
+                OutputExe = "BAD\"NAME\\APP.EXE"
+            };
+            cfg.Capabilities.Add("storage\"app");
+            byte[] manifestBytes = cfg.ToBpkgManifestJson(includeX64: true, includeArm64: false);
+            using (JsonDocument doc = JsonDocument.Parse(manifestBytes))
+            {
+                Assert(doc.RootElement.GetProperty("entry_x64").GetString() == "bin/x64/BAD\"NAME\\APP.EXE", "manifest.json must properly escape OutputExe");
+                Assert(doc.RootElement.GetProperty("capabilities")[0].GetString() == "storage\"app", "manifest.json must properly escape capabilities");
+            }
+
+            string runTag = $"{Environment.ProcessId}-{Guid.NewGuid():N}";
+            string tmpDir = Path.Combine(Path.GetTempPath(), $"basalt-suite24-cli-{runTag}");
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string badBpkg = Path.Combine(tmpDir, "bad.bpkg");
+                byte[] badHdr = new byte[BpkgBundleBuilder.HeaderBytes];
+                BinaryPrimitives.WriteUInt64LittleEndian(badHdr.AsSpan(0, 8), BpkgBundleBuilder.ArchiveMagic);
+                BinaryPrimitives.WriteUInt32LittleEndian(badHdr.AsSpan(12, 4), uint.MaxValue);
+                File.WriteAllBytes(badBpkg, badHdr);
+                AssertThrows<InvalidOperationException>(() => BundlePackerAndRunner.ResignBundle(badBpkg, Path.Combine(tmpDir, "out.bpkg"), string.Empty), "ResignBundle must reject crafted fileCount");
+
+                string badXmlProj = Path.Combine(tmpDir, "BadXml.csproj");
+                File.WriteAllText(badXmlProj, "<Project><Broken");
+                try
+                {
+                    _ = NativeSipBuilder.ResolveAssemblyName(badXmlProj);
+                    throw new InvalidOperationException("Suite 24 (Authenticode/Installer): ResolveAssemblyName must propagate malformed XML");
+                }
+                catch (InvalidOperationException ex) when (ex.InnerException is XmlException)
+                {
+                }
+
+                string missingProj = Path.Combine(tmpDir, "FallbackName.csproj");
+                Assert(NativeSipBuilder.ResolveAssemblyName(missingProj) == "FallbackName", "ResolveAssemblyName must fall back to filename stem when project file is absent");
+
+                string scaffoldDir = Path.Combine(tmpDir, "scaffold-long");
+                TemplateScaffolder.Scaffold("app", scaffoldDir, "acme.long-sample-name", "cs", tmpDir);
+                using JsonDocument scaffoldDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(scaffoldDir, "basalt.pkg.json")));
+                Assert(scaffoldDoc.RootElement.GetProperty("output_exe").GetString() == "LONGSAMPLENAME.EXE", "TemplateScaffolder must preserve full executable names past 8 chars");
+            }
+            finally
+            {
+                if (Directory.Exists(tmpDir))
+                {
+                    Directory.Delete(tmpDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>Asserts that <paramref name="action"/> throws an exception of type <typeparamref name="TException"/>.</summary>
+        /// <typeparam name="TException">Expected exception type.</typeparam>
+        /// <param name="action">Delegate expected to throw.</param>
+        /// <param name="message">Diagnostic failure description.</param>
+        private static void AssertThrows<TException>(Action action, string message) where TException : Exception
+        {
+            try
+            {
+                action();
+            }
+            catch (TException)
+            {
+                return;
+            }
+            throw new InvalidOperationException("Suite 24 (Authenticode/Installer): " + message);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>

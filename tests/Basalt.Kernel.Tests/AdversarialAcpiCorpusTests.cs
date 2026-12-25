@@ -1,10 +1,12 @@
 using System;
 using System.Buffers.Binary;
 using System.Text;
+using System.Threading;
 using Basalt.Kernel;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Io;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.ZeroCore;
 
@@ -21,6 +23,10 @@ namespace Basalt.Kernel.Tests
             VerifyFlightRecorderRingAndCrc32();
             VerifyQrCodeV4MatrixAndReedSolomonSyndromes();
             VerifyBootOptionsHwCheckProfile();
+            VerifyBootOptionsOverflowAndLongUtf16();
+            VerifyQrCodeV4RejectsOversizedPayload();
+            VerifyFlightRecorderConcurrentRace();
+            VerifyAcpiIommuDynamicGrowthAndIvhdUpgrade();
             Console.WriteLine("[HOST-TEST] Suite 25 (Adversarial ACPI corpus + S5 + FlightRecorder + QrCodeV4 RS) ok");
         }
 
@@ -124,6 +130,7 @@ namespace Basalt.Kernel.Tests
             AcpiMadt.SyncBspApicId(0x140u);
             Assert(AcpiMadt.GetApicId(0u) == 0x140u && AcpiMadt.DiscoveredCpuCount == 3u, "SyncBspApicId must compact duplicate slot cleanly");
 
+            PhysicalAllocator.InitializeFromRange(0x0100_0000UL, KernelPlatform.ArenaSize);
             Assert(AcpiIommu.ParseFromRsdp(rsdpPhys), "Multi-segment MCFG + multi-DRHD DMAR parse failed");
             Assert(AcpiIommu.McfgSegmentCount == 2u, $"Expected 2 valid MCFG segments (ignoring truncated tail), got {AcpiIommu.McfgSegmentCount}");
             Assert(AcpiIommu.DmarFound && AcpiIommu.DrhdCount == 2u, $"Expected 2 DRHD units, got {AcpiIommu.DrhdCount}");
@@ -217,6 +224,247 @@ namespace Basalt.Kernel.Tests
                 Assert(BootOptions.ParseAscii(p, optAuto.Length, BootConfigSource.BootCfgFile, ref cfgAuto), "profile=hwcheck auto_halt=1 failed to parse");
                 Assert(cfgAuto.Profile == 11u && cfgAuto.HardwareCompat == 1 && cfgAuto.AutoHalt == 1, "profile=hwcheck auto_halt=1 must enable both HardwareCompat and AutoHalt");
             }
+        }
+
+        /// <summary>Verifies F11 ulong overflow rejection and F12 zero-truncation UTF-16 LoadOptions parsing past 512 characters.</summary>
+        private static void VerifyBootOptionsOverflowAndLongUtf16()
+        {
+            BootConfig cfg = BootOptions.CreateDefault();
+            ulong origSeed = cfg.Seed;
+            byte[] overflowBytes = Encoding.ASCII.GetBytes("profile=18446744073709551616 seed=18446744073709551617 auto_halt=18446744073709551616 seed=0x10000000000000000");
+            fixed (byte* p = overflowBytes)
+            {
+                Assert(!BootOptions.ParseAscii(p, overflowBytes.Length, BootConfigSource.LoadOptions, ref cfg), "Overflowed numeric options must not be accepted");
+                Assert(cfg.Profile == 0u && cfg.Seed == origSeed && cfg.AutoHalt == 0, "Overflowed numeric options must leave config unchanged");
+            }
+
+            byte[] maxBytes = Encoding.ASCII.GetBytes("seed=18446744073709551615");
+            fixed (byte* p = maxBytes)
+            {
+                Assert(BootOptions.ParseAscii(p, maxBytes.Length, BootConfigSource.LoadOptions, ref cfg), "ulong.MaxValue seed must parse cleanly");
+                Assert(cfg.Seed == ulong.MaxValue, "Parsed seed must equal ulong.MaxValue");
+            }
+
+            BootConfig longCfg = BootOptions.CreateDefault();
+            string longOpt = new string(' ', 560) + "kpti=on";
+            fixed (char* p = longOpt)
+            {
+                Assert(BootOptions.ParseUtf16(p, longOpt.Length, BootConfigSource.LoadOptions, ref longCfg), "UTF-16 LoadOptions past 512 chars must parse");
+                Assert(longCfg.ForceKpti == 1, "kpti=on past char 512 must not be truncated");
+            }
+        }
+
+        /// <summary>Verifies F49 QrCodeV4.Encode accepts 78 bytes and rejects 79 bytes instead of silently truncating.</summary>
+        private static void VerifyQrCodeV4RejectsOversizedPayload()
+        {
+            byte[] exact = new byte[QrCodeV4.MaxPayloadBytes];
+            byte[] tooLong = new byte[QrCodeV4.MaxPayloadBytes + 1];
+            for (int i = 0; i < tooLong.Length; i++)
+            {
+                tooLong[i] = (byte)('A' + (i % 26));
+                if (i < exact.Length)
+                {
+                    exact[i] = tooLong[i];
+                }
+            }
+            fixed (byte* pExact = exact)
+            fixed (byte* pLong = tooLong)
+            {
+                Assert(QrCodeV4.Encode(pExact, exact.Length, out _), "78-byte payload must encode cleanly");
+                Assert(!QrCodeV4.Encode(pLong, tooLong.Length, out _), "79-byte payload must return false");
+            }
+        }
+
+        /// <summary>Verifies F17 FlightRecorder concurrent Record and FinalizeSnapshot maintain valid IEEE CRC-32 across 4 threads.</summary>
+        private static void VerifyFlightRecorderConcurrentRace()
+        {
+            FlightRecorder.Reset(0x8664);
+            int failures = 0;
+            ManualResetEventSlim go = new ManualResetEventSlim(false);
+            Thread[] threads = new Thread[4];
+            for (int t = 0; t < threads.Length; t++)
+            {
+                int tid = t;
+                threads[t] = new Thread(() =>
+                {
+                    byte[] localSnap = new byte[4096];
+                    go.Wait();
+                    fixed (byte* p = localSnap)
+                    {
+                        for (int i = 0; i < 500; i++)
+                        {
+                            FlightRecorder.Record((ulong)i, FlightRecorder.PackTag4('R', 'A', 'C', 'E'), (uint)tid, (ulong)i, (ulong)tid);
+                            if ((i & 7) == 0)
+                            {
+                                FlightRecorder.CopyFinalizedPage(p, "RACE", (ulong)i);
+                                if (!FlightRecorder.ValidateSnapshot(p))
+                                {
+                                    Interlocked.Increment(ref failures);
+                                }
+                            }
+                        }
+                    }
+                });
+                threads[t].Start();
+            }
+            go.Set();
+            for (int t = 0; t < threads.Length; t++)
+            {
+                Assert(threads[t].Join(10000), "FlightRecorder race worker timed out");
+            }
+            Assert(failures == 0, $"FlightRecorder CRC race detected {failures} failures");
+        }
+
+        /// <summary>Verifies F50, F51, F52, F57, F58, F59, F60, and F61 dynamic AcpiIommu growth, IVHD upgrade past 8 units, and IORT ITS resolution without fixed caps.</summary>
+        private static void VerifyAcpiIommuDynamicGrowthAndIvhdUpgrade()
+        {
+            KernelPlatform.ResetArena();
+            PhysicalAllocator.InitializeFromRange(0x0040_0000UL, KernelPlatform.ArenaSize);
+            AcpiIommu.Reset();
+
+            byte[] mcfg5 = new byte[44 + (5 * 16)];
+            Encoding.ASCII.GetBytes("MCFG").CopyTo(mcfg5, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(mcfg5.AsSpan(4, 4), (uint)mcfg5.Length);
+            mcfg5[8] = 1;
+            for (int i = 0; i < 5; i++)
+            {
+                int o = 44 + (i * 16);
+                BinaryPrimitives.WriteUInt64LittleEndian(mcfg5.AsSpan(o, 8), 0xB000_0000UL + ((ulong)i * 0x1000_0000UL));
+                BinaryPrimitives.WriteUInt16LittleEndian(mcfg5.AsSpan(o + 8, 2), (ushort)i);
+                mcfg5[o + 10] = 0;
+                mcfg5[o + 11] = 0x0F;
+            }
+            mcfg5[9] = ComputeComplement(mcfg5, mcfg5.Length);
+            fixed (byte* p = mcfg5)
+            {
+                AcpiIommu.ParseMcfgTable(p, (uint)mcfg5.Length);
+            }
+            Assert(AcpiIommu.McfgSegmentCount == 5u && !AcpiIommu.McfgOverflowed, $"Expected 5 MCFG segments, got {AcpiIommu.McfgSegmentCount}");
+
+            byte[] dmar17 = new byte[48 + (17 * 16) + (17 * 24)];
+            Encoding.ASCII.GetBytes("DMAR").CopyTo(dmar17, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(dmar17.AsSpan(4, 4), (uint)dmar17.Length);
+            dmar17[8] = 1;
+            dmar17[36] = 38;
+            int dOff = 48;
+            for (int i = 0; i < 17; i++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff, 2), 0);
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff + 2, 2), 16);
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff + 6, 2), (ushort)i);
+                BinaryPrimitives.WriteUInt64LittleEndian(dmar17.AsSpan(dOff + 8, 8), 0xFED9_0000UL + ((ulong)i * 0x1000UL));
+                dOff += 16;
+            }
+            for (int i = 0; i < 17; i++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff, 2), 1);
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff + 2, 2), 24);
+                BinaryPrimitives.WriteUInt16LittleEndian(dmar17.AsSpan(dOff + 6, 2), (ushort)i);
+                BinaryPrimitives.WriteUInt64LittleEndian(dmar17.AsSpan(dOff + 8, 8), 0x7000_0000UL + ((ulong)i * 0x10000UL));
+                BinaryPrimitives.WriteUInt64LittleEndian(dmar17.AsSpan(dOff + 16, 8), 0x7000_0FFFUL + ((ulong)i * 0x10000UL));
+                dOff += 24;
+            }
+            dmar17[9] = ComputeComplement(dmar17, dmar17.Length);
+            fixed (byte* p = dmar17)
+            {
+                AcpiIommu.ParseDmarTable(p, (uint)dmar17.Length);
+            }
+            Assert(AcpiIommu.DrhdCount == 17u && !AcpiIommu.DrhdOverflowed, $"Expected 17 DRHD units, got {AcpiIommu.DrhdCount}");
+            Assert(AcpiIommu.RmrrRegionCount == 17u && !AcpiIommu.RmrrOverflowed, $"Expected 17 DMAR RMRR regions, got {AcpiIommu.RmrrRegionCount}");
+
+            AcpiIommu.Reset();
+            byte[] ivrs = new byte[48 + (8 * 24) + 40 + (17 * 32)];
+            Encoding.ASCII.GetBytes("IVRS").CopyTo(ivrs, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(ivrs.AsSpan(4, 4), (uint)ivrs.Length);
+            ivrs[8] = 2;
+            int vOff = 48;
+            for (int i = 0; i < 8; i++)
+            {
+                ivrs[vOff] = 0x10;
+                BinaryPrimitives.WriteUInt16LittleEndian(ivrs.AsSpan(vOff + 2, 2), 24);
+                BinaryPrimitives.WriteUInt64LittleEndian(ivrs.AsSpan(vOff + 8, 8), 0xFEDC_0000UL + ((ulong)i * 0x4000UL));
+                BinaryPrimitives.WriteUInt16LittleEndian(ivrs.AsSpan(vOff + 16, 2), 0);
+                vOff += 24;
+            }
+            ivrs[vOff] = 0x11;
+            BinaryPrimitives.WriteUInt16LittleEndian(ivrs.AsSpan(vOff + 2, 2), 40);
+            BinaryPrimitives.WriteUInt64LittleEndian(ivrs.AsSpan(vOff + 8, 8), 0xFEDC_0000UL);
+            BinaryPrimitives.WriteUInt16LittleEndian(ivrs.AsSpan(vOff + 16, 2), 0);
+            BinaryPrimitives.WriteUInt64LittleEndian(ivrs.AsSpan(vOff + 24, 8), 0x1234_5678_9ABC_DEF0UL);
+            vOff += 40;
+            for (int i = 0; i < 17; i++)
+            {
+                ivrs[vOff] = 0x20;
+                ivrs[vOff + 1] = 0x01;
+                BinaryPrimitives.WriteUInt16LittleEndian(ivrs.AsSpan(vOff + 2, 2), 32);
+                BinaryPrimitives.WriteUInt64LittleEndian(ivrs.AsSpan(vOff + 16, 8), 0x8000_0000UL + ((ulong)i * 0x10000UL));
+                BinaryPrimitives.WriteUInt64LittleEndian(ivrs.AsSpan(vOff + 24, 8), 0x1000UL);
+                vOff += 32;
+            }
+            ivrs[9] = ComputeComplement(ivrs, ivrs.Length);
+            fixed (byte* p = ivrs)
+            {
+                AcpiIommu.ParseIvrsTable(p, (uint)ivrs.Length);
+            }
+            Assert(AcpiIommu.IvhdCount == 8u && !AcpiIommu.IvhdOverflowed, $"Expected 8 upgraded IVHD units, got {AcpiIommu.IvhdCount}");
+            IvrsIvhdUnit* unit0 = AcpiIommu.GetIvhdUnit(0u);
+            Assert(unit0 != null && unit0->BlockType == 0x11 && unit0->EfrImage == 0x1234_5678_9ABC_DEF0UL, "IVHD 0x11 upgrade after 8 units was dropped");
+            Assert(AcpiIommu.RmrrRegionCount == 17u && !AcpiIommu.RmrrOverflowed, $"Expected 17 IVMD regions, got {AcpiIommu.RmrrRegionCount}");
+
+            AcpiIommu.Reset();
+            int itsCount = 17;
+            int smmuCount = 9;
+            int pciMapCount = 33;
+            int pciRcLen = 32 + (pciMapCount * 20);
+            int iortLen = 48 + (itsCount * 24) + (smmuCount * 60) + pciRcLen;
+            byte[] iort = new byte[iortLen];
+            Encoding.ASCII.GetBytes("IORT").CopyTo(iort, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(4, 4), (uint)iort.Length);
+            iort[8] = 3;
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(36, 4), (uint)(itsCount + smmuCount + 1));
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(40, 4), 48u);
+            int iOff = 48;
+            int lastItsOff = 0;
+            for (int i = 0; i < itsCount; i++)
+            {
+                lastItsOff = iOff;
+                iort[iOff] = 0;
+                BinaryPrimitives.WriteUInt16LittleEndian(iort.AsSpan(iOff + 1, 2), 24);
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(iOff + 16, 4), 1u);
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(iOff + 20, 4), (uint)(100 + i));
+                iOff += 24;
+            }
+            for (int i = 0; i < smmuCount; i++)
+            {
+                iort[iOff] = 4;
+                BinaryPrimitives.WriteUInt16LittleEndian(iort.AsSpan(iOff + 1, 2), 60);
+                BinaryPrimitives.WriteUInt64LittleEndian(iort.AsSpan(iOff + 16, 8), 0x0905_0000UL + ((ulong)i * 0x10_0000UL));
+                iOff += 60;
+            }
+            iort[iOff] = 2;
+            BinaryPrimitives.WriteUInt16LittleEndian(iort.AsSpan(iOff + 1, 2), (ushort)pciRcLen);
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(iOff + 8, 4), (uint)pciMapCount);
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(iOff + 12, 4), 32u);
+            BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(iOff + 28, 4), 0u);
+            for (int m = 0; m < pciMapCount; m++)
+            {
+                int mo = iOff + 32 + (m * 20);
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(mo + 0, 4), (uint)(m * 8));
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(mo + 4, 4), 0u);
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(mo + 8, 4), (uint)(m * 8));
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(mo + 12, 4), (uint)lastItsOff);
+                BinaryPrimitives.WriteUInt32LittleEndian(iort.AsSpan(mo + 16, 4), 0u);
+            }
+            iort[9] = ComputeComplement(iort, iort.Length);
+            fixed (byte* p = iort)
+            {
+                AcpiIommu.ParseIortTable(p, (uint)iort.Length);
+            }
+            Assert(AcpiIommu.SmmuV3Count == 9u && !AcpiIommu.SmmuV3Overflowed, $"Expected 9 SMMUv3 units, got {AcpiIommu.SmmuV3Count}");
+            Assert(AcpiIommu.IortPciMappingCount == 33u && !AcpiIommu.IortPciMappingOverflowed, $"Expected 33 IORT PCI mappings, got {AcpiIommu.IortPciMappingCount}");
+            IortPciMapping* map32 = AcpiIommu.GetIortPciMapping(32u);
+            Assert(map32 != null && map32->TargetKind == 2 && map32->DirectItsId == 116u, "IORT mapping targeting ITS group #17 must resolve cleanly");
+            AcpiIommu.Reset();
         }
 
         /// <summary>Copies a managed byte array into the host physical arena at <paramref name="physAddr"/>.</summary>

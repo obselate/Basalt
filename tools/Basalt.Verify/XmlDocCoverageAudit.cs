@@ -379,14 +379,40 @@ namespace Basalt.Verify
         /// <returns>The full dotted type name including enclosing types.</returns>
         internal static string GetFullTypeName(MetadataReader reader, TypeDefinitionHandle handle)
         {
-            TypeDefinition td = reader.GetTypeDefinition(handle);
-            string name = reader.GetString(td.Name);
-            if (td.IsNested)
+            return GetFullTypeName(reader, handle, new HashSet<EntityHandle>());
+        }
+
+        /// <summary>Computes the Roslyn XML doc full dotted type name while guarding against cyclic declaring-type metadata.</summary>
+        /// <param name="reader">Metadata reader owning the type.</param>
+        /// <param name="handle">Type definition handle.</param>
+        /// <param name="visited">Active recursion set of visited metadata handles.</param>
+        /// <returns>The full dotted type name including enclosing types.</returns>
+        private static string GetFullTypeName(MetadataReader reader, TypeDefinitionHandle handle, HashSet<EntityHandle> visited)
+        {
+            if (!visited.Add(handle))
             {
-                return GetFullTypeName(reader, td.GetDeclaringType()) + "." + name;
+                throw new BadImageFormatException("Cyclic nested TypeDefinition metadata detected");
             }
-            string ns = reader.GetString(td.Namespace);
-            return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+            try
+            {
+                TypeDefinition td = reader.GetTypeDefinition(handle);
+                string name = reader.GetString(td.Name);
+                if (td.IsNested)
+                {
+                    TypeDefinitionHandle declaring = td.GetDeclaringType();
+                    if (declaring.IsNil)
+                    {
+                        throw new BadImageFormatException("Nested TypeDefinition missing declaring type handle");
+                    }
+                    return GetFullTypeName(reader, declaring, visited) + "." + name;
+                }
+                string ns = reader.GetString(td.Namespace);
+                return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+            }
+            finally
+            {
+                visited.Remove(handle);
+            }
         }
 
         /// <summary>Determines whether a type definition derives directly from System.Enum.</summary>

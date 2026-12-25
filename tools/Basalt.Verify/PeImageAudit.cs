@@ -15,26 +15,29 @@ namespace Basalt.Verify
         /// <summary>Maximum allowed size of each staged Ring-3 G# SIP binary in bytes (4 MB).</summary>
         internal const int MaxSipBytes = 4 * 1024 * 1024;
 
+        /// <summary>Finite timeout applied to verifier regular expressions to prevent pathological matching stalls.</summary>
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
         /// <summary>Matches x86_64 XMM, YMM, or ZMM register operands in llvm-objdump disassembly output.</summary>
-        private static readonly Regex VectorRegRx = new Regex(@"%([xyz])mm([0-9]+)\b", RegexOptions.Compiled);
+        private static readonly Regex VectorRegRx = new Regex(@"%([xyz])mm([0-9]+)\b", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches COFF function symbol headers emitted by llvm-objdump.</summary>
-        private static readonly Regex SymbolHeaderRx = new Regex(@"^[0-9a-fA-F]+ <([^>]+)>:\s*$", RegexOptions.Compiled);
+        private static readonly Regex SymbolHeaderRx = new Regex(@"^[0-9a-fA-F]+ <([^>]+)>:\s*$", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches COFF REL32 call or jump relocation targets emitted by llvm-objdump -r.</summary>
-        private static readonly Regex CoffRelocTargetRx = new Regex(@"IMAGE_REL_AMD64_REL32(?:_\d)?\s+(\S+)", RegexOptions.Compiled);
+        private static readonly Regex CoffRelocTargetRx = new Regex(@"IMAGE_REL_AMD64_REL32(?:_\d)?\s+(\S+)", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches direct call or jump targets resolved within the same section by llvm-objdump.</summary>
-        private static readonly Regex DirectCallTargetRx = new Regex(@"\b(?:callq|jmp|jmpq)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
+        private static readonly Regex DirectCallTargetRx = new Regex(@"\b(?:callq|jmp|jmpq)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches ARM64 FP/SIMD register operands or FP status registers in llvm-objdump disassembly output.</summary>
-        private static readonly Regex Arm64VectorRegRx = new Regex(@"(?:[\s,\[\{]([qvds])(?:[0-9]|[12][0-9]|3[01])\b|\b(?:fpcr|fpsr)\b)", RegexOptions.Compiled);
+        private static readonly Regex Arm64VectorRegRx = new Regex(@"(?:[\s,\[\{]([qvds])(?:[0-9]|[12][0-9]|3[01])\b|\b(?:fpcr|fpsr)\b)", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches ARM64 COFF branch relocation targets emitted by llvm-objdump -r.</summary>
-        private static readonly Regex Arm64RelocTargetRx = new Regex(@"IMAGE_REL_ARM64_BRANCH26\s+(\S+)", RegexOptions.Compiled);
+        private static readonly Regex Arm64RelocTargetRx = new Regex(@"IMAGE_REL_ARM64_BRANCH26\s+(\S+)", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches ARM64 direct branch or branch-with-link targets resolved within the same section by llvm-objdump.</summary>
-        private static readonly Regex Arm64DirectCallTargetRx = new Regex(@"\b(?:bl|b)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
+        private static readonly Regex Arm64DirectCallTargetRx = new Regex(@"\b(?:bl|b)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Verifies both x64 and ARM64 shippable Base OS ISOs and ESPs have valid ISO9660/El Torito headers, exact inventories, matching PE32+ architectures, and prints SHA-256 candidate digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
@@ -72,8 +75,8 @@ namespace Basalt.Verify
                 }
                 byte[] pvd = new byte[2048];
                 isoFs.Seek(16L * 2048L, SeekOrigin.Begin);
-                if (isoFs.Read(pvd, 0, pvd.Length) != pvd.Length ||
-                    pvd[0] != 1 ||
+                isoFs.ReadExactly(pvd);
+                if (pvd[0] != 1 ||
                     pvd[1] != (byte)'C' ||
                     pvd[2] != (byte)'D' ||
                     pvd[3] != (byte)'0' ||
@@ -363,11 +366,19 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"{fileName} size {bytes.Length} exceeds budget {maxBytes}");
             }
+            if (bytes.Length < 64)
+            {
+                throw new InvalidOperationException($"{fileName} truncated before DOS header (size={bytes.Length})");
+            }
             if (BitConverter.ToUInt16(bytes, 0) != 0x5A4D)
             {
                 throw new InvalidOperationException($"{fileName} missing MZ header");
             }
             int peOffset = BitConverter.ToInt32(bytes, 0x3C);
+            if (peOffset < 0 || (ulong)peOffset + 24UL > (ulong)bytes.Length)
+            {
+                throw new InvalidOperationException($"{fileName} invalid PE e_lfanew offset {peOffset}");
+            }
             if (BitConverter.ToUInt32(bytes, peOffset) != 0x00004550u)
             {
                 throw new InvalidOperationException($"{fileName} missing PE signature");
@@ -377,15 +388,20 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"{fileName} unexpected COFF Machine 0x{machine:X4} (expected 0x{expectedMachine:X4})");
             }
-            ushort optMagic = BitConverter.ToUInt16(bytes, peOffset + 24);
+            ushort sectionCount = BitConverter.ToUInt16(bytes, peOffset + 6);
+            ushort optHeaderSize = BitConverter.ToUInt16(bytes, peOffset + 20);
+            ulong optOffU = (ulong)peOffset + 24UL;
+            if (optHeaderSize < 60 || optOffU + optHeaderSize > (ulong)bytes.Length)
+            {
+                throw new InvalidOperationException($"{fileName} truncated PE32+ OptionalHeader (size={optHeaderSize})");
+            }
+            ushort optMagic = BitConverter.ToUInt16(bytes, (int)optOffU);
             if (optMagic != 0x020B)
             {
                 throw new InvalidOperationException($"{fileName} unexpected PE OptionalHeader Magic 0x{optMagic:X4} (expected 0x020B)");
             }
-            ushort sectionCount = BitConverter.ToUInt16(bytes, peOffset + 6);
-            ushort optHeaderSize = BitConverter.ToUInt16(bytes, peOffset + 20);
-            uint sectionAlign = BitConverter.ToUInt32(bytes, peOffset + 24 + 32);
-            uint sizeOfImage = BitConverter.ToUInt32(bytes, peOffset + 24 + 56);
+            uint sectionAlign = BitConverter.ToUInt32(bytes, (int)optOffU + 32);
+            uint sizeOfImage = BitConverter.ToUInt32(bytes, (int)optOffU + 56);
             if (sectionAlign < 4096)
             {
                 throw new InvalidOperationException($"{fileName} SectionAlignment {sectionAlign} < 4096");
@@ -394,7 +410,13 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"{fileName} SizeOfImage {sizeOfImage} exceeds 1 MB kernel image budget");
             }
-            int secTable = peOffset + 24 + optHeaderSize;
+            ulong secTableU = optOffU + optHeaderSize;
+            ulong secTableBytes = (ulong)sectionCount * 40UL;
+            if (secTableU > (ulong)bytes.Length || secTableBytes > (ulong)bytes.Length - secTableU)
+            {
+                throw new InvalidOperationException($"{fileName} truncated PE32+ section table ({sectionCount} sections)");
+            }
+            int secTable = (int)secTableU;
             for (int i = 0; i < sectionCount; i++)
             {
                 int off = secTable + (i * 40);
@@ -434,7 +456,8 @@ namespace Basalt.Verify
             ulong phOff = BitConverter.ToUInt64(bytes, 32);
             ushort phEntSize = BitConverter.ToUInt16(bytes, 54);
             ushort phNum = BitConverter.ToUInt16(bytes, 56);
-            if (phEntSize < 56 || phNum == 0 || phOff + ((ulong)phEntSize * phNum) > (ulong)bytes.Length)
+            ulong phTableBytes = checked((ulong)phEntSize * phNum);
+            if (phEntSize < 56 || phNum == 0 || phOff > (ulong)bytes.Length || phTableBytes > (ulong)bytes.Length - phOff)
             {
                 throw new InvalidOperationException($"{fileName} invalid ELF64 program header table");
             }

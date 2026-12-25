@@ -2763,6 +2763,7 @@ namespace Basalt.Verify
                             serialSockInstall,
                             ["file hash /system/keys/local-dev.pub"],
                             interCommandDelayMs: 600);
+                        long preInstallOff = GetSerialLogLength(serialInstall);
                         SendQmpCommandLines(
                             qmpSock,
                             [
@@ -2771,7 +2772,8 @@ namespace Basalt.Verify
                                 "install run target:nvme"
                             ],
                             interCommandDelayMs: 3500);
-                        Thread.Sleep(5000);
+                        WaitForSerialMarkerFromOffset(proc, serialInstall, "nvram_req", preInstallOff, 30000);
+                        long preTamperOff = GetSerialLogLength(serialInstall);
                         SendQmpCommandLines(
                             qmpSock,
                             [
@@ -2783,14 +2785,15 @@ namespace Basalt.Verify
                             ],
                             interCommandDelayMs: 3500);
                         otaHarness.WaitForHttpsResponses(2, 30000);
-                        Thread.Sleep(1500);
+                        WaitForSerialMarkerFromOffset(proc, serialInstall, "OTA bundle", preTamperOff, 20000);
+                        long preOtaOff = GetSerialLogLength(serialInstall);
                         SendQmpCommandLines(
                             qmpSock,
                             [
                                 "install update https://pkg.basalt.os/v1/ota-x64.bpkg target:nvme"
                             ]);
                         otaHarness.WaitForHttpsResponses(3, 45000);
-                        Thread.Sleep(5000);
+                        WaitForSerialMarkerFromOffset(proc, serialInstall, "ota_staged_trial", preOtaOff, 30000);
                         SendQmpCommandLines(qmpSock, ["system halt"]);
                         if (!proc.WaitForExit(25000))
                         {
@@ -5166,6 +5169,56 @@ namespace Basalt.Verify
                     File.Delete(qmpSock);
                 }
             }
+        }
+
+        /// <summary>Returns the current byte length of <paramref name="serialLog"/>, or 0 if it does not exist yet.</summary>
+        /// <param name="serialLog">Path to serial output log file.</param>
+        /// <returns>Current file length in bytes.</returns>
+        private static long GetSerialLogLength(string serialLog)
+        {
+            if (!File.Exists(serialLog))
+            {
+                return 0L;
+            }
+            using var fs = new FileStream(serialLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return fs.Length;
+        }
+
+        /// <summary>Polls <paramref name="serialLog"/> starting at <paramref name="startOffset"/> until <paramref name="marker"/> appears or <paramref name="timeoutMs"/> elapses.</summary>
+        /// <param name="proc">Running QEMU process.</param>
+        /// <param name="serialLog">Path to serial output log file.</param>
+        /// <param name="marker">Substring marker to wait for.</param>
+        /// <param name="startOffset">Byte offset captured before issuing the command.</param>
+        /// <param name="timeoutMs">Maximum wait milliseconds.</param>
+        private static void WaitForSerialMarkerFromOffset(Process proc, string serialLog, string marker, long startOffset, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (File.Exists(serialLog))
+                {
+                    using var fs = new FileStream(serialLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    if (fs.Length > startOffset)
+                    {
+                        fs.Seek(startOffset, SeekOrigin.Begin);
+                        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+                        if (sr.ReadToEnd().Contains(marker, StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+                    }
+                }
+                if (proc.HasExited)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"QEMU exited early with code {proc.ExitCode} before reaching '{marker}'");
+                }
+                Thread.Sleep(50);
+            }
+            string finalLog = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+            Console.Error.WriteLine(finalLog);
+            throw new InvalidOperationException($"QEMU timed out after {timeoutMs / 1000}s waiting for '{marker}'");
         }
 
         /// <summary>Polls <paramref name="serialLog"/> until <paramref name="marker"/> appears or <paramref name="timeoutMs"/> elapses.</summary>

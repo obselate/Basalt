@@ -11,17 +11,20 @@ namespace Basalt.Verify
     /// <summary>Validates docs/base-os-catalog.json against live repository projects, Base OS ESP binaries, console nouns, source anchors, and top-level docs.</summary>
     internal static class BaseOsCatalogAudit
     {
+        /// <summary>Finite timeout applied to catalog audit regular expressions.</summary>
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
         /// <summary>Matches the passing host test suite count banner in KernelTestsProgram.cs.</summary>
-        private static readonly Regex HostSuiteCountRx = new Regex(@"All\s+(\d+)\s+suites\s+passed", RegexOptions.Compiled);
+        private static readonly Regex HostSuiteCountRx = new Regex(@"All\s+(\d+)\s+suites\s+passed", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches literal noun completions inside CommandCompleter.MatchPrimaryNoun.</summary>
-        private static readonly Regex ConsoleNounLiteralRx = new Regex(@"MatchLiteralPrefix\(""([^""]+)""", RegexOptions.Compiled);
+        private static readonly Regex ConsoleNounLiteralRx = new Regex(@"MatchLiteralPrefix\(""([^""]+)""", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches valid lowercase kebab-case capability identifiers.</summary>
-        private static readonly Regex CapabilityIdRx = new Regex(@"^[a-z0-9-]+$", RegexOptions.Compiled);
+        private static readonly Regex CapabilityIdRx = new Regex(@"^[a-z0-9-]+$", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches prohibited IEC binary data-size suffixes inside the Base OS catalog JSON.</summary>
-        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.Compiled);
+        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Runs the complete Base OS catalog integrity and drift audit and optionally prints a grouped terminal status table.</summary>
         /// <param name="repoRoot">Repository root directory.</param>

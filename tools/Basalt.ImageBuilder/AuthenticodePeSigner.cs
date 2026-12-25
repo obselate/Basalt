@@ -4,7 +4,9 @@ using System.Formats.Asn1;
 using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 
 namespace Basalt.ImageBuilder
 {
@@ -116,14 +118,30 @@ namespace Basalt.ImageBuilder
         /// <summary>Active KEK RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
         private static RSAParameters KekKey = DevKekKey;
 
-        /// <summary>Active DB RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
-        private static RSAParameters DbKey = DevDbKey;
-
         /// <summary>True when external release PK and KEK credentials have been explicitly loaded.</summary>
         private static bool _hasCustomPkKek;
 
-        /// <summary>Active DB X.509v3 DER certificate (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
-        public static byte[] DbCertDer = DevDbCertDer;
+        /// <summary>Immutable snapshot pairing the active DB RSA-2048 signing key with its matching X.509v3 DER certificate.</summary>
+        private sealed class DbSigningSnapshot
+        {
+            /// <summary>Active DB RSA-2048 signing key parameters.</summary>
+            internal readonly RSAParameters Key;
+
+            /// <summary>Active DB X.509v3 DER certificate bytes.</summary>
+            internal readonly byte[] CertDer;
+
+            /// <summary>Initializes an immutable DB signing credential snapshot.</summary>
+            /// <param name="key">RSA-2048 signing key parameters.</param>
+            /// <param name="certDer">Matching X.509v3 DER certificate bytes.</param>
+            internal DbSigningSnapshot(RSAParameters key, byte[] certDer)
+            {
+                Key = key;
+                CertDer = certDer;
+            }
+        }
+
+        /// <summary>Immutable snapshot holding the active DB RSA-2048 signing key and DER certificate, swapped atomically.</summary>
+        private static DbSigningSnapshot _activeDb = new DbSigningSnapshot(DevDbKey, DevDbCertDer);
 
         /// <summary>When true, <see cref="SignPeFileInPlace"/> leaves PE32+ outputs deterministically unsigned for external signing.</summary>
         private static bool _unsignedOnly;
@@ -134,13 +152,20 @@ namespace Basalt.ImageBuilder
         /// <summary>Active PK-signed X.509v3 DER certificate for KEK.</summary>
         public static byte[] KekCertDer = DevKekCertDer;
 
+        /// <summary>Returns a defensive copy of the active DB X.509v3 DER certificate bytes.</summary>
+        /// <returns>Cloned DER-encoded X.509v3 certificate bytes.</returns>
+        public static byte[] GetDbCertDer()
+        {
+            return (byte[])Volatile.Read(ref _activeDb).CertDer.Clone();
+        }
+
         /// <summary>Replaces the active DB RSA-2048 signing key and DER certificate with validated external release credentials.</summary>
         /// <param name="dbKey">External 2048-bit RSA private key parameters.</param>
         /// <param name="dbCertDer">Matching X.509v3 DER certificate bytes.</param>
         internal static void SetActiveDbSigningKey(RSAParameters dbKey, byte[] dbCertDer)
         {
-            DbKey = dbKey;
-            DbCertDer = (byte[])dbCertDer.Clone();
+            ArgumentNullException.ThrowIfNull(dbCertDer);
+            Volatile.Write(ref _activeDb, new DbSigningSnapshot(dbKey, (byte[])dbCertDer.Clone()));
         }
 
         /// <summary>Replaces the active PK and KEK RSA-2048 signing keys and DER certificates with validated external release credentials.</summary>
@@ -171,9 +196,8 @@ namespace Basalt.ImageBuilder
             PkCertDer = DevPkCertDer;
             KekKey = DevKekKey;
             KekCertDer = DevKekCertDer;
-            DbKey = DevDbKey;
-            DbCertDer = DevDbCertDer;
             _hasCustomPkKek = false;
+            Volatile.Write(ref _activeDb, new DbSigningSnapshot(DevDbKey, DevDbCertDer));
             _unsignedOnly = false;
         }
 
@@ -191,7 +215,7 @@ namespace Basalt.ImageBuilder
 
         /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the active Basalt OS DB key.</summary>
         /// <returns>256-byte big-endian modulus array.</returns>
-        public static byte[] GetDbPublicModulus256() => NormalizeModulus256(DbKey.Modulus ?? throw new InvalidOperationException("Missing DB RSA modulus"));
+        public static byte[] GetDbPublicModulus256() => NormalizeModulus256(Volatile.Read(ref _activeDb).Key.Modulus ?? throw new InvalidOperationException("Missing DB RSA modulus"));
 
         /// <summary>Normalizes a big-endian RSA modulus into a zero-left-padded 256-byte array.</summary>
         /// <param name="src">Raw RSA modulus bytes.</param>
@@ -248,11 +272,13 @@ namespace Basalt.ImageBuilder
         /// <returns>256-byte RSA-2048 signature.</returns>
         public static byte[] SignSha256Pkcs1v15(byte[] data)
         {
+            ArgumentNullException.ThrowIfNull(data);
             if (_unsignedOnly)
             {
                 throw new InvalidOperationException("Cannot sign payload while --unsigned-only mode is active");
             }
-            using RSA rsa = RSA.Create(DbKey);
+            DbSigningSnapshot active = Volatile.Read(ref _activeDb);
+            using RSA rsa = RSA.Create(active.Key);
             return rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         }
 
@@ -260,6 +286,7 @@ namespace Basalt.ImageBuilder
         /// <param name="pePath">Absolute path to the PE32+ image to sign.</param>
         public static void SignPeFileInPlace(string pePath)
         {
+            ArgumentNullException.ThrowIfNull(pePath);
             if (_unsignedOnly)
             {
                 return;
@@ -274,6 +301,7 @@ namespace Basalt.ImageBuilder
         /// <returns>Signed PE32+ image bytes with 8-byte-aligned WIN_CERTIFICATE and updated PE CheckSum.</returns>
         public static byte[] SignPeBytes(byte[] peBytes)
         {
+            ArgumentNullException.ThrowIfNull(peBytes);
             byte[] digest = ComputePeAuthenticodeSha256(peBytes, out int peOff, out int optOff, out int unsignedLen);
             byte[] pkcs7 = BuildAuthenticodePkcs7(digest);
 
@@ -305,12 +333,14 @@ namespace Basalt.ImageBuilder
         /// <returns>True when Authenticode PE SHA-256 digest and PKCS#7 RSA-2048 signature are valid.</returns>
         public static bool VerifyPeBytes(byte[] signedPeBytes)
         {
+            ArgumentNullException.ThrowIfNull(signedPeBytes);
+            DbSigningSnapshot activeDb = Volatile.Read(ref _activeDb);
             if (signedPeBytes.Length < 256 || BitConverter.ToUInt16(signedPeBytes, 0) != 0x5A4D)
             {
                 return false;
             }
             int peOff = BitConverter.ToInt32(signedPeBytes, 0x3C);
-            if (peOff < 0 || peOff + 264 > signedPeBytes.Length || BitConverter.ToUInt32(signedPeBytes, peOff) != 0x00004550u)
+            if (peOff < 0 || (ulong)peOff + 264UL > (ulong)signedPeBytes.Length || BitConverter.ToUInt32(signedPeBytes, peOff) != 0x00004550u)
             {
                 return false;
             }
@@ -324,12 +354,14 @@ namespace Basalt.ImageBuilder
             {
                 return false;
             }
-            int certOff = (int)BitConverter.ToUInt32(signedPeBytes, optOff + 144);
-            int certSize = (int)BitConverter.ToUInt32(signedPeBytes, optOff + 148);
-            if (certOff < optOff + 152 || certSize < 16 || certOff + certSize > signedPeBytes.Length)
+            ulong certOffU = BitConverter.ToUInt32(signedPeBytes, optOff + 144);
+            ulong certSizeU = BitConverter.ToUInt32(signedPeBytes, optOff + 148);
+            if (certOffU < (ulong)(optOff + 152) || certSizeU < 16UL || certOffU + certSizeU > (ulong)signedPeBytes.Length)
             {
                 return false;
             }
+            int certOff = (int)certOffU;
+            int certSize = (int)certSizeU;
             uint winLen = BitConverter.ToUInt32(signedPeBytes, certOff);
             ushort rev = BitConverter.ToUInt16(signedPeBytes, certOff + 4);
             ushort typ = BitConverter.ToUInt16(signedPeBytes, certOff + 6);
@@ -413,7 +445,7 @@ namespace Basalt.ImageBuilder
                 {
                     AsnReader certWrap = sd.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
                     ReadOnlyMemory<byte> certBytes = certWrap.ReadEncodedValue();
-                    if (certWrap.HasData || !certBytes.Span.SequenceEqual(DbCertDer))
+                    if (certWrap.HasData || !certBytes.Span.SequenceEqual(activeDb.CertDer))
                     {
                         return false;
                     }
@@ -428,7 +460,7 @@ namespace Basalt.ImageBuilder
                 {
                     return false;
                 }
-                ExtractIssuerAndSerialDer(DbCertDer, out byte[] expectedIssuerDer, out byte[] expectedSerialDer);
+                ExtractIssuerAndSerialDer(Volatile.Read(ref _activeDb).CertDer, out byte[] expectedIssuerDer, out byte[] expectedSerialDer);
                 AsnReader issuerAndSerial = si.ReadSequence();
                 ReadOnlyMemory<byte> actualIssuerDer = issuerAndSerial.ReadEncodedValue();
                 ReadOnlyMemory<byte> actualSerialDer = issuerAndSerial.ReadEncodedValue();
@@ -486,7 +518,7 @@ namespace Basalt.ImageBuilder
                 byte[] setToVerify = authAttrEncoded.ToArray();
                 setToVerify[0] = 0x31;
 
-                using RSA rsa = RSA.Create(DbKey);
+                using RSA rsa = RSA.Create(activeDb.Key);
                 return rsa.VerifyData(setToVerify, sigBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             }
             catch (AsnContentException)
@@ -522,12 +554,13 @@ namespace Basalt.ImageBuilder
             out int optOffset,
             out int unsignedLen)
         {
+            ArgumentNullException.ThrowIfNull(peBytes);
             if (peBytes.Length < 256 || BitConverter.ToUInt16(peBytes, 0) != 0x5A4D)
             {
                 throw new InvalidOperationException("Not a valid MZ/PE32+ image");
             }
             peOffset = BitConverter.ToInt32(peBytes, 0x3C);
-            if (peOffset < 0 || peOffset + 264 > peBytes.Length || BitConverter.ToUInt32(peBytes, peOffset) != 0x00004550u)
+            if (peOffset < 0 || (ulong)peOffset + 264UL > (ulong)peBytes.Length || BitConverter.ToUInt32(peBytes, peOffset) != 0x00004550u)
             {
                 throw new InvalidOperationException("Invalid PE signature");
             }
@@ -540,47 +573,61 @@ namespace Basalt.ImageBuilder
             }
 
             int checksumOff = optOffset + 64;
-            int sizeOfHeaders = (int)BitConverter.ToUInt32(peBytes, optOffset + 60);
+            ulong sizeOfHeadersU = BitConverter.ToUInt32(peBytes, optOffset + 60);
             int secDirOff = optOffset + 144;
-            int existingCertOff = (int)BitConverter.ToUInt32(peBytes, secDirOff);
-            int existingCertSize = (int)BitConverter.ToUInt32(peBytes, secDirOff + 4);
-            unsignedLen = (existingCertOff > 0 && existingCertSize > 0 && existingCertOff + existingCertSize <= peBytes.Length)
-                ? existingCertOff
+            if (sizeOfHeadersU < (ulong)(secDirOff + 8) || sizeOfHeadersU > (ulong)peBytes.Length)
+            {
+                throw new InvalidOperationException("Invalid PE SizeOfHeaders");
+            }
+            int sizeOfHeaders = (int)sizeOfHeadersU;
+            ulong existingCertOffU = BitConverter.ToUInt32(peBytes, secDirOff);
+            ulong existingCertSizeU = BitConverter.ToUInt32(peBytes, secDirOff + 4);
+            unsignedLen = (existingCertOffU > 0UL && existingCertSizeU > 0UL && existingCertOffU + existingCertSizeU <= (ulong)peBytes.Length)
+                ? (int)existingCertOffU
                 : peBytes.Length;
+            if (sizeOfHeaders > unsignedLen)
+            {
+                throw new InvalidOperationException("PE SizeOfHeaders exceeds unsigned image length");
+            }
 
             using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             sha.AppendData(peBytes, 0, checksumOff);
             sha.AppendData(peBytes, checksumOff + 4, secDirOff - (checksumOff + 4));
             sha.AppendData(peBytes, secDirOff + 8, sizeOfHeaders - (secDirOff + 8));
 
-            int secTableOff = optOffset + optSize;
-            var sections = new List<(int RawPtr, int RawSize)>(sectionCount);
+            ulong secTableOffU = (ulong)optOffset + optSize;
+            if (secTableOffU + ((ulong)sectionCount * 40UL) > (ulong)peBytes.Length)
+            {
+                throw new InvalidOperationException("PE section table extends past image end");
+            }
+            int secTableOff = (int)secTableOffU;
+            var sections = new List<(ulong RawPtr, ulong RawSize)>(sectionCount);
             for (int i = 0; i < sectionCount; i++)
             {
                 int sh = secTableOff + (i * 40);
-                int rawSize = (int)BitConverter.ToUInt32(peBytes, sh + 16);
-                int rawPtr = (int)BitConverter.ToUInt32(peBytes, sh + 20);
-                if (rawSize > 0)
+                ulong rawSize = BitConverter.ToUInt32(peBytes, sh + 16);
+                ulong rawPtr = BitConverter.ToUInt32(peBytes, sh + 20);
+                if (rawSize > 0UL)
                 {
                     sections.Add((rawPtr, rawSize));
                 }
             }
             sections.Sort((a, b) => a.RawPtr.CompareTo(b.RawPtr));
 
-            int sumOfBytesHashed = sizeOfHeaders;
-            foreach ((int rawPtr, int rawSize) in sections)
+            ulong sumOfBytesHashed = (ulong)sizeOfHeaders;
+            foreach ((ulong rawPtr, ulong rawSize) in sections)
             {
-                if (rawPtr + rawSize > unsignedLen)
+                if (rawPtr + rawSize > (ulong)unsignedLen)
                 {
                     throw new InvalidOperationException("PE section extends past image end");
                 }
-                sha.AppendData(peBytes, rawPtr, rawSize);
+                sha.AppendData(peBytes, (int)rawPtr, (int)rawSize);
                 sumOfBytesHashed += rawSize;
             }
 
-            if (unsignedLen > sumOfBytesHashed)
+            if ((ulong)unsignedLen > sumOfBytesHashed)
             {
-                sha.AppendData(peBytes, sumOfBytesHashed, unsignedLen - sumOfBytesHashed);
+                sha.AppendData(peBytes, (int)sumOfBytesHashed, unsignedLen - (int)sumOfBytesHashed);
             }
             return sha.GetHashAndReset();
         }
@@ -590,6 +637,19 @@ namespace Basalt.ImageBuilder
         /// <returns>Complete EFI_SIGNATURE_LIST byte payload.</returns>
         public static byte[] BuildEfiX509SignatureList(byte[] certDer)
         {
+            ArgumentNullException.ThrowIfNull(certDer);
+            try
+            {
+                using X509Certificate2 parsed = X509CertificateLoader.LoadCertificate(certDer);
+                if (parsed.Version != 3 || parsed.RawData.Length != certDer.Length)
+                {
+                    throw new ArgumentException("Certificate must be an exact DER-encoded X.509v3 certificate", nameof(certDer));
+                }
+            }
+            catch (CryptographicException ex)
+            {
+                throw new ArgumentException("Invalid DER-encoded X.509v3 certificate", nameof(certDer), ex);
+            }
             int sigSize = 16 + certDer.Length;
             int listSize = 28 + sigSize;
             byte[] esl = new byte[listSize];
@@ -620,6 +680,10 @@ namespace Basalt.ImageBuilder
             string signerIssuerCn,
             ulong signerSerial)
         {
+            ArgumentNullException.ThrowIfNull(variableName);
+            ArgumentNullException.ThrowIfNull(eslPayload);
+            ArgumentNullException.ThrowIfNull(signerCertDer);
+            ArgumentNullException.ThrowIfNull(signerIssuerCn);
             byte[] efiTime = new byte[16];
             WriteU16Le(efiTime, 0, 2026);
             efiTime[2] = 1;
@@ -658,9 +722,11 @@ namespace Basalt.ImageBuilder
         /// <param name="secBootDir">Output directory (e.g. artifacts/secboot).</param>
         public static void EmitSecureBootArtifacts(string secBootDir)
         {
+            ArgumentNullException.ThrowIfNull(secBootDir);
+            byte[] activeDbCert = Volatile.Read(ref _activeDb).CertDer;
             Directory.CreateDirectory(secBootDir);
-            byte[] dbEsl = BuildEfiX509SignatureList(DbCertDer);
-            File.WriteAllBytes(Path.Combine(secBootDir, "db.cer"), DbCertDer);
+            byte[] dbEsl = BuildEfiX509SignatureList(activeDbCert);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.cer"), activeDbCert);
             File.WriteAllBytes(Path.Combine(secBootDir, "db.esl"), dbEsl);
 
             if (ReleaseSigningProvider.IsReleaseModeActive && !_hasCustomPkKek)
@@ -798,8 +864,9 @@ namespace Basalt.ImageBuilder
             }
             byte[] authAttrSetDer = authAttrSetWriter.Encode();
 
+            DbSigningSnapshot activeDb = Volatile.Read(ref _activeDb);
             byte[] sigBytes;
-            using (RSA rsa = RSA.Create(DbKey))
+            using (RSA rsa = RSA.Create(activeDb.Key))
             {
                 sigBytes = rsa.SignData(authAttrSetDer, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             }
@@ -829,13 +896,13 @@ namespace Basalt.ImageBuilder
                     }
                     using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
                     {
-                        w.WriteEncodedValue(DbCertDer);
+                        w.WriteEncodedValue(activeDb.CertDer);
                     }
                     using (w.PushSetOf())
                     using (w.PushSequence())
                     {
                         w.WriteInteger(1);
-                        ExtractIssuerAndSerialDer(DbCertDer, out byte[] issuerDer, out byte[] serialDer);
+                        ExtractIssuerAndSerialDer(activeDb.CertDer, out byte[] issuerDer, out byte[] serialDer);
                         using (w.PushSequence())
                         {
                             w.WriteEncodedValue(issuerDer);

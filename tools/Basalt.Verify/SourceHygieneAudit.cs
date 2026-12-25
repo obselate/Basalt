@@ -9,11 +9,14 @@ namespace Basalt.Verify
     /// <summary>Reports Ring-0 source footprint metrics and enforces zero non-XML comments, XML doc punctuation hygiene, and standard human data-size units.</summary>
     internal static class SourceHygieneAudit
     {
+        /// <summary>Finite timeout applied to source hygiene regular expressions.</summary>
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
         /// <summary>Matches prohibited IEC binary data-size suffixes across source and XML documentation.</summary>
-        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.Compiled);
+        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches repository source file paths referenced inside THIRD-PARTY-NOTICES.txt.</summary>
-        private static readonly Regex NoticePathRx = new Regex(@"\b(?:user|tools)/[A-Za-z0-9_./-]+\.(?:cs|gs)\b", RegexOptions.Compiled);
+        private static readonly Regex NoticePathRx = new Regex(@"\b(?:user|tools)/[A-Za-z0-9_./-]+\.(?:cs|gs)\b", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Logs Ring-0 line metrics and verifies comment, XML punctuation, and notice path rules across src/, user/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>

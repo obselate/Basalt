@@ -596,6 +596,37 @@ namespace Basalt.Kernel.Tests
             Assert(SipServiceProtocol.FsOpAbortWriteStream == 27U, "FsOpAbortWriteStream mismatch");
             Assert(KindAppStdio.OffBootUtcSec == 0x30UL && KindAppStdio.OffBootUtcTsc == 0x38UL &&
                 KindAppStdio.OffUtcFlags == 0x40UL && KindAppStdio.OffPlatformExt == 0x80UL, "KindAppStdio UTC/PlatformExt offsets mismatch");
+            Assert(KindAppStdio.StatusFlagExited == 1U && KindAppStdio.StatusFlagStdinTruncated == 2U &&
+                KindAppStdio.StatusFlagStdoutTruncated == 4U, "KindAppStdio truncation status flags mismatch");
+
+            BasaltVaAllocator.ResetForHostTest();
+            const ulong oneTb = 1024UL * 1024UL * 1024UL * 1024UL;
+            ulong vaOver = BasaltVaAllocator.Allocate(3UL * oneTb);
+            Assert(vaOver == 0UL, "BasaltVaAllocator must reject 3 TB request exceeding WindowLimit");
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "Failed 3 TB allocation must not advance cursor");
+            ulong vaOk = BasaltVaAllocator.Allocate(65536UL);
+            Assert(vaOk == BasaltVaAllocator.WindowBase, "BasaltVaAllocator must allocate valid 64 KB region");
+            BasaltVaAllocator.Release(vaOk, 65536UL);
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "BasaltVaAllocator release must shrink cursor back");
+            BasaltVaAllocator.Release(BasaltVaAllocator.WindowBase, 3UL * oneTb);
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "BasaltVaAllocator release with > WindowLimit stride must be ignored");
+
+            byte[] u64Buf = new byte[8];
+            Assert(SipServiceProtocol.TryWriteU64Le(u64Buf, 0, 0x0102030405060708UL), "TryWriteU64Le valid write must succeed");
+            Assert(SipServiceProtocol.TryReadU64Le(u64Buf, 0, out ulong u64Val) && u64Val == 0x0102030405060708UL, "TryReadU64Le roundtrip mismatch");
+            Assert(SipServiceProtocol.ReadU64Le(u64Buf, 0) == 0x0102030405060708UL, "SipServiceProtocol U64 LE roundtrip mismatch");
+            Assert(SipServiceProtocol.ReadU64Le(null, 0) == 0UL, "ReadU64Le must return 0 on null buffer");
+            Assert(SipServiceProtocol.ReadU64Le(u64Buf, -1) == 0UL, "ReadU64Le must return 0 on negative offset");
+            Assert(SipServiceProtocol.ReadU64Le(u64Buf, 1) == 0UL, "ReadU64Le must return 0 on short buffer");
+            Assert(!SipServiceProtocol.TryReadU64Le(null, 0, out _), "TryReadU64Le must reject null buffer");
+            Assert(!SipServiceProtocol.TryReadU64Le(u64Buf, -1, out _), "TryReadU64Le must reject negative offset");
+            Assert(!SipServiceProtocol.TryReadU64Le(u64Buf, 1, out _), "TryReadU64Le must reject out-of-bounds offset");
+            Assert(!SipServiceProtocol.TryWriteU64Le(null, 0, 1UL), "TryWriteU64Le must reject null buffer");
+            Assert(!SipServiceProtocol.TryWriteU64Le(u64Buf, -1, 1UL), "TryWriteU64Le must reject negative offset");
+            Assert(!SipServiceProtocol.TryWriteU64Le(u64Buf, 1, 0xDEADBEEFUL), "TryWriteU64Le must reject out-of-bounds offset");
+            SipServiceProtocol.WriteU64Le(null, 0, 1UL);
+            SipServiceProtocol.WriteU64Le(u64Buf, 1, 0xDEADBEEFUL);
+            Assert(SipServiceProtocol.ReadU64Le(u64Buf, 0) == 0x0102030405060708UL, "OOB WriteU64Le must leave buffer unchanged");
 
             Assert(!ServiceRequest.IsValidRingPathRange(ulong.MaxValue - 2UL, 3UL), "IsValidRingPathRange must reject 64-bit wraparound");
             Assert(!ServiceRequest.IsValidRingPathRange(4096UL, 1UL), "IsValidRingPathRange must reject offsets at or past 4096");

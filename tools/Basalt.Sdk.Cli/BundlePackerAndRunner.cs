@@ -207,16 +207,31 @@ namespace Basalt.Sdk.Cli
             {
                 throw new InvalidOperationException($"Not a valid .bpkg archive: {inputBpkgPath}");
             }
+            ulong rawLen = (ulong)raw.Length;
             uint fileCount = BitConverter.ToUInt32(raw, 12);
+            ulong dirBytes = checked((ulong)fileCount * 128UL);
+            if (dirBytes > rawLen - BpkgBundleBuilder.HeaderBytes)
+            {
+                throw new InvalidOperationException($"Invalid .bpkg v2 directory table size ({fileCount} entries) in {inputBpkgPath}");
+            }
             List<BpkgFileEntry> entries = new List<BpkgFileEntry>();
             string manifestVersion = string.Empty;
             for (int i = 0; i < (int)fileCount; i++)
             {
-                int dirOff = (int)BpkgBundleBuilder.HeaderBytes + (i * 128);
+                ulong dirOffU = BpkgBundleBuilder.HeaderBytes + ((ulong)i * 128UL);
+                if (dirOffU + 128UL > rawLen)
+                {
+                    throw new InvalidOperationException($"Truncated .bpkg v2 directory entry {i} in {inputBpkgPath}");
+                }
+                int dirOff = (int)dirOffU;
                 ulong dataOff = BitConverter.ToUInt64(raw, dirOff + 0x00);
                 ulong dataLen = BitConverter.ToUInt64(raw, dirOff + 0x08);
                 ushort pathLen = BitConverter.ToUInt16(raw, dirOff + 0x30);
                 ushort flags = BitConverter.ToUInt16(raw, dirOff + 0x32);
+                if (pathLen > 64 || dataOff > rawLen || dataLen > rawLen - dataOff)
+                {
+                    throw new InvalidOperationException($"Corrupt .bpkg v2 directory entry {i} bounds in {inputBpkgPath}");
+                }
                 string path = Encoding.UTF8.GetString(raw, dirOff + 0x40, pathLen);
                 if (string.Equals(path, "signature.sig", StringComparison.Ordinal))
                 {

@@ -305,6 +305,24 @@ namespace Basalt.Kernel.Tests
                 Array.Empty<byte>(),
                 string.Empty);
             Assert(BitConverter.ToUInt64(dep, 0) == BpkgBundleBuilder.ArchiveMagic, "acme.dep archive magic mismatch");
+
+            byte[] unknownLongMan = Encoding.UTF8.GetBytes(
+                "{\"id\":\"acme.dep\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.DEP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"extra_note\":\"" +
+                new string('x', 96) + "\"}");
+            byte[] depLong = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", stubExe, 1),
+                    new BpkgFileEntry("manifest.json", unknownLongMan, 0)
+                ],
+                BpkgBundleBuilder.TierPublisher,
+                1800000108UL,
+                0UL,
+                BpkgBundleBuilder.AcmeKeyAEdSeed,
+                BpkgBundleBuilder.AcmeKeyAMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
+                string.Empty);
+            Assert(BitConverter.ToUInt64(depLong, 0) == BpkgBundleBuilder.ArchiveMagic, "Manifest with long unknown field archive magic mismatch");
         }
 
         /// <summary>Asserts <paramref name="condition"/> and throws on failure.</summary>

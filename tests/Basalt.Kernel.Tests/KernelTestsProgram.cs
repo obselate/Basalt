@@ -1570,6 +1570,7 @@ namespace Basalt.Kernel.Tests
             {
                 AcpiIommu.ParseMcfgTable(mp, (uint)mcfg.Length);
             }
+            baseline = PhysicalAllocator.FreeFrameCount;
 
             PhysicalAllocator.MaxPhysicalAddress = 0x0000_0080_0000_0000UL;
             uint found = PciConfig.DiscoverEndpoints(maxBusToScan: 0);
@@ -3133,7 +3134,9 @@ namespace Basalt.Kernel.Tests
             }
             iort[9] = (byte)(0 - iortSum);
 
+            ulong totalBeforeAcpiParse = PhysicalAllocator.TotalFrameCount;
             Assert(AcpiIommu.ParseFromRsdp(rsdpPhys), "Suite 22 AcpiIommu.ParseFromRsdp failed");
+            baseline -= totalBeforeAcpiParse - PhysicalAllocator.TotalFrameCount;
             Assert(AcpiIommu.McfgFound && AcpiIommu.IortFound, "Suite 22 expected MCFG and IORT found");
             Assert(AcpiIommu.SmmuV3Count == 1u && AcpiIommu.IortPciMappingCount == 1u,
                 $"Suite 22 unexpected SMMUv3/mapping counts ({AcpiIommu.SmmuV3Count}/{AcpiIommu.IortPciMappingCount})");

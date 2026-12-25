@@ -554,6 +554,10 @@ namespace Basalt.ImageBuilder
                 fileHashes[i] = MlDsa87Signer.Shake256(sorted[i].Data, 32);
                 byte[] rec = new byte[104];
                 byte[] pathBytes = Encoding.UTF8.GetBytes(sorted[i].Path);
+                if (pathBytes.Length < 1 || pathBytes.Length > 63)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(payloadEntries), $"Bundle entry path UTF-8 length {pathBytes.Length} must be between 1 and 63 bytes: {sorted[i].Path}");
+                }
                 Buffer.BlockCopy(pathBytes, 0, rec, 0, pathBytes.Length);
                 BitConverter.TryWriteBytes(rec.AsSpan(64, 8), (ulong)sorted[i].Data.Length);
                 Buffer.BlockCopy(fileHashes[i], 0, rec, 72, 32);

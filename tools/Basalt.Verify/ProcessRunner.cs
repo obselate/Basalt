@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading.Tasks;
 
 namespace Basalt.Verify
 {
@@ -50,9 +51,12 @@ namespace Basalt.Verify
                 psi.ArgumentList.Add(arg);
             }
             using Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch {fileName}");
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
             proc.WaitForExit();
+            Task.WaitAll(stdoutTask, stderrTask);
+            string stdout = stdoutTask.Result;
+            string stderr = stderrTask.Result;
             if (proc.ExitCode != 0)
             {
                 throw new InvalidOperationException($"{fileName} exited with code {proc.ExitCode}: {stderr}");

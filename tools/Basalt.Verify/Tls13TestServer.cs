@@ -9,7 +9,7 @@ using System.Text;
 namespace Basalt.Verify
 {
     /// <summary>Self-contained RFC 8446 TLS 1.3 server with pure-C# X25519/Ed25519 and DER X.509v3 certificate generation for verifying Basalt NET.EXE over raw TCP streams.</summary>
-    internal sealed class Tls13TestServer
+    internal sealed class Tls13TestServer : IDisposable
     {
         /// <summary>Ed25519/Curve25519 prime p = 2^255 - 19.</summary>
         private static readonly BigInteger CurveP = (BigInteger.One << 255) - 19;
@@ -92,11 +92,22 @@ namespace Basalt.Verify
         /// <summary>Buffered incoming TCP stream bytes awaiting complete TLS records.</summary>
         private readonly MemoryStream _rxBuf = new MemoryStream();
 
+        /// <summary>Read cursor inside <see cref="_rxBuf"/> indicating consumed bytes pending compaction.</summary>
+        private int _rxReadOffset;
+
         /// <summary>Buffered plaintext HTTP request bytes received after TLS handshake completion.</summary>
         private readonly MemoryStream _httpReqBuf = new MemoryStream();
 
         /// <summary>Active TLS 1.3 handshake transcript buffer.</summary>
         private readonly MemoryStream _transcript = new MemoryStream();
+
+        /// <summary>Releases internal memory stream buffers held by this TLS server instance.</summary>
+        public void Dispose()
+        {
+            _rxBuf.Dispose();
+            _httpReqBuf.Dispose();
+            _transcript.Dispose();
+        }
 
         /// <summary>Current session state (0=await CH, 1=await client Finished, 2=app data, 3=done).</summary>
         private int _state;
@@ -161,19 +172,24 @@ namespace Basalt.Verify
             _rxBuf.Write(incoming);
 
             using var outStream = new MemoryStream();
-            byte[] raw = _rxBuf.ToArray();
-            int off = 0;
-
-            while (off + 5 <= raw.Length)
+            if (!_rxBuf.TryGetBuffer(out ArraySegment<byte> rxSeg) || rxSeg.Array == null)
             {
-                byte recType = raw[off];
-                int recLen = (raw[off + 3] << 8) | raw[off + 4];
-                if (off + 5 + recLen > raw.Length)
+                return Array.Empty<byte>();
+            }
+            byte[] bufArr = rxSeg.Array;
+            int totalLen = rxSeg.Count;
+            int off = _rxReadOffset;
+
+            while (off + 5 <= totalLen)
+            {
+                byte recType = bufArr[rxSeg.Offset + off];
+                int recLen = (bufArr[rxSeg.Offset + off + 3] << 8) | bufArr[rxSeg.Offset + off + 4];
+                if (off + 5 + recLen > totalLen)
                 {
                     break;
                 }
-                byte[] recHdr = raw[off..(off + 5)];
-                byte[] recBody = raw[(off + 5)..(off + 5 + recLen)];
+                byte[] recHdr = bufArr[(rxSeg.Offset + off)..(rxSeg.Offset + off + 5)];
+                byte[] recBody = bufArr[(rxSeg.Offset + off + 5)..(rxSeg.Offset + off + 5 + recLen)];
                 off += 5 + recLen;
 
                 if (recType == 20)
@@ -246,10 +262,21 @@ namespace Basalt.Verify
                 }
             }
 
-            _rxBuf.SetLength(0);
-            if (off < raw.Length)
+            if (off >= totalLen)
             {
-                _rxBuf.Write(raw, off, raw.Length - off);
+                _rxBuf.SetLength(0);
+                _rxReadOffset = 0;
+            }
+            else if (off >= Math.Max(4096, _rxBuf.Capacity / 2))
+            {
+                int remaining = totalLen - off;
+                Buffer.BlockCopy(bufArr, rxSeg.Offset + off, bufArr, rxSeg.Offset, remaining);
+                _rxBuf.SetLength(remaining);
+                _rxReadOffset = 0;
+            }
+            else
+            {
+                _rxReadOffset = off;
             }
             return outStream.ToArray();
         }
@@ -272,12 +299,28 @@ namespace Basalt.Verify
             byte[] chExact = chMsg[..(4 + bodyLen)];
 
             int pos = 4 + 2 + 32;
+            if (pos >= chExact.Length)
+            {
+                return false;
+            }
             int sidLen = chExact[pos++];
+            if (pos + sidLen > chExact.Length)
+            {
+                return false;
+            }
             byte[] sessionId = chExact[pos..(pos + sidLen)];
             pos += sidLen;
 
+            if (pos + 2 > chExact.Length)
+            {
+                return false;
+            }
             int csLen = (chExact[pos] << 8) | chExact[pos + 1];
             pos += 2;
+            if (pos + csLen > chExact.Length)
+            {
+                return false;
+            }
             ushort selectedCipher = 0;
             for (int i = 0; i + 1 < csLen; i += 2)
             {
@@ -295,21 +338,33 @@ namespace Basalt.Verify
             }
             _cipherSuite = selectedCipher;
 
-            int compLen = chExact[pos++];
-            pos += compLen;
-            if (pos + 2 > chExact.Length)
+            if (pos >= chExact.Length)
             {
                 return false;
             }
+            int compLen = chExact[pos++];
+            if (pos + compLen > chExact.Length || pos + 2 > chExact.Length)
+            {
+                return false;
+            }
+            pos += compLen;
             int extTotal = (chExact[pos] << 8) | chExact[pos + 1];
             pos += 2;
+            if (extTotal > chExact.Length - pos)
+            {
+                return false;
+            }
             int extEnd = pos + extTotal;
             byte[]? clientX25519Pub = null;
-            while (pos + 4 <= extEnd && pos + 4 <= chExact.Length)
+            while (pos + 4 <= extEnd)
             {
                 ushort eType = (ushort)((chExact[pos] << 8) | chExact[pos + 1]);
                 int eLen = (chExact[pos + 2] << 8) | chExact[pos + 3];
                 pos += 4;
+                if (eLen > extEnd - pos)
+                {
+                    return false;
+                }
                 if (eType == 0x0033 && eLen >= 38)
                 {
                     int ksPos = pos + 2;
@@ -319,7 +374,11 @@ namespace Basalt.Verify
                         ushort grp = (ushort)((chExact[ksPos] << 8) | chExact[ksPos + 1]);
                         int kLen = (chExact[ksPos + 2] << 8) | chExact[ksPos + 3];
                         ksPos += 4;
-                        if (grp == 0x001D && kLen == 32 && ksPos + 32 <= ksEnd)
+                        if (kLen > ksEnd - ksPos)
+                        {
+                            return false;
+                        }
+                        if (grp == 0x001D && kLen == 32)
                         {
                             clientX25519Pub = chExact[ksPos..(ksPos + 32)];
                             break;

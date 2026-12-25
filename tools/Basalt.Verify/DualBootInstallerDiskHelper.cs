@@ -1436,16 +1436,17 @@ namespace Basalt.Verify
 
             uint EnsureDir(string dirPath)
             {
-                if (dirClusters.TryGetValue(dirPath, out uint existing))
+                string normalized = string.Join('/', dirPath.Split('/', StringSplitOptions.RemoveEmptyEntries));
+                if (dirClusters.TryGetValue(normalized, out uint existing))
                 {
                     return existing;
                 }
-                int slash = dirPath.LastIndexOf('/');
-                string parentPath = slash >= 0 ? dirPath.Substring(0, slash) : string.Empty;
-                string leaf = slash >= 0 ? dirPath.Substring(slash + 1) : dirPath;
+                int slash = normalized.LastIndexOf('/');
+                string parentPath = slash >= 0 ? normalized.Substring(0, slash) : string.Empty;
+                string leaf = slash >= 0 ? normalized.Substring(slash + 1) : normalized;
                 uint parentCl = EnsureDir(parentPath);
                 uint newCl = AllocDirCluster();
-                dirClusters[dirPath] = newCl;
+                dirClusters[normalized] = newCl;
                 var stream = new List<byte>();
                 stream.AddRange(BuildShortEntry(Encoding.ASCII.GetBytes(".          "), 0x10, newCl, 0u));
                 stream.AddRange(BuildShortEntry(Encoding.ASCII.GetBytes("..         "), 0x10, parentCl == rootCl ? 0u : parentCl, 0u));

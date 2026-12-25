@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using Basalt.ImageBuilder;
 using Basalt.Sdk.Cli;
 
@@ -15,9 +16,41 @@ namespace Basalt.Kernel.Tests
         {
             VerifyEd448TorsionAndNonCanonicalRejections(seed);
             VerifyMlDsa87BoundaryAndHintRejections(seed);
+            VerifyConcurrentEd448AndMlDsa87Verification();
             VerifyAuthenticodeAdversarialMutations(seed);
             VerifySdkManifestAdversarialCorpus();
             Console.WriteLine($"[HOST-TEST] Ring-3 crypto, Authenticode, and manifest adversarial fuzzer ok (seed=0x{seed:X16})");
+        }
+
+        /// <summary>Verifies parallel multi-threaded Ed448 and ML-DSA-87 signature verification produces zero spurious failures.</summary>
+        private static void VerifyConcurrentEd448AndMlDsa87Verification()
+        {
+            byte[] edSeed = new byte[57];
+            byte[] mlSeed = new byte[32];
+            for (int i = 0; i < edSeed.Length; i++)
+            {
+                edSeed[i] = (byte)(0x21 + i);
+            }
+            for (int i = 0; i < mlSeed.Length; i++)
+            {
+                mlSeed[i] = (byte)(0x55 + i);
+            }
+            byte[] msg = Encoding.ASCII.GetBytes("basalt-concurrent-crypto-verify");
+            byte[] edPub = BpkgBundleBuilder.Ed448PublicFromSeed(edSeed);
+            byte[] edSig = BpkgBundleBuilder.Ed448Sign(edSeed, msg);
+            byte[] mlPub = MlDsa87Signer.KeyGenFromSeed(mlSeed);
+            byte[] mlSig = MlDsa87Signer.SignFromSeed(mlSeed, msg);
+            int failures = 0;
+            Parallel.For(0, 16, idx =>
+            {
+                bool edOk = BpkgBundleBuilder.Ed448Verify(edPub, msg, edSig);
+                bool mlOk = MlDsa87Signer.Verify(mlPub, msg, mlSig);
+                if (!edOk || !mlOk)
+                {
+                    System.Threading.Interlocked.Increment(ref failures);
+                }
+            });
+            Assert(failures == 0, $"Concurrent Ed448/ML-DSA-87 verification reported {failures} failures");
         }
 
         /// <summary>Verifies Ed448 rejects all four small-order torsion points, non-canonical coordinates and scalars, and random signature mutations.</summary>

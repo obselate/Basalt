@@ -9,23 +9,26 @@ namespace Basalt.Verify
     /// <summary>Checks source code against the kernel development rules.</summary>
     internal static class InvariantCodeAudit
     {
+        /// <summary>Finite timeout applied to invariant audit regular expressions.</summary>
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
         /// <summary>Matches prohibited stac or clac SMAP bypass instructions.</summary>
-        private static readonly Regex SmapBypassRx = new Regex(@"\b(stac|clac)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SmapBypassRx = new Regex(@"\b(stac|clac)\b", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches prohibited legacy 8254 PIT, CMOS RTC, or PS/2 port I/O calls.</summary>
-        private static readonly Regex LegacyPortIoRx = new Regex(@"\b(OutByte|InByte)\s*\(\s*0x(40|42|43|60|64|70|71)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex LegacyPortIoRx = new Regex(@"\b(OutByte|InByte)\s*\(\s*0x(40|42|43|60|64|70|71)\b", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches prohibited single-core global scratch stack symbols.</summary>
-        private static readonly Regex GlobalScratchSymbolsRx = new Regex(@"\b(BasaltScratchUserRsp|BasaltSyscallStackTop|BasaltKernelRunnerRsp)\b", RegexOptions.Compiled);
+        private static readonly Regex GlobalScratchSymbolsRx = new Regex(@"\b(BasaltScratchUserRsp|BasaltSyscallStackTop|BasaltKernelRunnerRsp)\b", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches prohibited internal naming tokens in non-test filenames, directories, staged binaries, and type declarations.</summary>
-        private static readonly Regex BannedNamingTokensRx = new Regex(@"(wave|smoke|probe|oracle|stage[0-9]|proof|off[_-]?the[_-]?shelf|third[_-]?party)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex BannedNamingTokensRx = new Regex(@"(wave|smoke|probe|oracle|stage[0-9]|proof|off[_-]?the[_-]?shelf|third[_-]?party)", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches prohibited non-kernel test, verification, benchmark, fuzz, or chaos tokens in src/Basalt.Kernel filenames and type names.</summary>
-        private static readonly Regex KernelPurityBannedRx = new Regex(@"(check|test|verify|bench|fuzz|chaos|qual|selftest)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex KernelPurityBannedRx = new Regex(@"(check|test|verify|bench|fuzz|chaos|qual|selftest)", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Matches package, class, struct, interface, or enum declarations in C# and G# source files.</summary>
-        private static readonly Regex TypeOrPackageDeclRx = new Regex(@"^\s*(?:(?:public|internal|private|protected|static|shared|open|abstract|sealed|partial|unsafe|readonly|ref)\s+)*(package|class|struct|interface|enum)\s+([A-Za-z0-9_.]+)", RegexOptions.Compiled);
+        private static readonly Regex TypeOrPackageDeclRx = new Regex(@"^\s*(?:(?:public|internal|private|protected|static|shared|open|abstract|sealed|partial|unsafe|readonly|ref)\s+)*(package|class|struct|interface|enum)\s+([A-Za-z0-9_.]+)", RegexOptions.NonBacktracking, RegexTimeout);
 
         /// <summary>Runs every static engineering-invariant rule and throws if any rule is violated.</summary>
         /// <param name="repoRoot">Repository root directory.</param>

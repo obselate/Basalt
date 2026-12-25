@@ -29,6 +29,8 @@ namespace Basalt.Kernel.Tests
             TestThreadLifecycleAndDispatchGuards();
             TestVmoWxDualMappingAliasRejection(resetKernelWorld);
             TestCloseRegistrationOverflowAndFullTableSafety(resetKernelWorld);
+            TestVmoFragmentedSpanVerification(resetKernelWorld);
+            TestEventPortHashLookupAndChurn(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -491,6 +493,95 @@ namespace Basalt.Kernel.Tests
 
             TaskManager.DestroyHostTask(parent);
             Assert(KernelAudit.VerifyAll().Passed, "Final audit failed after close-registration test");
+        }
+
+        /// <summary>Verifies F18 single-pass VMO contiguous span verification across 256 fragmented mappings including gap rejection and full unmap.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestVmoFragmentedSpanVerification(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            const int SegCount = 256;
+            ulong totalBytes = (ulong)SegCount * PageTables.Page4K;
+            Assert(VmoStore.Create(task, totalBytes, 0UL, out ulong vmo) == KernelStatus.Ok, "Fragmented VMO create failed");
+            Assert(VmoStore.Grant(task, vmo, RightsMask.Read | RightsMask.Write | RightsMask.Map, out ulong vmoGrant) == KernelStatus.Ok, "Fragmented VMO grant failed");
+            ulong baseVa = 0x0000_0080_1000_0000UL;
+            for (int i = 0; i < SegCount; i++)
+            {
+                ulong off = (ulong)i * PageTables.Page4K;
+                ulong handle = (i & 1) == 0 ? vmo : vmoGrant;
+                Assert(VmoStore.Map(task, 0, handle, baseVa + off, off, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, $"Map segment {i} failed");
+            }
+            Assert(VmoStore.Map(task, 0, vmo, baseVa, 0UL, totalBytes, MapProt.Read, out _) == KernelStatus.Busy, "Duplicate non-replace map must reject with Busy");
+            Assert(VmoStore.Map(task, 0, vmoGrant, baseVa, 0UL, totalBytes, MapProt.None, out _) == KernelStatus.AccessDenied, "Derived unmap spanning root entries must reject with AccessDenied");
+            Assert(VmoStore.Map(task, 0, vmo, baseVa, PageTables.Page4K, totalBytes - PageTables.Page4K, MapProt.None, out _) == KernelStatus.InvalidArgument, "Mismatched VMO page offset unmap must reject");
+            Assert(VmoStore.Map(task, 0, vmo, baseVa, 0UL, totalBytes, MapProt.None, out _) == KernelStatus.Ok, "Single-pass unmap across 256 fragmented segments failed");
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after fragmented VMO span test");
+        }
+
+        /// <summary>Verifies F55 open-addressed EventPort binding lookup, duplicate rejection, and backward-shift unbind across 128 endpoints.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestEventPortHashLookupAndChurn(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong portRing) == KernelStatus.Ok, "Port ring VMO create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(task, task, portRing, 64u, out ulong portRx, out ulong portTx) == KernelStatus.Ok, "Port channel create failed");
+            _ = portTx;
+
+            const int EpCount = 128;
+            ulong[] eps = new ulong[EpCount];
+            for (int i = 0; i < EpCount; i++)
+            {
+                Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong ring) == KernelStatus.Ok, $"Ring {i} create failed");
+                Assert(ChannelStore.CreateCrossTaskChannel(task, task, ring, 16u, out eps[i], out _) == KernelStatus.Ok, $"Channel {i} create failed");
+                Assert(EventPortStore.DispatchPortControl(task, portRx, eps[i], (ulong)PortEvents.Readable, WaitMode.PortBind, (ulong)(i + 1), 0UL, 0UL) == KernelStatus.Ok, $"PortBind {i} failed");
+            }
+            Assert(EventPortStore.DispatchPortControl(task, portRx, eps[64], (ulong)PortEvents.Readable, WaitMode.PortBind, 999UL, 0UL, 0UL) == KernelStatus.Ok, "Idempotent re-bind must succeed via hash lookup");
+
+            uint[] epIds = new uint[EpCount];
+            uint portEpId = 0u;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(TaskManager.TryResolveHandleLocked(task, portRx, ObjectKind.Channel, out CapabilitySlot* pSlot), "Resolve portRx failed");
+                portEpId = pSlot->ObjectId;
+                for (int i = 0; i < EpCount; i++)
+                {
+                    Assert(TaskManager.TryResolveHandleLocked(task, eps[i], ObjectKind.Channel, out CapabilitySlot* eSlot), $"Resolve ep {i} failed");
+                    epIds[i] = eSlot->ObjectId;
+                    Assert(EventPortStore.HasEndpointBindings(epIds[i]), $"Endpoint {i} missing binding");
+                }
+                Assert(EventPortStore.AuditBindingsLocked() == 0UL, "EventPort audit failed after 128 binds");
+                IrqSpinLock.Release(tlk, tok);
+            }
+
+            for (int i = 0; i < EpCount; i += 2)
+            {
+                Assert(EventPortStore.DispatchPortControl(task, portRx, eps[i], 0UL, WaitMode.PortUnbind, 0UL, 0UL, 0UL) == KernelStatus.Ok, $"PortUnbind even {i} failed");
+                Assert(EventPortStore.DispatchPortControl(task, portRx, eps[i], 0UL, WaitMode.PortUnbind, 0UL, 0UL, 0UL) == KernelStatus.Ok, $"Idempotent PortUnbind even {i} must return Ok");
+                Assert(!EventPortStore.HasEndpointBindings(epIds[i]), $"Even endpoint {i} still bound after unbind");
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(EventPortStore.AuditBindingsLocked() == 0UL, "EventPort audit failed after even backward-shift unbinds");
+                for (int i = 1; i < EpCount; i += 2)
+                {
+                    Assert(EventPortStore.HasEndpointBindings(epIds[i]), $"Odd endpoint {i} lost binding after even backward-shift deletes");
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+            for (int i = 1; i < EpCount; i += 2)
+            {
+                Assert(EventPortStore.DispatchPortControl(task, portRx, eps[i], 0UL, WaitMode.PortUnbind, 0UL, 0UL, 0UL) == KernelStatus.Ok, $"PortUnbind odd {i} failed");
+                Assert(!EventPortStore.HasEndpointBindings(epIds[i]), $"Odd endpoint {i} still bound after unbind");
+            }
+            Assert(!EventPortStore.HasPortBindings(portEpId), "Port still has bindings after unbinding all 128 endpoints");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after EventPort hash lookup test");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

@@ -80,7 +80,7 @@ namespace Basalt.Verify
                 for (int i = 1; i < parts.Length; i++)
                 {
                     int eq = parts[i].IndexOf('=');
-                    if (eq > 0 && eq < parts[i].Length - 1)
+                    if (eq > 0)
                     {
                         string key = parts[i].Substring(0, eq);
                         string val = parts[i].Substring(eq + 1);
