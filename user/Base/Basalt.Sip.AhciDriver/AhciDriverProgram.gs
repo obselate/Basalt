@@ -8,6 +8,9 @@ public shared class AhciDriverProgram {
     /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008002000000UL
 
+    /// Single-page scratch virtual address for verifying client-registered DMA buffer VMO bounds.
+    private const BufProbeVaddr uint64 = 0x0000008002600000UL
+
     /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008002700000UL
 
@@ -163,6 +166,7 @@ public shared class AhciDriverProgram {
         let bufVmo = [120]uint64{}
         let bufPages = [120]uint64{}
         let bufIova = [120]uint64{}
+        let bufRights = [120]uint64{}
 
         var running = true
         while running {
@@ -239,7 +243,7 @@ public shared class AhciDriverProgram {
                 if clientEp[s] != 0UL {
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                         clientIsAdmin[s] = 0U
-                        CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                        CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova, bufRights)
                         didWork = true
                     } else {
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
@@ -285,6 +289,7 @@ public shared class AhciDriverProgram {
                                 bufVmo,
                                 bufPages,
                                 bufIova,
+                                bufRights,
                                 out r0,
                                 out r1,
                                 out r2,
@@ -332,7 +337,7 @@ public shared class AhciDriverProgram {
                     while s < MaxClients {
                         if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                             clientIsAdmin[s] = 0U
-                            CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                            CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova, bufRights)
                         }
                         s = s + 1
                     }
@@ -345,7 +350,7 @@ public shared class AhciDriverProgram {
         var c int32 = 0
         while c < MaxClients {
             if clientEp[c] != 0UL {
-                CloseClientSession(devCap, c, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                CloseClientSession(devCap, c, clientEp, clientRingVmo, bufVmo, bufPages, bufIova, bufRights)
             }
             c = c + 1
         }
@@ -445,6 +450,7 @@ public shared class AhciDriverProgram {
     /// @param bufVmo Flat 120-entry table of registered client DMA VMO handles.
     /// @param bufPages Flat 120-entry table of registered DMA buffer page counts.
     /// @param bufIova Flat 120-entry table of bound non-identity IOVAs.
+    /// @param bufRights Flat 120-entry table of registered DMA buffer direction rights.
     /// @param outR0 Receives response Res0.
     /// @param outR1 Receives response Res1.
     /// @param outR2 Receives response Res2.
@@ -475,6 +481,7 @@ public shared class AhciDriverProgram {
         bufVmo[]uint64,
         bufPages[]uint64,
         bufIova[]uint64,
+        bufRights[]uint64,
         out outR0 uint64,
         out outR1 uint64,
         out outR2 uint64,
@@ -588,6 +595,24 @@ public shared class AhciDriverProgram {
                 return SipServiceProtocol.RpcErrNoSpace
             }
 
+            let mapProt = if (dmaRights & SipAbi.DmaWrite) != 0UL {
+                SipAbi.ProtReadWrite
+            } else {
+                SipAbi.ProtRead
+            }
+            var probeMapped uint64 = 0UL
+            let lastPageOff = (pageCount - 1UL) * 4096UL
+            if SipAbi.VmoMap(0UL, vmoHandle, BufProbeVaddr, lastPageOff, 4096UL, mapProt, out probeMapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let _ = SipAbi.VmoUnmap(0UL, vmoHandle, BufProbeVaddr, lastPageOff, 4096UL)
+            if SipAbi.VmoMap(0UL, vmoHandle, BufProbeVaddr, 0x200000UL, 4096UL, mapProt, out probeMapped) == 0L {
+                let _ = SipAbi.VmoUnmap(0UL, vmoHandle, BufProbeVaddr, 0x200000UL, 4096UL)
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+
             let iova = ClientDmaIovaBase + (uint64(sessionSlot) * 0x10000000UL) + (uint64(freeIdx) * 0x200000UL)
             if SipAbi.IommuBindVmo(devCap, vmoHandle, iova, dmaRights) != 0L {
                 let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
@@ -597,6 +622,7 @@ public shared class AhciDriverProgram {
             bufVmo[baseSlot + freeIdx] = vmoHandle
             bufPages[baseSlot + freeIdx] = pageCount
             bufIova[baseSlot + freeIdx] = iova
+            bufRights[baseSlot + freeIdx] = dmaRights
             outR0 = uint64(freeIdx)
             outR1 = iova
             return SipServiceProtocol.RpcOk
@@ -615,6 +641,7 @@ public shared class AhciDriverProgram {
             bufVmo[flat] = 0UL
             bufPages[flat] = 0UL
             bufIova[flat] = 0UL
+            bufRights[flat] = 0UL
             return SipServiceProtocol.RpcOk
         }
 
@@ -651,11 +678,17 @@ public shared class AhciDriverProgram {
                 return SipServiceProtocol.RpcErrNotFound
             }
             let pagesNeeded = (arg3 + 7UL) >> 3
-            if arg1 + pagesNeeded > bufPages[flat] {
+            if arg1 > bufPages[flat] || pagesNeeded > (bufPages[flat] - arg1) {
                 return SipServiceProtocol.RpcErrInvalid
             }
 
             let isWrite = opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite
+            if isWrite && (bufRights[flat] & SipAbi.DmaRead) == 0UL {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if !isWrite && (bufRights[flat] & SipAbi.DmaWrite) == 0UL {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectorsPerCmd = AhciController.MaxPrdtPages * 8UL
             var remBlocks = arg3
             var curLba = if isRawRead || isRawWrite {
@@ -722,6 +755,7 @@ public shared class AhciDriverProgram {
     /// @param bufVmo Flat registered DMA buffer VMO table.
     /// @param bufPages Flat registered DMA buffer page count table.
     /// @param bufIova Flat registered DMA buffer IOVA table.
+    /// @param bufRights Flat registered DMA buffer direction rights table.
     private func CloseClientSession(
         devCap uint64,
         slot int32,
@@ -729,7 +763,8 @@ public shared class AhciDriverProgram {
         clientRingVmo[]uint64,
         bufVmo[]uint64,
         bufPages[]uint64,
-        bufIova[]uint64
+        bufIova[]uint64,
+        bufRights[]uint64
     ) void {
         let baseSlot = slot * MaxBufsPerClient
         var b int32 = 0
@@ -741,6 +776,7 @@ public shared class AhciDriverProgram {
                 bufVmo[flat] = 0UL
                 bufPages[flat] = 0UL
                 bufIova[flat] = 0UL
+                bufRights[flat] = 0UL
             }
             b = b + 1
         }

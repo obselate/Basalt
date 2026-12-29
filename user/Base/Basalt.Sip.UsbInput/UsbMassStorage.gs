@@ -380,7 +380,7 @@ public shared class UsbMassStorage {
                 return SipServiceProtocol.RpcErrNotFound
             }
             let pagesNeeded = (arg3 + 7UL) >> 3
-            if (arg1 + pagesNeeded) > _bufPages[flat] {
+            if arg1 > _bufPages[flat] || pagesNeeded > (_bufPages[flat] - arg1) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let isWrite = opCode == SipServiceProtocol.BlkOpWriteBlocks
@@ -453,7 +453,12 @@ public shared class UsbMassStorage {
         let totalSectors512 = totalDeviceBlocks * scale512
         TotalBlocks512 = totalSectors512
         let bounceVirt = _ownerDmaVirt + OffBounce
-        if !TransferSectors512(0UL, 8U, false) {
+        let hdrSectors512 = if scale512 > 1UL {
+            uint32(scale512 * 2UL)
+        } else {
+            8U
+        }
+        if !TransferSectors512(0UL, hdrSectors512, false) {
             return false
         }
         if totalSectors512 >= 32768UL && SipAbi.ReadU64(bounceVirt) == SipServiceProtocol.BasaltFsSuperblockMagic {

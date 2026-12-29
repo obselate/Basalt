@@ -576,7 +576,7 @@ public class DirectoryTree {
         outKind = 0U
         var curBlk = headBlk
         var hops int32 = 0
-        while curBlk != 0UL && hops < 128 {
+        while curBlk != 0UL && uint64(hops) < _alloc.TotalBlocks4K {
             var slot int32 = -1
             if !_cache.ReadBlock(curBlk, out slot) {
                 return false
@@ -854,7 +854,7 @@ public class DirectoryTree {
     private func DeferFreeLeafChain(headBlk uint64) void {
         var cur = headBlk
         var hops int32 = 0
-        while cur != 0UL && hops < 128 {
+        while cur != 0UL && uint64(hops) < _alloc.TotalBlocks4K {
             var nextBlk uint64 = 0UL
             var slot int32 = -1
             if _cache.ReadBlock(cur, out slot) {
@@ -883,7 +883,7 @@ public class DirectoryTree {
     ) void {
         var cur = headBlk
         var hops int32 = 0
-        while cur != 0UL && !truncated && hops < 128 {
+        while cur != 0UL && !truncated && uint64(hops) < _alloc.TotalBlocks4K {
             var slot int32 = -1
             if !_cache.ReadBlock(cur, out slot) {
                 return
@@ -970,7 +970,7 @@ public class DirectoryTree {
     ) void {
         var cur = headBlk
         var hops int32 = 0
-        while cur != 0UL && !hitLimit && hops < 128 {
+        while cur != 0UL && !hitLimit && uint64(hops) < _alloc.TotalBlocks4K {
             var slot int32 = -1
             if !_cache.ReadBlock(cur, out slot) {
                 return

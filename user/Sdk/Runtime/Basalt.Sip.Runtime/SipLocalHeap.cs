@@ -287,7 +287,9 @@ namespace Basalt.Sip.Runtime
                 return;
             }
             ulong addr = (ulong)ptr;
-            if (addr < SegmentArenaBase || addr >= 0x0000_0048_0000_0000UL)
+            ulong minSegAddr = SegmentArenaBase + (ulong)sizeof(HeapBlockHeader);
+            ulong minLargeAddr = LargeArenaBase + (ulong)sizeof(LargeBlockHeader);
+            if (!((addr >= minSegAddr && addr < LargeMetaBase) || (addr >= minLargeAddr && addr < LargeArenaLimit)))
             {
                 return;
             }
@@ -318,7 +320,7 @@ namespace Basalt.Sip.Runtime
                 LargeBlockHeader* lhdr = (LargeBlockHeader*)((byte*)ptr - sizeof(LargeBlockHeader));
                 ulong vmo = lhdr->VmoHandle;
                 ulong vaddr = (ulong)lhdr;
-                if (vmo != 0UL && blockSize >= Page4K)
+                if (vmo != 0UL && blockSize >= Page4K && vaddr >= LargeArenaBase)
                 {
                     long unmapSt = Syscall6(1UL, 0UL, vmo, vaddr, 0UL, blockSize, 0UL, out _, out _);
                     if (unmapSt == 0L)
@@ -778,8 +780,12 @@ namespace Basalt.Sip.Runtime
         private static byte* AllocLargeVmoLocked(ulong alignedPayload)
         {
             ulong rawTotal = alignedPayload + (ulong)sizeof(LargeBlockHeader);
+            if (rawTotal < alignedPayload)
+            {
+                return null;
+            }
             ulong vmoBytes = (rawTotal + Page4K - 1UL) & ~(Page4K - 1UL);
-            if (vmoBytes < rawTotal)
+            if (vmoBytes < rawTotal || vmoBytes == 0UL)
             {
                 return null;
             }

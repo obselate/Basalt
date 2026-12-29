@@ -95,13 +95,19 @@ public class InodeTree {
     }
 
     /// Allocates the next available inode identifier, reusing recently unlinked IDs before advancing <see cref="NextInodeId"/> or scanning the radix tree.
-    /// @returns Allocated one-based inode identifier, or 0 if exhausted.
+    /// @returns Allocated one-based inode identifier, or 0 if exhausted or an I/O error occurred.
     public func AllocateInodeId() uint32 {
         while _freeTop > 0 {
             _freeTop = _freeTop - 1
             let cand = _freeStack[_freeTop]
-            if cand > 6U && cand <= MaxInodeId && ReadInodeKind(cand) == KindFree {
-                return cand
+            if cand > 6U && cand <= MaxInodeId {
+                var kind uint32 = 0U
+                if !TryReadInodeKind(cand, out kind) {
+                    return 0U
+                }
+                if kind == KindFree {
+                    return cand
+                }
             }
         }
         if NextInodeId <= uint64(MaxInodeId) {
@@ -113,7 +119,7 @@ public class InodeTree {
     }
 
     /// Scans the inode radix tree starting from <see cref="_scanCursor"/> to reclaim any free inode slot once <see cref="NextInodeId"/> reaches <see cref="MaxInodeId"/>.
-    /// @returns Available inode identifier (> 6), or 0 when every slot is occupied.
+    /// @returns Available inode identifier (> 6), or 0 when every slot is occupied or an I/O error occurred.
     private func ScanForFreeInode() uint32 {
         var scanned uint32 = 0U
         let total = MaxInodeId - 6U
@@ -123,7 +129,11 @@ public class InodeTree {
             _scanCursor
         }
         while scanned < total {
-            if ReadInodeKind(cur) == KindFree {
+            var kind uint32 = 0U
+            if !TryReadInodeKind(cur, out kind) {
+                return 0U
+            }
+            if kind == KindFree {
                 _scanCursor = if cur >= MaxInodeId {
                     7U
                 } else {
@@ -199,6 +209,46 @@ public class InodeTree {
             return false
         }
         outRecVaddr = _cache.SlotVaddr(outSlot) + (idx0 * RecordSize)
+        return true
+    }
+
+    /// Reads the kind field of <paramref name="inodeId"/>, distinguishing genuine sparse free slots from metadata I/O read failures.
+    /// @param inodeId One-based inode identifier.
+    /// @param outKind Receives the inode kind (KindFree, KindDirectory, or KindFile) when returning true.
+    /// @returns True when the inode kind was determined without I/O error, or false on invalid input or read failure.
+    private func TryReadInodeKind(inodeId uint32, out outKind uint32) bool {
+        outKind = KindFree
+        if inodeId == 0U || inodeId > MaxInodeId || RootBlk == 0UL {
+            return false
+        }
+        let idx2 = uint64(inodeId >> 14)
+        let idx1 = uint64((inodeId >> 5) & 511U)
+        let idx0 = uint64(inodeId & 31U)
+
+        var l2Slot int32 = -1
+        if !_cache.ReadBlock(RootBlk, out l2Slot) {
+            return false
+        }
+        let l1Blk = SipAbi.ReadU64(_cache.SlotVaddr(l2Slot) + (idx2 * 8UL))
+        if l1Blk == 0UL {
+            outKind = KindFree
+            return true
+        }
+        var l1Slot int32 = -1
+        if !_cache.ReadBlock(l1Blk, out l1Slot) {
+            return false
+        }
+        let leafBlk = SipAbi.ReadU64(_cache.SlotVaddr(l1Slot) + (idx1 * 8UL))
+        if leafBlk == 0UL {
+            outKind = KindFree
+            return true
+        }
+        var leafSlot int32 = -1
+        if !_cache.ReadBlock(leafBlk, out leafSlot) {
+            return false
+        }
+        let recVaddr = _cache.SlotVaddr(leafSlot) + (idx0 * RecordSize)
+        outKind = SipAbi.ReadU32(recVaddr + 0x08UL)
         return true
     }
 

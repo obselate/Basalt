@@ -419,21 +419,26 @@ public class BasaltFsVolume {
     /// @param clientSlot Zero-based client session slot index.
     public func OnClientDisconnected(clientSlot int32) void {
         if _streams.AbortClientStreams(clientSlot, _metaCache, _alloc) {
-            let _ = CommitMetadataAtomic()
+            if !CommitMetadataAtomic() {
+                let _ = RemountFromDisk()
+            }
         }
     }
 
     /// Aborts one uncommitted write stream owned by <paramref name="clientSlot"/> and reclaims its deferred extents.
     /// @param clientSlot Calling client session slot index.
     /// @param streamId One-based write stream identifier.
-    /// @returns RpcOk when aborted cleanly, or RpcErrInvalid when the stream is not owned by the caller.
+    /// @returns RpcOk when aborted cleanly, RpcErrInvalid when the stream is not owned by the caller, or RpcErrIo on commit failure.
     public func AbortWriteStream(clientSlot int32, streamId uint64) int32 {
         let s = _streams.ValidateOwner(streamId, clientSlot)
         if s < 0 {
             return SipServiceProtocol.RpcErrInvalid
         }
         _streams.AbortSlot(s, _metaCache, _alloc)
-        let _ = CommitMetadataAtomic()
+        if !CommitMetadataAtomic() {
+            let _ = RemountFromDisk()
+            return SipServiceProtocol.RpcErrIo
+        }
         return SipServiceProtocol.RpcOk
     }
 
@@ -788,6 +793,9 @@ public class BasaltFsVolume {
         }
         let st = CreateDirectoryInternal(parentInodeId, PathScratchBase, nameLen, 0U, out outInodeId)
         if st != SipServiceProtocol.RpcOk {
+            if st == SipServiceProtocol.RpcErrIo {
+                let _ = RemountFromDisk()
+            }
             return st
         }
         if !FinishMutationCommit(flags) {
@@ -1155,7 +1163,8 @@ public class BasaltFsVolume {
         }
 
         let parentRec = [16]uint64{}
-        if !_inodes.CopyInodeOut(parentInodeId, parentRec) {
+        let parentOk = _inodes.CopyInodeOut(parentInodeId, parentRec)
+        if !parentOk || uint32(parentRec[1] & 0xFFFFFFFFUL) != InodeTree.KindDirectory {
             SipHeap.Release(parentRec)
             _streams.AbortSlot(slot, _metaCache, _alloc)
             return SipServiceProtocol.RpcErrNotFound
@@ -1645,17 +1654,33 @@ public class BasaltFsVolume {
                 repRec[q] = 0UL
                 q = q + 1
             }
-            let _ = _inodes.WriteInodeCow(existId, repRec)
+            if !_inodes.WriteInodeCow(existId, repRec) {
+                SipHeap.Release(repRec)
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
             _inodes.RecycleInodeId(existId)
             SipHeap.Release(repRec)
             var dstDirRootRep = dstRec[5]
             var rmRep uint32 = 0U
-            let _ = _dirs.RemoveChild(ref dstDirRootRep, PathScratchBase, nameLen, out rmRep)
+            if !_dirs.RemoveChild(ref dstDirRootRep, PathScratchBase, nameLen, out rmRep) {
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
             dstRec[5] = dstDirRootRep
             if dstRec[3] > 0UL {
                 dstRec[3] = dstRec[3] - 1UL
             }
-            let _ = _inodes.WriteInodeCow(dstParentId, dstRec)
+            if !_inodes.WriteInodeCow(dstParentId, dstRec) {
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
         }
 
         let oldRec = [16]uint64{}
@@ -1675,7 +1700,13 @@ public class BasaltFsVolume {
                 return SipServiceProtocol.RpcErrIo
             }
             dstRec[5] = dirRoot
-            let _ = _inodes.WriteInodeCow(dstParentId, dstRec)
+            if !_inodes.WriteInodeCow(dstParentId, dstRec) {
+                SipHeap.Release(oldRec)
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
         } else {
             if !_inodes.CopyInodeOut(oldParentId, oldRec) {
                 SipHeap.Release(oldRec)
@@ -1695,7 +1726,13 @@ public class BasaltFsVolume {
                 oldRec[3] = oldRec[3] - 1UL
             }
             oldRec[5] = oldRoot
-            let _ = _inodes.WriteInodeCow(oldParentId, oldRec)
+            if !_inodes.WriteInodeCow(oldParentId, oldRec) {
+                SipHeap.Release(oldRec)
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
 
             var newRoot = dstRec[5]
             if !_dirs.InsertChild(ref newRoot, PathScratchBase, nameLen, targetInodeId, kind) {
@@ -1707,10 +1744,22 @@ public class BasaltFsVolume {
             }
             dstRec[3] = dstRec[3] + 1UL
             dstRec[5] = newRoot
-            let _ = _inodes.WriteInodeCow(dstParentId, dstRec)
+            if !_inodes.WriteInodeCow(dstParentId, dstRec) {
+                SipHeap.Release(oldRec)
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
 
             targetRec[2] = uint64(dstParentId)
-            let _ = _inodes.WriteInodeCow(targetInodeId, targetRec)
+            if !_inodes.WriteInodeCow(targetInodeId, targetRec) {
+                SipHeap.Release(oldRec)
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                let _ = RemountFromDisk()
+                return SipServiceProtocol.RpcErrIo
+            }
         }
 
         SipHeap.Release(oldRec)

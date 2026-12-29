@@ -809,8 +809,18 @@ public shared class HttpsClient {
     /// @param len Header byte length.
     /// @returns Parsed numeric status code (e.g. 200), or 0 if malformed.
     private func ParseHttpStatus(buf uint64, len uint32) uint32 {
+        if len < 12U || !StartsWithIgnoreCase(buf, len, "http/1.") {
+            return 0U
+        }
         var sp uint32 = 0U
-        while sp < len && SipAbi.ReadU8(buf + uint64(sp)) != 0x20U {
+        while sp < len {
+            let b = SipAbi.ReadU8(buf + uint64(sp))
+            if b == 0x20U {
+                break
+            }
+            if b == 0x0DU || b == 0x0AU {
+                return 0U
+            }
             sp = sp + 1U
         }
         if (sp + 3U) >= len {

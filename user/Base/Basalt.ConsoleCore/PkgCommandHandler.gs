@@ -870,11 +870,24 @@ public shared class PkgCommandHandler {
             result.SetError("Failed to allocate pack VMOs")
             return
         }
-        if !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.DirRingVaddr, line, idOff, idLen) ||
-            !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, exeGrant) || !SipServiceProtocol.SendHandleBlocking(
-            exec.Ctx.DirEp,
-            outGrant
-        ) {
+        var transferOk = SipServiceProtocol.WriteRingPathSlice(exec.Ctx.DirRingVaddr, line, idOff, idLen)
+        if transferOk {
+            transferOk = SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, exeGrant)
+            if transferOk {
+                exeGrant = 0UL
+                transferOk = SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, outGrant)
+                if transferOk {
+                    outGrant = 0UL
+                }
+            }
+        }
+        if !transferOk {
+            if exeGrant != 0UL {
+                let _ = SipAbi.CapRevoke(exeGrant, 1UL)
+            }
+            if outGrant != 0UL {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+            }
             let _ = SipAbi.CapRevoke(outVmo, 1UL)
             let _ = SipAbi.CapRevoke(exeVmo, 1UL)
             result.SetError("SUP.DIR pack transfer failed")

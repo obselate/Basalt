@@ -67,6 +67,9 @@ public shared class Tls13Client {
     /// True once write traffic encryption is active.
     private var _writeEncrypted bool = false
 
+    /// True once the TLS 1.3 handshake has completed and application traffic keys are active.
+    private var _handshakeDone bool = false
+
     /// True once close_notify or clean TCP EOF has been observed.
     private var _eof bool = false
 
@@ -378,6 +381,7 @@ public shared class Tls13Client {
         _writeSeq = 0UL
         _readEncrypted = false
         _writeEncrypted = false
+        _handshakeDone = false
         _eof = false
         _appUnreadOff = 0U
         _appUnreadLen = 0U
@@ -454,6 +458,10 @@ public shared class Tls13Client {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         let shMsgLen = 4U + ReadBe24Addr(shAddr + 1UL)
+        if hsLen != shMsgLen {
+            TcpConnection.Close()
+            return SipServiceProtocol.RpcErrTlsHandshakeFailed
+        }
         var cipherSuite uint16 = 0U
         if !ParseServerHello(shAddr, shMsgLen, flags, out cipherSuite, _serverPub) {
             TcpConnection.Close()
@@ -583,6 +591,10 @@ public shared class Tls13Client {
             }
             bufOff = bufOff + totalMsg
         }
+        if bufOff != bufLen {
+            TcpConnection.Close()
+            return SipServiceProtocol.RpcErrTlsHandshakeFailed
+        }
 
         Sha256And512.TranscriptSnapshot(_thSfin)
 
@@ -609,6 +621,7 @@ public shared class Tls13Client {
         DeriveTrafficKeyIv(_cAppTraffic, _writeKey, _writeIv, _keyLen)
         _readSeq = 0UL
         _writeSeq = 0UL
+        _handshakeDone = true
         return SipServiceProtocol.RpcOk
     }
 
@@ -712,6 +725,7 @@ public shared class Tls13Client {
             SipAbi.WriteU8(alertBuf + 1UL, 0U)
             let _ = SendEncryptedRecord(21U, alertBuf, 2U)
         }
+        _handshakeDone = false
         TcpConnection.Close()
     }
 
@@ -1057,7 +1071,7 @@ public shared class Tls13Client {
         }
 
         if !_readEncrypted || recType == 20U {
-            if recType == 20U && (recLen != 1U || SipAbi.ReadU8(WorkVaddr + OffRecBuf) != 1U) {
+            if recType == 20U && (_handshakeDone || recLen != 1U || SipAbi.ReadU8(WorkVaddr + OffRecBuf) != 1U) {
                 return SipServiceProtocol.RpcErrTlsHandshakeFailed
             }
             outType = recType
@@ -1118,6 +1132,9 @@ public shared class Tls13Client {
         }
         outType = SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(end - 1U))
         outLen = end - 1U
+        if outType == 22U && outLen == 0U {
+            return SipServiceProtocol.RpcErrTlsHandshakeFailed
+        }
         return SipServiceProtocol.RpcOk
     }
 

@@ -53,6 +53,9 @@ public class AllocationGroupAllocator {
     /// Reusable 4-slot scratch array for self-contained CoW bootstrap bit carving.
     private let _tmpPickedBits[]uint64
 
+    /// True while PrepareCommitBitmaps is materializing CoW group bitmaps so newly deferred extents are appended without mutating already-visited entries.
+    private var _preparingCommit bool
+
     /// Initializes a new allocation group allocator bound to <paramref name="cache"/>.
     /// @param cache Resident zero-copy metadata block cache.
     public init(cache MetadataBlockCache) {
@@ -67,6 +70,7 @@ public class AllocationGroupAllocator {
         _deferCount = [256]uint64{}
         _deferLen = 0
         _tmpPickedBits = [4]uint64{}
+        _preparingCommit = false
     }
 
     /// Initializes a fresh volume's 2-level group descriptor tree and Group 0 bitmap in 5 blocks (blocks 0..4), leaving groups 1..N-1 lazy.
@@ -91,6 +95,7 @@ public class AllocationGroupAllocator {
         AllocatedBlocks4K = 5UL
         _nextGroup = 0UL
         _deferLen = 0
+        _preparingCommit = false
 
         var rootSlot int32 = -1
         var leafSlot int32 = -1
@@ -158,6 +163,7 @@ public class AllocationGroupAllocator {
         AllocatedBlocks4K = allocatedBlocks4K
         _nextGroup = 0UL
         _deferLen = 0
+        _preparingCommit = false
     }
 
     /// Records a freed disk extent so its bits are cleared only inside new CoW bitmaps at transaction commit time, growing storage dynamically with zero drops.
@@ -167,7 +173,7 @@ public class AllocationGroupAllocator {
         if startBlk < 2UL || count == 0UL {
             return
         }
-        if _deferLen > 0 {
+        if !_preparingCommit && _deferLen > 0 {
             let prevIdx = _deferLen - 1
             if (_deferStart[prevIdx] + _deferCount[prevIdx]) == startBlk {
                 _deferCount[prevIdx] = _deferCount[prevIdx] + count
@@ -247,6 +253,7 @@ public class AllocationGroupAllocator {
     /// Clears the uncommitted deferred-free list (used when discarding uncommitted state on remount or tear).
     public func ClearDeferred() void {
         _deferLen = 0
+        _preparingCommit = false
     }
 
     /// Updates the roving allocation group hint to <paramref name="groupIdx"/> when in bounds, or resets to group 0.
@@ -357,6 +364,7 @@ public class AllocationGroupAllocator {
         if _deferLen == 0 {
             return true
         }
+        _preparingCommit = true
         var i int32 = 0
         while i < _deferLen {
             let start = _deferStart[i]
@@ -369,6 +377,7 @@ public class AllocationGroupAllocator {
                     var bmpSlot int32 = -1
                     var leafSlot int32 = -1
                     if !EnsureGroupBitmapCow(g, out leafSlot, out bmpSlot) {
+                        _preparingCommit = false
                         return false
                     }
                     g = g + 1UL
@@ -376,6 +385,7 @@ public class AllocationGroupAllocator {
             }
             i = i + 1
         }
+        _preparingCommit = false
         SortAndCoalesceDeferred()
 
         i = 0
