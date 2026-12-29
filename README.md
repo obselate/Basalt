@@ -21,6 +21,14 @@ Basalt boots through UEFI to a text console. The kernel is written in C# and the
 > [!WARNING]
 > **Pre-release.** Run Basalt in a disposable VM with no physical disks or production networks attached. Release downloads are signed with release keys. Images you build from source use development keys that anyone can derive from the code. Leave your firmware keys unchanged.
 
+## Optional Packages
+
+A list of all the optional packages that are public and ready to use in Basalt
+
+| Package | Link | Description |
+| --- | --- | --- |
+| basalt-desktop | [basalt-desktop](https://github.com/obselate/basalt-desktop) | The Official Basalt desktop package |
+
 ## Development status
 
 | Area | What works today | Still in development |
