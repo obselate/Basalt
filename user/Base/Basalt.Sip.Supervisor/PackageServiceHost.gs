@@ -219,6 +219,15 @@ public shared class PackageServiceHost {
     /// Per-package declarative media format counts.
     private var _pkgMediaCounts[]int32 = [16]int32{}
 
+    /// Per-package declared `requires[]` dependency ID byte pool (16 * 4 * 48 bytes).
+    private var _pkgReqIds[]uint8 = [3072]uint8{}
+
+    /// Per-package declared `requires[]` dependency ID byte lengths (16 * 4 slots).
+    private var _pkgReqLens[]int32 = [64]int32{}
+
+    /// Per-package declared `requires[]` dependency counts (0..4).
+    private var _pkgReqCounts[]int32 = [16]int32{}
+
     /// Per-package 64-bit signer key fingerprint.
     private var _pkgSignerFps[]uint64 = [16]uint64{}
 
@@ -386,17 +395,15 @@ public shared class PackageServiceHost {
     /// @param pkgSlot Installed package table index.
     /// @returns True when all required auto-start service dependencies are active.
     private func AreAutoStartDependenciesReady(pkgSlot int32) bool {
-        if !LoadInstalledBundleManifest(pkgSlot) {
-            return true
-        }
+        let reqCount = _pkgReqCounts[pkgSlot]
         var r int32 = 0
-        while r < _bundleParsed.RequiresCount {
-            let depLen = _bundleParsed.RequiresLens[r]
+        while r < reqCount {
+            let depLen = _pkgReqLens[(pkgSlot * 4) + r]
             if depLen > 0 && depLen <= 48 {
-                let baseOff = r * 48
+                let baseOff = (pkgSlot * 192) + (r * 48)
                 var k int32 = 0
                 while k < depLen {
-                    _depIdTmp[k] = _bundleParsed.RequiresIds[baseOff + k]
+                    _depIdTmp[k] = _pkgReqIds[baseOff + k]
                     k = k + 1
                 }
                 let depSlot = FindInstalledPackageSlot(_depIdTmp, depLen)
@@ -594,6 +601,7 @@ public shared class PackageServiceHost {
 
         RemovePackageFilesOnFs(_idTmp, idLen, (flags & BpkgProtocol.PkgFlagPurgeAppData) != 0U)
         _pkgActive[pkgSlot] = 0U
+        _pkgReqCounts[pkgSlot] = 0
         let _ = SyncFsVolume()
         return SipServiceProtocol.RpcOk
     }
@@ -1426,7 +1434,7 @@ public shared class PackageServiceHost {
                         0UL,
                         0UL
                     )
-                } else if !IsServiceConnectAllowedByCaps(arg0, caps) {
+                } else if !IsServiceConnectAllowed(pkgSlot, arg0, caps) {
                     let _ = SipAbi.CapRevoke(srvEp, 0UL)
                     let _ = SipAbi.CapRevoke(srvRing, 1UL)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
@@ -1933,7 +1941,7 @@ public shared class PackageServiceHost {
                         0UL,
                         0UL
                     )
-                } else if !IsServiceConnectAllowedByCaps(arg0, caps) {
+                } else if !IsServiceConnectAllowed(_svcPkgIdx[slot], arg0, caps) {
                     let _ = SipAbi.CapRevoke(srvEp, 0UL)
                     let _ = SipAbi.CapRevoke(srvRing, 1UL)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
@@ -2134,6 +2142,74 @@ public shared class PackageServiceHost {
             }
         }
         return processed
+    }
+
+    /// Returns true when <paramref name="targetTag"/> is a Base OS or official platform service that must always be authorized by static capability bits.
+    /// @param targetTag Target 8-byte ASCII service tag.
+    /// @returns True when capability-bit authorization is mandatory for <paramref name="targetTag"/>.
+    private func IsCapabilityGatedServiceTag(targetTag uint64) bool -> BpkgProtocol.IsBaseReservedServiceTag(
+        targetTag
+    ) ||
+        targetTag == ServiceTags.GpuVulkan ||
+        targetTag == ServiceTags.UiComp ||
+        targetTag == ServiceTags.UiShell ||
+        targetTag == InputNetworkProtocol.ServiceTagSvcWifi
+
+    /// Returns true when <paramref name="targetTag"/> is a running dynamic service owned by <paramref name="callerPkgSlot"/> or declared in its `requires[]` dependencies.
+    /// @param callerPkgSlot Installed package table index of the calling packaged app or service.
+    /// @param targetTag Target 8-byte ASCII service tag.
+    /// @returns True when the caller is authorized by package ownership or `requires[]`.
+    private func IsDeclaredDependencyService(callerPkgSlot int32, targetTag uint64) bool {
+        if callerPkgSlot < 0 || callerPkgSlot >= _pkgCap || _pkgActive[callerPkgSlot] == 0U {
+            return false
+        }
+        let targetSvcSlot = FindDynamicServiceByTag(targetTag)
+        if targetSvcSlot < 0 {
+            return false
+        }
+        let targetPkgSlot = _svcPkgIdx[targetSvcSlot]
+        if targetPkgSlot < 0 || targetPkgSlot >= _pkgCap || _pkgActive[targetPkgSlot] == 0U {
+            return false
+        }
+        if targetPkgSlot == callerPkgSlot {
+            return true
+        }
+        let targetIdLen = _pkgIdLens[targetPkgSlot]
+        let targetIdOff = targetPkgSlot * 48
+        let reqCount = _pkgReqCounts[callerPkgSlot]
+        var r int32 = 0
+        while r < reqCount {
+            let reqLen = _pkgReqLens[(callerPkgSlot * 4) + r]
+            if reqLen == targetIdLen && targetIdLen > 0 {
+                let reqOff = (callerPkgSlot * 192) + (r * 48)
+                var eq = true
+                var k int32 = 0
+                while k < targetIdLen {
+                    if _pkgReqIds[reqOff + k] != _pkgIds[targetIdOff + k] {
+                        eq = false
+                        break
+                    }
+                    k = k + 1
+                }
+                if eq {
+                    return true
+                }
+            }
+            r = r + 1
+        }
+        return false
+    }
+
+    /// Returns true when <paramref name="callerPkgSlot"/> and <paramref name="grantedCaps"/> authorize a `DirOpConnect` request to <paramref name="targetTag"/>.
+    /// @param callerPkgSlot Installed package table index of the calling packaged app or service.
+    /// @param targetTag Target 8-byte ASCII service tag.
+    /// @param grantedCaps Static capability bitmask granted to the calling package.
+    /// @returns True when the connection is authorized.
+    private func IsServiceConnectAllowed(callerPkgSlot int32, targetTag uint64, grantedCaps uint32) bool {
+        if IsCapabilityGatedServiceTag(targetTag) {
+            return IsServiceConnectAllowedByCaps(targetTag, grantedCaps)
+        }
+        return IsDeclaredDependencyService(callerPkgSlot, targetTag)
     }
 
     /// Returns true when <paramref name="grantedCaps"/> authorizes a dynamic packaged service to connect to <paramref name="targetTag"/>.
@@ -3488,6 +3564,9 @@ public shared class PackageServiceHost {
         if !VerifyInstalledPackageSignatureOnFs(slot) {
             _pkgActive[slot] = 0U
             return
+        }
+        if LoadInstalledBundleManifest(slot) {
+            StorePackageRequiresInSlot(slot, _bundleParsed)
         }
     }
 
@@ -5030,6 +5109,45 @@ public shared class PackageServiceHost {
             m = m + 1
         }
         _pkgSignerFps[slot] = parsed.SignerFingerprint64
+        StorePackageRequiresInSlot(slot, parsed)
+    }
+
+    /// Copies declared `requires[]` dependency identifiers from <paramref name="parsed"/> into installed package table <paramref name="slot"/>.
+    /// @param slot Target installed package table slot index.
+    /// @param parsed Validated manifest metadata.
+    private func StorePackageRequiresInSlot(slot int32, parsed BpkgParsedManifest) void {
+        let count = if parsed.RequiresCount < 0 {
+            0
+        } else if parsed.RequiresCount > 4 {
+            4
+        } else {
+            parsed.RequiresCount
+        }
+        _pkgReqCounts[slot] = count
+        var r int32 = 0
+        while r < 4 {
+            if r < count {
+                let rawLen = parsed.RequiresLens[r]
+                let depLen = if rawLen < 0 {
+                    0
+                } else if rawLen > 48 {
+                    48
+                } else {
+                    rawLen
+                }
+                _pkgReqLens[(slot * 4) + r] = depLen
+                let dstOff = (slot * 192) + (r * 48)
+                let srcOff = r * 48
+                var k int32 = 0
+                while k < depLen {
+                    _pkgReqIds[dstOff + k] = parsed.RequiresIds[srcOff + k]
+                    k = k + 1
+                }
+            } else {
+                _pkgReqLens[(slot * 4) + r] = 0
+            }
+            r = r + 1
+        }
     }
 
     /// Serializes installed package table <paramref name="slot"/> into a 256-byte `PKGGRNT1` grant buffer.
@@ -5191,6 +5309,12 @@ public shared class PackageServiceHost {
         CopySliceToPool(_pkgVers, slot * 24, src256, 0x88, verLen)
         CopySliceToPool(_pkgEntryX64, slot * 48, src256, 0xA0, x64Len)
         CopySliceToPool(_pkgEntryArm64, slot * 48, src256, 0xD0, armLen)
+        _pkgReqCounts[slot] = 0
+        var r int32 = 0
+        while r < 4 {
+            _pkgReqLens[(slot * 4) + r] = 0
+            r = r + 1
+        }
         return true
     }
 
@@ -6205,6 +6329,9 @@ public shared class PackageServiceHost {
         _pkgEntryArm64Lens = GrowI32Array(_pkgEntryArm64Lens, oldCap, newCap)
         _pkgMediaFmts = GrowU32Array(_pkgMediaFmts, oldCap * 4, newCap * 4)
         _pkgMediaCounts = GrowI32Array(_pkgMediaCounts, oldCap, newCap)
+        _pkgReqIds = GrowU8Array(_pkgReqIds, oldCap * 192, newCap * 192)
+        _pkgReqLens = GrowI32Array(_pkgReqLens, oldCap * 4, newCap * 4)
+        _pkgReqCounts = GrowI32Array(_pkgReqCounts, oldCap, newCap)
         _pkgSignerFps = GrowU64Array(_pkgSignerFps, oldCap, newCap)
         _pkgCap = newCap
         return true

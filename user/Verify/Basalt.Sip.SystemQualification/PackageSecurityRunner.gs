@@ -1485,6 +1485,41 @@ public shared class PackageSecurityRunner {
             out r2,
             out r3
         )
+        let b1B2Allow = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTagSvcB2,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let b1B2AllowedFlag = r0
+        let b1DepDeny = SipServiceProtocol.CallSessionBlocking(
+            b1Ep,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTagSvcDep,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
         CloseKv(b1Ep, b1Ring)
         if b1HidDeny != SipServiceProtocol.RpcErrDenied ||
             b1GopDeny != SipServiceProtocol.RpcErrDenied ||
@@ -1494,6 +1529,12 @@ public shared class PackageSecurityRunner {
             b1DetDeny != SipServiceProtocol.RpcErrDenied {
             CleanupNeutralPackages(ctx)
             return 0xDEAD9258UL
+        }
+        if b1B2Allow != SipServiceProtocol.RpcOk ||
+            b1B2AllowedFlag != 1UL ||
+            b1DepDeny != SipServiceProtocol.RpcErrDenied {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD926BUL
         }
 
         if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/basalt.qoi-inspector-1.0.0.bpkg", out bpkgBytes) {
@@ -1808,6 +1849,99 @@ public shared class PackageSecurityRunner {
         if offInfoSt != SipServiceProtocol.RpcOk || r0 != 0x00010000UL || r1 != 1UL {
             CleanupNeutralPackages(ctx)
             return 0xDEAD9268UL
+        }
+
+        var depEp uint64 = 0UL
+        var depRing uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            ServiceTagSvcDep,
+            PkgKvRingBase,
+            ctx.AllocReqId(),
+            out depEp,
+            out depRing
+        ) {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD926CUL
+        }
+        let depB1Allow = SipServiceProtocol.CallSessionBlocking(
+            depEp,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTagSvcB1,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let depB1AllowedFlag = r0
+        let depOffDeny = SipServiceProtocol.CallSessionBlocking(
+            depEp,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTagSvcOff,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let depGpuDeny = SipServiceProtocol.CallSessionBlocking(
+            depEp,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTags.GpuVulkan,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let depCompDeny = SipServiceProtocol.CallSessionBlocking(
+            depEp,
+            PkgKvRingBase,
+            KvOpCheckServiceConnect,
+            0U,
+            ctx.AllocReqId(),
+            ServiceTags.UiComp,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        CloseKv(depEp, depRing)
+        if depB1Allow != SipServiceProtocol.RpcOk ||
+            depB1AllowedFlag != 1UL ||
+            depOffDeny != SipServiceProtocol.RpcErrDenied ||
+            depGpuDeny != SipServiceProtocol.RpcErrDenied ||
+            depCompDeny != SipServiceProtocol.RpcErrDenied {
+            CleanupNeutralPackages(ctx)
+            return 0xDEAD926DUL
         }
 
         let rmOff = CallPkgRemove(ctx, "basalt.official-svc", BpkgProtocol.PkgFlagPurgeAppData)
