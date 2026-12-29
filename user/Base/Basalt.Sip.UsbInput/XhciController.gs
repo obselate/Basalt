@@ -34,8 +34,8 @@ public class XhciController {
     /// Offset of the Event Ring Segment Table inside DmaVirtBase.
     private const OffErst uint64 = 0x03000UL
 
-    /// Offset of the reusable 2 KB Input Context staging buffer inside DmaVirtBase.
-    private const OffInputCtx uint64 = 0x03400UL
+    /// Offset of the reusable 4 KB Input Context staging buffer inside DmaVirtBase.
+    private const OffInputCtx uint64 = 0x16000UL
 
     /// Offset of the reusable 1 KB EP0 Control Data buffer inside DmaVirtBase.
     private const OffCtrlData uint64 = 0x03C00UL
@@ -1051,7 +1051,7 @@ public class XhciController {
             512U
         }
 
-        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
+        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x1000UL)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 3U)
         let slotCtx = DmaVirtBase + OffInputCtx + _ctxSize
         SipAbi.WriteU32(slotCtx + 0x00UL, (1U << 27) | (speed << 20) | (routeString & 0xFFFFFU))
@@ -1370,7 +1370,7 @@ public class XhciController {
 
         var addFlags uint32 = 1U
         var maxDci uint32 = 1U
-        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
+        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x1000UL)
         SipAbi.MemCopy(DmaVirtBase + OffInputCtx + _ctxSize, DmaVirtBase + outCtxOff, _ctxSize)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize + 0x0CUL, 0U)
 
@@ -1656,7 +1656,7 @@ public class XhciController {
         let ringOff = OffPipeRingBase + (uint64(pipeIdx) * 0x400UL)
         InitPipeRing(ringOff)
 
-        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
+        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x1000UL)
         SipAbi.MemCopy(DmaVirtBase + OffInputCtx + _ctxSize, DmaVirtBase + outCtxOff, _ctxSize)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize + 0x0CUL, 0U)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 1U | (1U << int32(dci)))
@@ -2099,7 +2099,7 @@ public class XhciController {
     /// @param newMaxPkt Validated EP0 max packet size.
     private func UpdateEp0MaxPacketSize(slotId uint32, outCtxOff uint64, newMaxPkt uint32) void {
         let _ = outCtxOff
-        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
+        SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x1000UL)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 2U)
         let ep0Ctx = DmaVirtBase + OffInputCtx + (_ctxSize * 2UL)
         SipAbi.WriteU32(ep0Ctx + 0x00UL, 0U)
@@ -2363,7 +2363,7 @@ public class XhciController {
             } else {
                 0U
             }
-            PushEp0Trb(slotId, DmaIovaBase + OffCtrlData, dataLen, dirBit | (3U << 10) | (1U << 2))
+            PushEp0Trb(slotId, DmaIovaBase + OffCtrlData, dataLen, dirBit | (3U << 10))
         }
         let statusDir uint32 = if dataLen > 0U && isDataIn {
             0U

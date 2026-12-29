@@ -3074,16 +3074,44 @@ public shared class PackageServiceHost {
         _svcAppFsRingVmo[slot] = scopedAppRingVmo
         _svcTrackedCount[slot] = trackedCount
 
-        var sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, ctrlRingGrant) &&
-            SipServiceProtocol.SendHandleBlocking(ctrlEp, childDirEp) && SipServiceProtocol.SendHandleBlocking(
-            ctrlEp,
-            dirRingGrant
-        )
+        var sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, ctrlRingGrant)
+        if sentOk {
+            ctrlRingGrant = 0UL
+            sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, childDirEp)
+        }
+        if sentOk {
+            childDirEp = 0UL
+            sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, dirRingGrant)
+        }
+        if sentOk {
+            dirRingGrant = 0UL
+        }
         if sentOk && grantStorage {
-            sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppEp) &&
-                SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppRingGrant)
+            sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppEp)
+            if sentOk {
+                scopedAppEp = 0UL
+                sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppRingGrant)
+                if sentOk {
+                    scopedAppRingGrant = 0UL
+                }
+            }
         }
         if !sentOk {
+            if ctrlRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(ctrlRingGrant, 1UL)
+            }
+            if childDirEp != 0UL {
+                let _ = SipAbi.CapRevoke(childDirEp, 0UL)
+            }
+            if dirRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(dirRingGrant, 1UL)
+            }
+            if scopedAppEp != 0UL {
+                let _ = SipAbi.CapRevoke(scopedAppEp, 0UL)
+            }
+            if scopedAppRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(scopedAppRingGrant, 1UL)
+            }
             StopDynamicServiceSlot(slot, false)
             return false
         }
@@ -3291,10 +3319,21 @@ public shared class PackageServiceHost {
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
-        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _fsClientEp,
-            serverGrant
-        ) {
+        var fsSentOk = SipServiceProtocol.SendHandleBlocking(_fsClientEp, serverEp)
+        if fsSentOk {
+            serverEp = 0UL
+            fsSentOk = SipServiceProtocol.SendHandleBlocking(_fsClientEp, serverGrant)
+            if fsSentOk {
+                serverGrant = 0UL
+            }
+        }
+        if !fsSentOk {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if serverGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverGrant, 1UL)
+            }
             let _ = SipAbi.CapRevoke(clientEp, 0UL)
             let _ = SipAbi.CapRevoke(clientGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
@@ -4623,10 +4662,21 @@ public shared class PackageServiceHost {
             return false
         }
         SipServiceProtocol.InitSessionRing(SupFsClientRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(fsCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            fsCtrlEp,
-            serverGrant
-        ) {
+        var supFsSentOk = SipServiceProtocol.SendHandleBlocking(fsCtrlEp, serverEp)
+        if supFsSentOk {
+            serverEp = 0UL
+            supFsSentOk = SipServiceProtocol.SendHandleBlocking(fsCtrlEp, serverGrant)
+            if supFsSentOk {
+                serverGrant = 0UL
+            }
+        }
+        if !supFsSentOk {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if serverGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverGrant, 1UL)
+            }
             let _ = SipAbi.CapRevoke(clientEp, 0UL)
             let _ = SipAbi.VmoUnmap(0UL, ringVmo, SupFsClientRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)

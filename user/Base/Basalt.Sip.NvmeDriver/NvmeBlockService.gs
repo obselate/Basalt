@@ -4,6 +4,9 @@ import Basalt.Sip.Common
 
 /// Production Ring-3 NVMe zero-copy block-I/O service multiplexing up to 15 concurrent client sessions over multi-page PRP-list VT-d DMA and MSI-X.
 public shared class NvmeBlockService {
+    /// Single-page scratch virtual address for verifying client-registered DMA buffer VMO bounds.
+    private const BufProbeVaddr uint64 = 0x0000008002600000UL
+
     /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008002700000UL
 
@@ -652,6 +655,7 @@ public shared class NvmeBlockService {
                                     bufVmo,
                                     bufPages,
                                     bufIova,
+                                    bufRights,
                                     ref nextCid,
                                     ref ioSqTail,
                                     ref ioCqHead,
@@ -836,6 +840,7 @@ public shared class NvmeBlockService {
     /// @param bufVmo Flat 120-entry table of registered client DMA VMO handles.
     /// @param bufPages Flat 120-entry table of registered DMA buffer page counts.
     /// @param bufIova Flat 120-entry table of bound non-identity IOVAs.
+    /// @param bufRights Flat 120-entry table of registered DMA buffer direction rights.
     /// @param nextCid Running NVMe command identifier.
     /// @param ioSqTail Running I/O SQ1 tail index.
     /// @param ioCqHead Running I/O CQ1 head index.
@@ -870,6 +875,7 @@ public shared class NvmeBlockService {
         bufVmo[]uint64,
         bufPages[]uint64,
         bufIova[]uint64,
+        bufRights[]uint64,
         ref nextCid uint32,
         ref ioSqTail uint32,
         ref ioCqHead uint32,
@@ -989,6 +995,24 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrNoSpace
             }
 
+            let mapProt = if (dmaRights & SipAbi.DmaWrite) != 0UL {
+                SipAbi.ProtReadWrite
+            } else {
+                SipAbi.ProtRead
+            }
+            var probeMapped uint64 = 0UL
+            let lastPageOff = (pageCount - 1UL) * 4096UL
+            if SipAbi.VmoMap(0UL, vmoHandle, BufProbeVaddr, lastPageOff, 4096UL, mapProt, out probeMapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let _ = SipAbi.VmoUnmap(0UL, vmoHandle, BufProbeVaddr, lastPageOff, 4096UL)
+            if SipAbi.VmoMap(0UL, vmoHandle, BufProbeVaddr, 0x200000UL, 4096UL, mapProt, out probeMapped) == 0L {
+                let _ = SipAbi.VmoUnmap(0UL, vmoHandle, BufProbeVaddr, 0x200000UL, 4096UL)
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+
             let iova = ClientDmaIovaBase + (uint64(sessionSlot) * 0x10000000UL) + (uint64(freeIdx) * 0x200000UL)
             if SipAbi.IommuBindVmo(devCap, vmoHandle, iova, dmaRights) != 0L {
                 let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
@@ -998,6 +1022,7 @@ public shared class NvmeBlockService {
             bufVmo[baseSlot + freeIdx] = vmoHandle
             bufPages[baseSlot + freeIdx] = pageCount
             bufIova[baseSlot + freeIdx] = iova
+            bufRights[baseSlot + freeIdx] = dmaRights
             outR0 = uint64(freeIdx)
             outR1 = iova
             return SipServiceProtocol.RpcOk
@@ -1016,6 +1041,7 @@ public shared class NvmeBlockService {
             bufVmo[flat] = 0UL
             bufPages[flat] = 0UL
             bufIova[flat] = 0UL
+            bufRights[flat] = 0UL
             return SipServiceProtocol.RpcOk
         }
 
@@ -1052,11 +1078,19 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrNotFound
             }
             let pagesNeeded = (arg3 + 7UL) >> 3
-            if arg1 + pagesNeeded > bufPages[flat] {
+            if arg1 > bufPages[flat] || pagesNeeded > (bufPages[flat] - arg1) {
                 return SipServiceProtocol.RpcErrInvalid
             }
 
-            let nvmeOp = if opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite {
+            let isWriteOp = opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite
+            if isWriteOp && (bufRights[flat] & SipAbi.DmaRead) == 0UL {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if !isWriteOp && (bufRights[flat] & SipAbi.DmaWrite) == 0UL {
+                return SipServiceProtocol.RpcErrDenied
+            }
+
+            let nvmeOp = if isWriteOp {
                 0x01U
             } else {
                 0x02U
@@ -1190,7 +1224,7 @@ public shared class NvmeBlockService {
             CloseRamDiskClientSession(sessionSlot, clientEp, clientRingVmo, bufVmo, bufPages, bufRights)
             return
         }
-        CloseClientSession(devCap, sessionSlot, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+        CloseClientSession(devCap, sessionSlot, clientEp, clientRingVmo, bufVmo, bufPages, bufIova, bufRights)
     }
 
     /// Unbinds all registered DMA buffers and releases ring and endpoint handles for one closed client session.
@@ -1201,6 +1235,7 @@ public shared class NvmeBlockService {
     /// @param bufVmo Flat 120-entry registered DMA buffer VMO handle table.
     /// @param bufPages Flat 120-entry registered DMA buffer page count table.
     /// @param bufIova Flat 120-entry registered DMA buffer IOVA table.
+    /// @param bufRights Flat 120-entry registered DMA buffer direction rights table.
     private func CloseClientSession(
         devCap uint64,
         sessionSlot int32,
@@ -1208,7 +1243,8 @@ public shared class NvmeBlockService {
         clientRingVmo[]uint64,
         bufVmo[]uint64,
         bufPages[]uint64,
-        bufIova[]uint64
+        bufIova[]uint64,
+        bufRights[]uint64
     ) void {
         let baseSlot = sessionSlot * MaxBufsPerClient
         var b int32 = 0
@@ -1220,6 +1256,7 @@ public shared class NvmeBlockService {
                 bufVmo[flat] = 0UL
                 bufPages[flat] = 0UL
                 bufIova[flat] = 0UL
+                bufRights[flat] = 0UL
             }
             b = b + 1
         }
@@ -2155,7 +2192,11 @@ public shared class NvmeBlockService {
 
         if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
-            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > maxSectorsPerRpc || arg2 + arg3 > nsBlocks {
+            if arg0 >= uint64(MaxBufsPerClient) ||
+                arg3 == 0UL ||
+                arg3 > maxSectorsPerRpc ||
+                arg2 >= nsBlocks ||
+                arg3 > (nsBlocks - arg2) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
@@ -2163,7 +2204,7 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrNotFound
             }
             let pagesNeeded = (arg3 + 7UL) >> 3
-            if arg1 + pagesNeeded > bufPages[flat] {
+            if arg1 > bufPages[flat] || pagesNeeded > (bufPages[flat] - arg1) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let byteCount = arg3 * 512UL

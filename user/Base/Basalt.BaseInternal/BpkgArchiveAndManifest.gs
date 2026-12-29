@@ -1740,11 +1740,22 @@ public shared class BpkgArchiveAndManifest {
             }
             let code = ParseMediaTypeCode(w.PathB, 0, sLen)
             if code != 0U {
-                if outCount >= 4 {
-                    return false
+                var dup = false
+                var mi int32 = 0
+                while mi < outCount {
+                    if outFmts[mi] == code {
+                        dup = true
+                        break
+                    }
+                    mi = mi + 1
                 }
-                outFmts[outCount] = code
-                outCount = outCount + 1
+                if !dup {
+                    if outCount >= 4 {
+                        return false
+                    }
+                    outFmts[outCount] = code
+                    outCount = outCount + 1
+                }
             }
             SkipWs(json, len, ref pos)
             if pos < len && json[pos] == 44U {

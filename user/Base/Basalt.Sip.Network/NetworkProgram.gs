@@ -1198,12 +1198,12 @@ public shared class NetworkProgram {
         } else {
             reqBytes
         }
+        if raw >= MaxPayloadMapBytes {
+            return MaxPayloadMapBytes
+        }
         let rounded = (raw + 4095UL) & 0xFFFFFFFFFFFFF000UL
         if rounded < 4096UL {
             return 4096UL
-        }
-        if rounded > MaxPayloadMapBytes {
-            return MaxPayloadMapBytes
         }
         return rounded
     }
