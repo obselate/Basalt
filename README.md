@@ -28,6 +28,9 @@ A list of all the optional packages that are public and ready to use in Basalt
 | Package | Link | Description |
 | --- | --- | --- |
 | basalt-desktop | [basalt-desktop](https://github.com/obselate/basalt-desktop) | The Official Basalt desktop package |
+| basalt-pico | [basalt-pico](https://github.com/obselate/basalt-pico) | Modular Ring-3 Pico-process host (`basalt.pico`) and CLI (`basalt.pico-ctl`) for running foreign OS binaries |
+| basalt.pico-linux | [basalt.pico-linux](https://github.com/obselate/basalt-pico/tree/main/packages/basalt.pico-linux) | Linux ELF64 and Wayland personality package for `basalt-pico` |
+| basalt.pico-windows | [basalt.pico-windows](https://github.com/obselate/basalt-pico/tree/main/packages/basalt.pico-windows) | Windows PE32+ and Win32/GDI personality package for `basalt-pico` |
 
 ## Development status
 
