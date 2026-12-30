@@ -68,6 +68,7 @@ namespace Basalt.Kernel.Audit
             if (sizeof(CapabilitySlot) != 16 ||
                 sizeof(SyscallFrame) != 256 ||
                 sizeof(PicoTrapFrame) != 160 ||
+                sizeof(PicoFaultFrame) != 304 ||
                 sizeof(FrozenTaskSnapshot) != 192 ||
                 sizeof(BasaltBootInfoHeader) != 128 ||
                 sizeof(BasaltBootDeviceEntry) != 128 ||

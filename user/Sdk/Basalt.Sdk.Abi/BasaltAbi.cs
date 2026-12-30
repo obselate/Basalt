@@ -18,6 +18,9 @@ namespace Basalt.Sdk.Abi
         /// <summary>Call 14 IrqBindEvent sentinel selecting kernel-mediated IOMMU-remapped PCI MSI instead of MSI-X on dual-capability devices.</summary>
         public const ulong IrqVectorLegacyMsi = 0x80000000UL;
 
+        /// <summary>Call 13 MmioMapBar sentinel mapping a device's 4 KB PCIe ECAM config space page read-only, uncacheable, and non-executable.</summary>
+        public const ulong BarEcamConfig = 0x80000000UL;
+
         /// <summary>Invokes a Ring-0 capability syscall through the kernel-mapped sealed trampoline page.</summary>
         /// <param name="callId">Capability syscall identifier (0 to 14).</param>
         /// <param name="arg0">First syscall argument.</param>
@@ -526,6 +529,33 @@ namespace Basalt.Sdk.Abi
             return (BasaltStatus)Syscall6((ulong)SyscallId.PicoTrapRegister, trapHandlerRip, trapFrameVaddr, 0UL, 0UL, 0UL, 0UL, out _, out _);
         }
 
+        /// <summary>Registers per-thread Pico-process syscall and synchronous exception reflection handlers (Call 11).</summary>
+        /// <param name="trapHandlerRip">User-executable Ring-3 syscall trap handler instruction pointer.</param>
+        /// <param name="trapFrameVaddr">Single-page user-writable PicoTrapFrame virtual address.</param>
+        /// <param name="faultHandlerRip">Optional user-executable Ring-3 synchronous fault handler RIP, or 0 to disable.</param>
+        /// <param name="faultFrameVaddr">Optional single-page user-writable PicoFaultFrame virtual address, or 0 to disable.</param>
+        /// <param name="faultMask">Bitmask of synchronous exceptions to reflect, or <see cref="PicoFaultMask.None"/>.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus PicoTrapRegisterEx(
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            ulong faultHandlerRip,
+            ulong faultFrameVaddr,
+            PicoFaultMask faultMask)
+        {
+            return (BasaltStatus)Syscall6(
+                (ulong)SyscallId.PicoTrapRegister,
+                trapHandlerRip,
+                trapFrameVaddr,
+                faultHandlerRip,
+                faultFrameVaddr,
+                (ulong)faultMask,
+                0UL,
+                out _,
+                out _);
+        }
+
         /// <summary>Maps or unbinds a VMO in a PCIe device hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).</summary>
         /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Map rights.</param>
         /// <param name="vmoHandle">VMO capability handle with Map and matching Read/Write rights.</param>
@@ -540,7 +570,7 @@ namespace Basalt.Sdk.Abi
 
         /// <summary>Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into the calling task as uncacheable RW+NX (Call 13).</summary>
         /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Map rights.</param>
-        /// <param name="barIndex">PCI BAR index (0 to 5).</param>
+        /// <param name="barIndex">PCI BAR index (0 to 5) or <see cref="BarEcamConfig"/>.</param>
         /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination base address.</param>
         /// <param name="mappedVaddr">Receives the mapped Ring-3 virtual base address.</param>
         /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
@@ -548,6 +578,17 @@ namespace Basalt.Sdk.Abi
         public static BasaltStatus MmioMapBar(ulong deviceCapHandle, ulong barIndex, ulong targetVaddr, out ulong mappedVaddr)
         {
             return (BasaltStatus)Syscall6((ulong)SyscallId.MmioMapBar, deviceCapHandle, barIndex, targetVaddr, 0UL, 0UL, 0UL, out mappedVaddr, out _);
+        }
+
+        /// <summary>Maps a PCIe device's 4 KB ECAM configuration space read-only, uncacheable, and non-executable (Call 13).</summary>
+        /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Read and Map rights.</param>
+        /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination address.</param>
+        /// <param name="mappedVaddr">Receives the mapped Ring-3 virtual address.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus MmioMapEcamConfig(ulong deviceCapHandle, ulong targetVaddr, out ulong mappedVaddr)
+        {
+            return MmioMapBar(deviceCapHandle, BarEcamConfig, targetVaddr, out mappedVaddr);
         }
 
         /// <summary>Allocates an IOMMU IRTE slot, programs the kernel-mediated MSI-X or MSI entry, and returns an IrqEvent handle (Call 14).</summary>

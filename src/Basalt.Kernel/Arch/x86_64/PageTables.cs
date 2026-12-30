@@ -1710,5 +1710,95 @@ namespace Basalt.Kernel.Arch
         {
             return configuredRsp != 0UL ? 0xFUL : 7UL;
         }
+
+        /// <summary>Extracts normalized fault metadata when an x86_64 Ring-3 exception matches the task's subscribed Pico fault mask.</summary>
+        /// <param name="frame">Hardware trap frame captured on exception entry.</param>
+        /// <param name="faultMask">Subscribed <see cref="PicoTrap.ValidFaultMask"/> subset.</param>
+        /// <param name="rawFaultAddr">Linear fault address read from CR2 on #PF.</param>
+        /// <param name="normalizedVec">Receives the normalized exception vector.</param>
+        /// <param name="rawErrCode">Receives the hardware error code.</param>
+        /// <param name="faultAddr">Receives the linear fault address on #PF or 0 otherwise.</param>
+        /// <param name="guestRip">Receives the faulting guest RIP.</param>
+        /// <param name="guestRsp">Receives the faulting guest RSP.</param>
+        /// <param name="guestFlags">Receives sanitized guest RFLAGS.</param>
+        /// <returns>True when the exception matches <paramref name="faultMask"/>.</returns>
+        internal static bool TryExtractPicoReflectableFault(
+            TrapFrame* frame,
+            ulong faultMask,
+            ulong rawFaultAddr,
+            out uint normalizedVec,
+            out uint rawErrCode,
+            out ulong faultAddr,
+            out ulong guestRip,
+            out ulong guestRsp,
+            out ulong guestFlags)
+        {
+            normalizedVec = 0u;
+            rawErrCode = 0u;
+            faultAddr = 0UL;
+            guestRip = 0UL;
+            guestRsp = 0UL;
+            guestFlags = 0UL;
+            if (frame->Vector >= 32UL)
+            {
+                return false;
+            }
+            ulong bit = 1UL << (int)frame->Vector;
+            if ((bit & PicoTrap.ValidFaultMask & faultMask) == 0UL)
+            {
+                return false;
+            }
+            normalizedVec = (uint)frame->Vector;
+            rawErrCode = (uint)frame->ErrorCode;
+            faultAddr = frame->Vector == 14UL ? rawFaultAddr : 0UL;
+            guestRip = frame->Rip;
+            guestRsp = frame->Rsp;
+            guestFlags = (frame->Rflags & PicoTrap.SanitizedRflagsMask) | PicoTrap.InitialUserRflags;
+            return true;
+        }
+
+        /// <summary>Saves x86_64 guest GPRs into <paramref name="dstRegs"/> and redirects <paramref name="frame"/> to the Ring-3 Pico fault handler.</summary>
+        /// <param name="frame">Mutable hardware trap frame.</param>
+        /// <param name="dstRegs">31-element register destination buffer inside <see cref="PicoFaultFrame"/>.</param>
+        /// <param name="handlerRip">Validated Ring-3 fault handler RIP.</param>
+        /// <param name="handlerRsp">Validated Ring-3 fault handler RSP.</param>
+        /// <param name="faultFrameVaddr">Virtual address of <see cref="PicoFaultFrame"/> passed in RDI.</param>
+        /// <param name="faultVec">Normalized fault vector passed in RSI.</param>
+        /// <param name="faultAddr">Faulting linear address passed in RDX.</param>
+        internal static void SaveAndRedirectPicoFaultFrame(
+            TrapFrame* frame,
+            ulong* dstRegs,
+            ulong handlerRip,
+            ulong handlerRsp,
+            ulong faultFrameVaddr,
+            uint faultVec,
+            ulong faultAddr)
+        {
+            dstRegs[0] = frame->Rax;
+            dstRegs[1] = frame->Rcx;
+            dstRegs[2] = frame->Rdx;
+            dstRegs[3] = frame->Rbx;
+            dstRegs[4] = frame->Rbp;
+            dstRegs[5] = frame->Rsi;
+            dstRegs[6] = frame->Rdi;
+            dstRegs[7] = frame->R8;
+            dstRegs[8] = frame->R9;
+            dstRegs[9] = frame->R10;
+            dstRegs[10] = frame->R11;
+            dstRegs[11] = frame->R12;
+            dstRegs[12] = frame->R13;
+            dstRegs[13] = frame->R14;
+            dstRegs[14] = frame->R15;
+            for (int i = 15; i < 31; i++)
+            {
+                dstRegs[i] = 0UL;
+            }
+            frame->Rip = handlerRip;
+            frame->Rsp = handlerRsp;
+            frame->Rflags = PicoTrap.InitialUserRflags;
+            frame->Rdi = faultFrameVaddr;
+            frame->Rsi = faultVec;
+            frame->Rdx = faultAddr;
+        }
     }
 }

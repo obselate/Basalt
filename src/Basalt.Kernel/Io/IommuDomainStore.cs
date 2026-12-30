@@ -77,6 +77,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Monotonic non-zero sequence counter identifying in-flight detached IOTLB bind and unbind operations.</summary>
         private static uint _nextBindingOpSeq = 1u;
 
+        /// <summary>Reserved Call 13 barIndex sentinel mapping a device's 4 KB PCIe ECAM config page read-only, uncacheable, and non-executable.</summary>
+        internal const uint EcamConfigBarSelect = 0x8000_0000u;
+
         /// <summary>PhysicalAllocator initialization epoch for which IOMMU tables were carved.</summary>
         private static ulong _allocatedEpoch;
 
@@ -840,6 +843,7 @@ namespace Basalt.Kernel.Io
                         slot->BarMappedVirt[b] = 0;
                         slot->BarMappedBytes[b] = 0;
                     }
+                    slot->EcamMappedVirt = 0UL;
                     DeviceCount++;
                     return id;
                 }
@@ -1118,7 +1122,7 @@ namespace Basalt.Kernel.Io
                     return true;
                 }
             }
-            return false;
+            return dev->EcamMappedVirt != 0UL;
         }
 
         /// <summary>Validates that <paramref name="caller"/> holds active exclusive operational ownership of <paramref name="deviceCapHandle"/>.</summary>
@@ -1145,7 +1149,7 @@ namespace Basalt.Kernel.Io
             {
                 return KernelStatus.InvalidHandle;
             }
-            if ((devSlot->Rights & requiredRight) == 0)
+            if ((devSlot->Rights & requiredRight) != requiredRight)
             {
                 return KernelStatus.AccessDenied;
             }
@@ -1809,7 +1813,7 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.IommuRequired;
             }
             if (caller == null ||
-                barIndex >= 6u ||
+                (barIndex >= 6u && barIndex != EcamConfigBarSelect) ||
                 (targetVaddr & (PageTables.Page4K - 1UL)) != 0 ||
                 targetVaddr < PageTables.UserVirtMin ||
                 targetVaddr >= VmoStore.UserMapMax)
@@ -1844,6 +1848,41 @@ namespace Basalt.Kernel.Io
             out ulong outMappedVaddr)
         {
             outMappedVaddr = 0;
+            if (barIndex == EcamConfigBarSelect)
+            {
+                KernelStatus ecamDevSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map | RightsMask.Read, out _, out DeviceDescriptor* ecamDev);
+                if (ecamDevSt != KernelStatus.Ok)
+                {
+                    return ecamDevSt;
+                }
+                if (ecamDev->EcamPhys == 0UL ||
+                    (ecamDev->EcamPhys & (PageTables.Page4K - 1UL)) != 0UL ||
+                    targetVaddr + PageTables.Page4K > VmoStore.UserMapMax ||
+                    targetVaddr + PageTables.Page4K < targetVaddr)
+                {
+                    return KernelStatus.InvalidArgument;
+                }
+                if (ecamDev->EcamMappedVirt != 0UL || PageTables.TryLookupUserPte(caller->Pml4Physical, targetVaddr, out _))
+                {
+                    return KernelStatus.Busy;
+                }
+                caller->TrampolineOnlyPt = 0;
+                if (!PageTables.MapUserMmio4K(
+                    caller->Pml4Physical,
+                    targetVaddr,
+                    ecamDev->EcamPhys,
+                    writable: false,
+                    flushLocalTlb: false,
+                    mutationEpoch: &caller->Pml4MutationEpoch,
+                    userTableFrameCount: &caller->UserTableFrameCount,
+                    quotaGroupId: caller->QuotaGroupId))
+                {
+                    return KernelStatus.OutOfMemory;
+                }
+                ecamDev->EcamMappedVirt = targetVaddr;
+                outMappedVaddr = targetVaddr;
+                return KernelStatus.Ok;
+            }
             KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out _, out DeviceDescriptor* dev);
             if (devSt != KernelStatus.Ok)
             {
@@ -2608,6 +2647,14 @@ namespace Basalt.Kernel.Io
                     dev->BarMappedVirt[b] = 0;
                     dev->BarMappedBytes[b] = 0;
                 }
+                if (dev->EcamMappedVirt != 0UL)
+                {
+                    if (PageTables.UnmapUser4K(owner->Pml4Physical, dev->EcamMappedVirt, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch))
+                    {
+                        unmappedAnyBar = true;
+                    }
+                    dev->EcamMappedVirt = 0UL;
+                }
                 if (unmappedAnyBar)
                 {
                     int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
@@ -2627,6 +2674,7 @@ namespace Basalt.Kernel.Io
                     dev->BarMappedVirt[b] = 0;
                     dev->BarMappedBytes[b] = 0;
                 }
+                dev->EcamMappedVirt = 0UL;
             }
 
             if (!allSynced)

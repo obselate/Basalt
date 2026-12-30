@@ -102,6 +102,9 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>Hardware ITS ITT entry size in bytes from GITS_TYPER.ITT_entry_size.</summary>
         private static uint _itsIttEntrySize;
 
+        /// <summary>Number of online CPU redistributors mapped as ITS Collections 0..N-1.</summary>
+        private static uint _itsActiveCollectionCount;
+
         /// <summary>Maps GICD/GICR/GITS MMIO apertures, calibrates CNTFRQ_EL0, and enables GICv3 on the BSP.</summary>
         /// <returns>True when GICD and BSP GICR initialized cleanly.</returns>
         internal static bool InitializeBsp()
@@ -121,6 +124,7 @@ namespace Basalt.Kernel.Arch.Arm64
             _itsDevL1Entries = 0u;
             _itsEventIdBits = 10u;
             _itsIttEntrySize = 8u;
+            _itsActiveCollectionCount = 0u;
 
             ulong freq = CpuNative.ReadCntfrq();
             CounterHz = freq != 0UL ? freq : 62_500_000UL;
@@ -272,7 +276,27 @@ namespace Basalt.Kernel.Arch.Arm64
             WaitForGicdRwp();
         }
 
-        /// <summary>Initializes CPU 0 LPI tables and GICv3 ITS so PCIe MSI-X interrupts deliver as LPIs 8192..9215.</summary>
+        /// <summary>Returns the ITS redistributor target address or processor number field for <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Encoded ITS Collection target address field.</returns>
+        private static ulong GetItsTargetAddrForCpu(uint cpuId)
+        {
+            CpuLocalData* slot = CpuLocal.IsInitialized ? CpuLocal.GetCpuSlot(cpuId) : null;
+            ulong gicr = slot != null ? slot->GicrBasePhys : 0UL;
+            if (gicr == 0UL)
+            {
+                return _bspItsTargetAddr;
+            }
+            if (_itsUsesPhysicalTarget)
+            {
+                return gicr;
+            }
+            ulong rTyper = KernelPlatform.ReadMmioU64(gicr + 0x0008UL);
+            ulong procNum = (rTyper >> 8) & 0xFFFFUL;
+            return procNum << 16;
+        }
+
+        /// <summary>Initializes per-CPU LPI tables and GICv3 ITS Collections so PCIe MSI-X interrupts spread across online CPUs.</summary>
         /// <param name="maxDeviceSlots">Number of PCIe devices requiring pre-allocated 4 KB ITT frames (capped at 64).</param>
         /// <returns>True when GICv3 ITS and LPI delivery are active.</returns>
         internal static bool InitializeItsAndLpis(uint maxDeviceSlots)
@@ -306,30 +330,68 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             FlushRangeToRam((ulong)propVirt, 8192UL);
 
-            ulong pendPhys = AllocAlignedZeroContiguous4K(16u, 16u);
-            if (pendPhys == 0UL)
+            uint onlineCpus = (CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 0u) ? CpuLocal.OnlineCpuCount : 1u;
+            if (onlineCpus > (uint)CpuMask.MaxCpus)
+            {
+                onlineCpus = (uint)CpuMask.MaxCpus;
+            }
+            uint configuredCpus = 0u;
+            for (uint c = 0u; c < onlineCpus; c++)
+            {
+                CpuLocalData* slot = CpuLocal.GetCpuSlot(c);
+                ulong gicr = slot != null ? slot->GicrBasePhys : 0UL;
+                if (gicr == 0UL)
+                {
+                    if (c == 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                ulong pendPhys = AllocAlignedZeroContiguous4K(16u, 16u);
+                if (pendPhys == 0UL)
+                {
+                    if (c == 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                bool regOk = true;
+                for (uint p = 0; p < 16u; p++)
+                {
+                    if (!IommuDomainStore.RegisterPermanentHardwareFrame(pendPhys + ((ulong)p * PageTables.Page4K)))
+                    {
+                        regOk = false;
+                        break;
+                    }
+                }
+                if (!regOk)
+                {
+                    if (c == 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                FlushRangeToRam(PhysicalAllocator.PhysToVirt(pendPhys), 65536UL);
+
+                uint rCtlr = KernelPlatform.ReadMmioU32(gicr + 0x0000UL);
+                KernelPlatform.WriteMmioU32(gicr + 0x0000UL, rCtlr & ~1u);
+                WaitForGicrRwp(gicr);
+
+                ulong propBaser = (propPhys & 0x000F_FFFF_FFFF_F000UL) | (1UL << 7) | (1UL << 10) | 13UL;
+                ulong pendBaser = (pendPhys & 0x000F_FFFF_FFFF_0000UL) | (1UL << 7) | (1UL << 10) | (1UL << 62);
+                KernelPlatform.WriteMmioU64(gicr + 0x0070UL, propBaser);
+                KernelPlatform.WriteMmioU64(gicr + 0x0078UL, pendBaser);
+                KernelPlatform.WriteMmioU32(gicr + 0x0000UL, rCtlr | 1u);
+                WaitForGicrRwp(gicr);
+                configuredCpus = c + 1u;
+            }
+            if (configuredCpus == 0u)
             {
                 return false;
             }
-            for (uint p = 0; p < 16u; p++)
-            {
-                if (!IommuDomainStore.RegisterPermanentHardwareFrame(pendPhys + ((ulong)p * PageTables.Page4K)))
-                {
-                    return false;
-                }
-            }
-            FlushRangeToRam(PhysicalAllocator.PhysToVirt(pendPhys), 65536UL);
-
-            uint rCtlr = KernelPlatform.ReadMmioU32(bspGicr + 0x0000UL);
-            KernelPlatform.WriteMmioU32(bspGicr + 0x0000UL, rCtlr & ~1u);
-            WaitForGicrRwp(bspGicr);
-
-            ulong propBaser = (propPhys & 0x000F_FFFF_FFFF_F000UL) | (1UL << 7) | (1UL << 10) | 13UL;
-            ulong pendBaser = (pendPhys & 0x000F_FFFF_FFFF_0000UL) | (1UL << 7) | (1UL << 10) | (1UL << 62);
-            KernelPlatform.WriteMmioU64(bspGicr + 0x0070UL, propBaser);
-            KernelPlatform.WriteMmioU64(bspGicr + 0x0078UL, pendBaser);
-            KernelPlatform.WriteMmioU32(bspGicr + 0x0000UL, rCtlr | 1u);
-            WaitForGicrRwp(bspGicr);
 
             KernelPlatform.WriteMmioU32(GitsBasePhys + 0x0000UL, 0u);
             for (int spin = 0; spin < 1_000_000; spin++)
@@ -419,8 +481,18 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 else
                 {
-                    allocPages = pagesPerUnit;
-                    sizeField = 0UL;
+                    ulong collBytes = (ulong)configuredCpus * (ulong)entrySize;
+                    ulong collUnits = (collBytes + pageBytes - 1UL) / pageBytes;
+                    if (collUnits < 1UL)
+                    {
+                        collUnits = 1UL;
+                    }
+                    if (collUnits > maxUnits)
+                    {
+                        collUnits = maxUnits;
+                    }
+                    allocPages = (uint)(collUnits * pagesPerUnit);
+                    sizeField = collUnits - 1UL;
                 }
                 ulong tablePhys = AllocAlignedZeroContiguous4K(allocPages, pagesPerUnit);
                 if (tablePhys == 0UL)
@@ -533,15 +605,29 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
             }
 
-            if (!SubmitItsCommand(0x09UL, 0UL, (1UL << 63) | (_bspItsTargetAddr & 0x000F_FFFF_FFFF_0000UL), 0UL))
+            uint activeCollections = 0u;
+            for (uint c = 0u; c < configuredCpus; c++)
             {
-                return false;
+                ulong targetAddr = GetItsTargetAddrForCpu(c);
+                if (!SubmitItsCommand(0x09UL, 0UL, (1UL << 63) | (targetAddr & 0x000F_FFFF_FFFF_0000UL) | (ulong)(c & 0xFFFFu), 0UL))
+                {
+                    if (c == 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                if (!SubmitItsSync(c))
+                {
+                    if (c == 0u)
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                activeCollections = c + 1u;
             }
-            if (!SubmitItsSync())
-            {
-                return false;
-            }
-
+            _itsActiveCollectionCount = activeCollections;
             ItsActive = true;
             return true;
         }
@@ -571,6 +657,7 @@ namespace Basalt.Kernel.Arch.Arm64
             ulong ecamFuncPhys = msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL;
             byte msiCapOffset = (byte)((msixEntryPhys >> 48) & 0xFFUL);
 
+            uint icid = _itsActiveCollectionCount > 1u ? (irteIndex % _itsActiveCollectionCount) : 0u;
             if (!enable)
             {
                 if (isLegacyMsi)
@@ -582,7 +669,7 @@ namespace Basalt.Kernel.Arch.Arm64
                     KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                 }
                 bool discardOk = SubmitItsCommand(0x0FUL | ((ulong)itsDeviceId << 32), eventId, 0UL, 0UL) &&
-                                 SubmitItsSync();
+                                 SubmitItsSync(icid);
                 fixed (LpiVectorMapStorage* map = &_lpiToCpuVector)
                 {
                     map->Vectors[irteIndex] = 0;
@@ -602,7 +689,7 @@ namespace Basalt.Kernel.Arch.Arm64
 
             ulong dw0 = 0x0AUL | ((ulong)itsDeviceId << 32);
             ulong dw1 = (ulong)eventId | ((ulong)lpiIntId << 32);
-            if (!SubmitItsCommand(dw0, dw1, 0UL, 0UL))
+            if (!SubmitItsCommand(dw0, dw1, (ulong)(icid & 0xFFFFu), 0UL))
             {
                 return false;
             }
@@ -610,7 +697,7 @@ namespace Basalt.Kernel.Arch.Arm64
             {
                 return false;
             }
-            if (!SubmitItsSync())
+            if (!SubmitItsSync(icid))
             {
                 return false;
             }
@@ -889,9 +976,13 @@ namespace Basalt.Kernel.Arch.Arm64
 
         /// <summary>Submits a GICv3 ITS SYNC command targeting CPU 0 and polls GITS_CREADR until drained.</summary>
         /// <returns>True once GITS_CREADR matched GITS_CWRITER without stalling.</returns>
-        private static bool SubmitItsSync()
+        /// <summary>Submits a GICv3 ITS SYNC command targeting the redistributor for collection <paramref name="icid"/> and waits for consumption.</summary>
+        /// <param name="icid">Zero-based ITS Collection or logical CPU identifier.</param>
+        /// <returns>True once the ITS command queue read pointer caught up.</returns>
+        private static bool SubmitItsSync(uint icid = 0u)
         {
-            if (!SubmitItsCommand(0x05UL, 0UL, _bspItsTargetAddr & 0x000F_FFFF_FFFF_0000UL, 0UL))
+            ulong targetAddr = GetItsTargetAddrForCpu(icid);
+            if (!SubmitItsCommand(0x05UL, 0UL, targetAddr & 0x000F_FFFF_FFFF_0000UL, 0UL))
             {
                 return false;
             }

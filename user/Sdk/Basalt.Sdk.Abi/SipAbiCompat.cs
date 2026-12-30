@@ -120,6 +120,9 @@ namespace Basalt.Sip.Common
         /// <summary>Call 14 IrqBindEvent sentinel selecting kernel-mediated IOMMU-remapped PCI MSI instead of MSI-X on dual-capability devices.</summary>
         public const ulong IrqVectorLegacyMsi = BasaltAbi.IrqVectorLegacyMsi;
 
+        /// <summary>Call 13 MmioMapBar sentinel mapping a device's 4 KB PCIe ECAM config space page read-only, uncacheable, and non-executable.</summary>
+        public const ulong BarEcamConfig = BasaltAbi.BarEcamConfig;
+
         /// <summary>Invokes a Ring-0 capability syscall through the sealed trampoline page.</summary>
         /// <param name="callId">Capability syscall identifier (0 to 14).</param>
         /// <param name="arg0">First syscall argument.</param>
@@ -555,13 +558,22 @@ namespace Basalt.Sip.Common
 
         /// <summary>Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into the calling task as uncacheable RW+NX (Call 13).</summary>
         /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Map rights.</param>
-        /// <param name="barIndex">PCI BAR index (0 to 5).</param>
+        /// <param name="barIndex">PCI BAR index (0 to 5) or <see cref="BarEcamConfig"/>.</param>
         /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination base address.</param>
         /// <param name="mappedVaddr">Receives the mapped Ring-3 virtual base address.</param>
         /// <returns>Signed KernelStatus code.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static long MmioMapBar(ulong deviceCapHandle, ulong barIndex, ulong targetVaddr, out ulong mappedVaddr)
             => (long)BasaltAbi.MmioMapBar(deviceCapHandle, barIndex, targetVaddr, out mappedVaddr);
+
+        /// <summary>Maps a PCIe device's 4 KB ECAM configuration space read-only, uncacheable, and non-executable (Call 13).</summary>
+        /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Read and Map rights.</param>
+        /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination address.</param>
+        /// <param name="mappedVaddr">Receives the mapped Ring-3 virtual address.</param>
+        /// <returns>Signed KernelStatus code.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long MmioMapEcamConfig(ulong deviceCapHandle, ulong targetVaddr, out ulong mappedVaddr)
+            => (long)BasaltAbi.MmioMapEcamConfig(deviceCapHandle, targetVaddr, out mappedVaddr);
 
         /// <summary>Allocates an IOMMU IRTE slot, programs the kernel-mediated MSI-X table entry, and returns an IrqEvent handle (Call 14).</summary>
         /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Manage rights.</param>

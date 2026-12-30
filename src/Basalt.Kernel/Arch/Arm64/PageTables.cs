@@ -1147,5 +1147,125 @@ namespace Basalt.Kernel.Arch
             _ = configuredRsp;
             return 0xFUL;
         }
+
+        /// <summary>Extracts normalized fault metadata when an ARM64 EL0 synchronous exception matches the task's subscribed Pico fault mask.</summary>
+        /// <param name="frame">Hardware trap frame captured on EL0 exception entry.</param>
+        /// <param name="faultMask">Subscribed <see cref="PicoTrap.ValidFaultMask"/> subset.</param>
+        /// <param name="rawFaultAddr">Fallback fault address (unused on ARM64 where FAR_EL1 is in <paramref name="frame"/>).</param>
+        /// <param name="normalizedVec">Receives the normalized exception vector.</param>
+        /// <param name="rawErrCode">Receives the lower 32 bits of ESR_EL1.</param>
+        /// <param name="faultAddr">Receives FAR_EL1 on aborts and alignment faults or 0 otherwise.</param>
+        /// <param name="guestRip">Receives faulting ELR_EL1.</param>
+        /// <param name="guestRsp">Receives faulting SP_EL0.</param>
+        /// <param name="guestFlags">Receives sanitized SPSR_EL1 NZCV flags.</param>
+        /// <returns>True when the exception matches <paramref name="faultMask"/>.</returns>
+        internal static bool TryExtractPicoReflectableFault(
+            TrapFrame* frame,
+            ulong faultMask,
+            ulong rawFaultAddr,
+            out uint normalizedVec,
+            out uint rawErrCode,
+            out ulong faultAddr,
+            out ulong guestRip,
+            out ulong guestRsp,
+            out ulong guestFlags)
+        {
+            _ = rawFaultAddr;
+            normalizedVec = 0u;
+            rawErrCode = 0u;
+            faultAddr = 0UL;
+            guestRip = 0UL;
+            guestRsp = 0UL;
+            guestFlags = 0UL;
+            uint ec = (uint)((frame->Esr >> 26) & 0x3FUL);
+            uint candVec;
+            if (ec == 0x20u || ec == 0x24u)
+            {
+                candVec = 14u;
+            }
+            else if (ec == 0x3Cu || ec == 0x32u)
+            {
+                candVec = (faultMask & PicoTrap.FaultMaskBreakpoint) != 0UL ? 3u : 6u;
+            }
+            else if (ec == 0x00u || ec == 0x0Eu)
+            {
+                candVec = 6u;
+            }
+            else if (ec == 0x22u || ec == 0x26u)
+            {
+                candVec = 13u;
+            }
+            else
+            {
+                candVec = (uint)frame->Vector;
+            }
+            if (candVec >= 32u || (((1UL << (int)candVec) & PicoTrap.ValidFaultMask & faultMask) == 0UL))
+            {
+                return false;
+            }
+            normalizedVec = candVec;
+            rawErrCode = (uint)(frame->Esr & 0xFFFF_FFFFUL);
+            faultAddr = (candVec == 14u || candVec == 13u) ? frame->Far : 0UL;
+            guestRip = frame->Elr;
+            guestRsp = frame->SpEl0;
+            guestFlags = frame->Spsr & 0xF000_0000UL;
+            return true;
+        }
+
+        /// <summary>Saves ARM64 X0..X30 into <paramref name="dstRegs"/> and redirects <paramref name="frame"/> to the EL0 Pico fault handler.</summary>
+        /// <param name="frame">Mutable hardware trap frame.</param>
+        /// <param name="dstRegs">31-element register destination buffer inside <see cref="PicoFaultFrame"/>.</param>
+        /// <param name="handlerRip">Validated EL0 fault handler PC.</param>
+        /// <param name="handlerRsp">Validated 16-byte-aligned EL0 fault handler SP.</param>
+        /// <param name="faultFrameVaddr">Virtual address of <see cref="PicoFaultFrame"/> passed in X0.</param>
+        /// <param name="faultVec">Normalized fault vector passed in X1.</param>
+        /// <param name="faultAddr">Faulting linear address passed in X2.</param>
+        internal static void SaveAndRedirectPicoFaultFrame(
+            TrapFrame* frame,
+            ulong* dstRegs,
+            ulong handlerRip,
+            ulong handlerRsp,
+            ulong faultFrameVaddr,
+            uint faultVec,
+            ulong faultAddr)
+        {
+            dstRegs[0] = frame->X0;
+            dstRegs[1] = frame->X1;
+            dstRegs[2] = frame->X2;
+            dstRegs[3] = frame->X3;
+            dstRegs[4] = frame->X4;
+            dstRegs[5] = frame->X5;
+            dstRegs[6] = frame->X6;
+            dstRegs[7] = frame->X7;
+            dstRegs[8] = frame->X8;
+            dstRegs[9] = frame->X9;
+            dstRegs[10] = frame->X10;
+            dstRegs[11] = frame->X11;
+            dstRegs[12] = frame->X12;
+            dstRegs[13] = frame->X13;
+            dstRegs[14] = frame->X14;
+            dstRegs[15] = frame->X15;
+            dstRegs[16] = frame->X16;
+            dstRegs[17] = frame->X17;
+            dstRegs[18] = frame->X18;
+            dstRegs[19] = frame->X19;
+            dstRegs[20] = frame->X20;
+            dstRegs[21] = frame->X21;
+            dstRegs[22] = frame->X22;
+            dstRegs[23] = frame->X23;
+            dstRegs[24] = frame->X24;
+            dstRegs[25] = frame->X25;
+            dstRegs[26] = frame->X26;
+            dstRegs[27] = frame->X27;
+            dstRegs[28] = frame->X28;
+            dstRegs[29] = frame->X29;
+            dstRegs[30] = frame->X30;
+            frame->Elr = handlerRip;
+            frame->SpEl0 = handlerRsp;
+            frame->Spsr = 0UL;
+            frame->X0 = faultFrameVaddr;
+            frame->X1 = faultVec;
+            frame->X2 = faultAddr;
+        }
     }
 }

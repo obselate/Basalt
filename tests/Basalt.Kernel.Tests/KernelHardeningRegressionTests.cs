@@ -36,6 +36,8 @@ namespace Basalt.Kernel.Tests
             TestDetachedIommuBindUnbindAndTimeoutQuarantine(resetKernelWorld);
             TestPerCpuTimedWaitersDecentralizedOffCpu0(resetKernelWorld);
             TestCrossTaskSharedVmoFutexAndTimeouts(resetKernelWorld);
+            TestPicoSynchronousExceptionReflectionAndContainment(resetKernelWorld);
+            TestReadOnlyEcamMappingAndLifecycle(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -842,6 +844,127 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(taskA);
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after futex test teardown");
             Assert(PhysicalAllocator.FreeFrameCount == freeBefore, "Futex test leaked physical frames");
+        }
+
+        /// <summary>Verifies Call 11 synchronous Pico exception registration bounds, masked reflection, unmasked/re-entrant fallback, and post-revoke containment.</summary>
+        /// <param name="resetKernelWorld">Callback resetting the kernel host arena.</param>
+        private static void TestPicoSynchronousExceptionReflectionAndContainment(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* sipTask = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* picoTask = TaskManager.CreateHostTask(TaskFlags.PicoProcess);
+            Assert(sipTask != null && picoTask != null, "CreateHostTask failed");
+
+            const ulong handlerVa = 0x0000_0040_0000_0000UL;
+            const ulong trapFrameVa = 0x0000_0040_0001_0000UL;
+            const ulong faultFrameVa = 0x0000_0040_0002_0000UL;
+            const ulong handlerStackVa = 0x0000_0040_0003_0000UL;
+            const ulong handlerStackTop = handlerStackVa + PageTables.Page4K;
+
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0UL, out ulong codeVmo) == KernelStatus.Ok, "Create codeVmo failed");
+            Assert(VmoStore.Map(picoTask, 0UL, codeVmo, handlerVa, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Map codeVmo failed");
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0UL, out ulong trapVmo) == KernelStatus.Ok, "Create trapVmo failed");
+            Assert(VmoStore.Map(picoTask, 0UL, trapVmo, trapFrameVa, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map trapVmo failed");
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0UL, out ulong faultVmo) == KernelStatus.Ok, "Create faultVmo failed");
+            Assert(VmoStore.Map(picoTask, 0UL, faultVmo, faultFrameVa, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map faultVmo failed");
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0UL, out ulong stackVmo) == KernelStatus.Ok, "Create stackVmo failed");
+            Assert(VmoStore.Map(picoTask, 0UL, stackVmo, handlerStackVa, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map stackVmo failed");
+
+            Assert(PicoTrap.ValidateFaultRegistration(TaskFlags.None, sipTask->Pml4Physical, trapFrameVa, handlerVa, faultFrameVa, PicoTrap.FaultMaskPageFault, 0UL) == KernelStatus.AccessDenied, "Non-Pico task must fail AccessDenied");
+            Assert(PicoTrap.ValidateFaultRegistration(picoTask->Flags, picoTask->Pml4Physical, trapFrameVa, 1UL, 0UL, 0UL, 0UL) == KernelStatus.InvalidArgument, "Partial fault args must fail InvalidArgument");
+            Assert(PicoTrap.ValidateFaultRegistration(picoTask->Flags, picoTask->Pml4Physical, trapFrameVa, handlerVa, faultFrameVa, 1UL << 2, 0UL) == KernelStatus.InvalidArgument, "Unsupported fault mask bit must fail InvalidArgument");
+            Assert(PicoTrap.ValidateFaultRegistration(picoTask->Flags, picoTask->Pml4Physical, trapFrameVa, handlerVa, trapFrameVa + 64UL, PicoTrap.FaultMaskPageFault, 0UL) == KernelStatus.InvalidArgument, "Overlapping trap/fault frames must fail InvalidArgument");
+            Assert(PicoTrap.ValidateFaultRegistration(picoTask->Flags, picoTask->Pml4Physical, trapFrameVa, handlerVa, faultFrameVa, PicoTrap.FaultMaskPageFault | PicoTrap.FaultMaskInvalidOpcode, 1UL) == KernelStatus.InvalidArgument, "Non-zero reserved arg5 must fail InvalidArgument");
+            Assert(PicoTrap.ValidateFaultRegistration(picoTask->Flags, picoTask->Pml4Physical, trapFrameVa, handlerVa, faultFrameVa, PicoTrap.FaultMaskPageFault | PicoTrap.FaultMaskInvalidOpcode, 0UL) == KernelStatus.Ok, "Valid Pico fault registration must succeed");
+
+            Assert(PageTables.TryLookupUserPte(picoTask->Pml4Physical, faultFrameVa, out ulong ffPte), "Lookup faultFrameVa failed");
+            PicoFaultFrame* ff = (PicoFaultFrame*)KernelPlatform.PhysToVirt(ffPte & PageTables.AddrMask);
+            ff->HandlerRsp = handlerStackTop;
+
+            TrapFrame tf = default;
+            tf.Vector = 14UL;
+            tf.ErrorCode = 6UL;
+            tf.Rip = 0x0000_0040_0000_0123UL;
+            tf.Rsp = handlerStackTop - 128UL;
+            tf.Rflags = 0x0000_0246UL;
+            tf.Rax = 0x1122_3344_5566_7788UL;
+            tf.R15 = 0xDEAD_BEEF_CAFE_BABEUL;
+            ulong mask = PicoTrap.FaultMaskPageFault | PicoTrap.FaultMaskInvalidOpcode;
+            Assert(PicoTrap.TryReflectException(picoTask, handlerVa, faultFrameVa, mask, 0x0000_0000_BAD0_1000UL, &tf), "Subscribed #PF must reflect");
+            Assert(ff->ActiveFlag == 1u && ff->FaultCount == 1u && ff->FaultVector == 14u && ff->ErrorCode == 6u, "PicoFaultFrame metadata mismatch");
+            Assert(ff->FaultAddress == 0x0000_0000_BAD0_1000UL && ff->Regs[0] == 0x1122_3344_5566_7788UL && ff->Regs[14] == 0xDEAD_BEEF_CAFE_BABEUL, "PicoFaultFrame GPR/addr capture mismatch");
+            Assert(tf.Rip == handlerVa && tf.Rsp == handlerStackTop && tf.Rdi == faultFrameVa && tf.Rsi == 14UL && tf.Rdx == 0x0000_0000_BAD0_1000UL, "Redirected TrapFrame mismatch");
+
+            tf.Vector = 6UL;
+            Assert(!PicoTrap.TryReflectException(picoTask, handlerVa, faultFrameVa, mask, 0UL, &tf), "Re-entrant fault while ActiveFlag=1 must fall through");
+
+            ff->ActiveFlag = 0u;
+            tf.Vector = 0UL;
+            Assert(!PicoTrap.TryReflectException(picoTask, handlerVa, faultFrameVa, mask, 0UL, &tf), "Unmasked #DE must fall through");
+
+            tf.Vector = 6UL;
+            Assert(PicoTrap.TryReflectException(picoTask, handlerVa, faultFrameVa, mask, 0UL, &tf), "Subscribed #UD must reflect");
+            Assert(ff->FaultCount == 2u && ff->FaultVector == 6u && ff->FaultAddress == 0UL, "Second reflected fault metadata mismatch");
+
+            ff->ActiveFlag = 0u;
+            Assert(VmoStore.Map(picoTask, 0UL, faultVmo, faultFrameVa, 0UL, PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "Unmap faultVmo failed");
+            tf.Vector = 14UL;
+            Assert(!PicoTrap.TryReflectException(picoTask, handlerVa, faultFrameVa, mask, 0x1234UL, &tf), "Post-unmap fault must fall through");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after Pico fault reflection test");
+
+            TaskManager.DestroyHostTask(picoTask);
+            TaskManager.DestroyHostTask(sipTask);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after Pico fault reflection teardown");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, "Pico fault reflection test leaked physical frames");
+        }
+
+        /// <summary>Verifies Call 13 read-only ECAM config space mapping, Read-right enforcement, transfer blocking, and clean unmap on release.</summary>
+        /// <param name="resetKernelWorld">Callback resetting the kernel host arena.</param>
+        private static void TestReadOnlyEcamMappingAndLifecycle(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* root = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* drv = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(root != null && drv != null, "CreateHostTask failed");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            ulong ecamFrame = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(ecamFrame != 0UL, "Alloc ecamFrame failed");
+            DeviceDescriptor desc = default;
+            desc.Segment = 0;
+            desc.Bdf = PciConfig.PackBdf(2, 0, 0);
+            desc.VendorDeviceId = 0x1041_1AF4u;
+            desc.ClassRev = 0x0200_0000u;
+            desc.EcamPhys = ecamFrame;
+            uint devId = IommuDomainStore.RegisterDiscoveredDevice(in desc);
+            ulong rootCap = 0UL;
+            Assert(devId != 0u && IommuDomainStore.GrantDeviceToTask(root, devId, out rootCap) == KernelStatus.Ok, "Device setup failed");
+
+            const ulong ecamVa = 0x0000_0080_0300_0000UL;
+            Assert(SyscallContractCore.DispatchMmioMapBar(root, rootCap, 6UL, ecamVa, out _) == KernelStatus.InvalidArgument, "BAR 6 must still fail InvalidArgument");
+
+            Assert(SyscallContractCore.DispatchCapGrant(root, rootCap, (ulong)(RightsMask.Map | RightsMask.Transfer), out ulong noReadCap) == KernelStatus.Ok, "Derive no-Read DeviceCap failed");
+            Assert(SyscallContractCore.DispatchMmioMapBar(root, noReadCap, IommuDomainStore.EcamConfigBarSelect, ecamVa, out _) == KernelStatus.AccessDenied, "ECAM map without Read right must fail AccessDenied");
+            Assert(SyscallContractCore.DispatchCapRevoke(root, noReadCap, 0UL, 1UL) == KernelStatus.Ok, "Revoke noReadCap failed");
+
+            Assert(SyscallContractCore.DispatchMmioMapBar(root, rootCap, IommuDomainStore.EcamConfigBarSelect, ecamVa, out ulong mappedVa) == KernelStatus.Ok && mappedVa == ecamVa, "Read-only ECAM map failed");
+            Assert(PageTables.TryLookupUserPte(root->Pml4Physical, ecamVa, out ulong pte), "ECAM PTE missing");
+            Assert((pte & PageTables.AddrMask) == desc.EcamPhys, "ECAM PTE physical address mismatch");
+            Assert((pte & (PageTables.PtePresent | PageTables.PteUser | PageTables.PtePcd | PageTables.PtePwt | PageTables.PteNx)) == (PageTables.PtePresent | PageTables.PteUser | PageTables.PtePcd | PageTables.PtePwt | PageTables.PteNx), "ECAM PTE must be UC+NX+User+Present");
+            Assert((pte & PageTables.PteWrite) == 0UL, "ECAM PTE must be read-only");
+            Assert(SyscallContractCore.DispatchMmioMapBar(root, rootCap, IommuDomainStore.EcamConfigBarSelect, ecamVa + PageTables.Page4K, out _) == KernelStatus.Busy, "Duplicate ECAM map must fail Busy");
+
+            Assert(VmoStore.Create(root, PageTables.Page4K, 0UL, out ulong chVmo) == KernelStatus.Ok, "Create chVmo failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(root, drv, chVmo, 16u, out ulong chA, out _) == KernelStatus.Ok, "Create channel failed");
+            Assert(ChannelStore.TransferHandle(root, chA, rootCap, 2UL, out _) == KernelStatus.Busy, "DeviceCap transfer with active ECAM mapping must fail Busy");
+
+            TaskManager.DestroyHostTask(drv);
+            TaskManager.DestroyHostTask(root);
+            PhysicalAllocator.FreeFrame4K(ecamFrame);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after ECAM test teardown");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, "ECAM test leaked physical frames");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

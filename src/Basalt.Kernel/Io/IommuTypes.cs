@@ -149,6 +149,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5.</summary>
         internal fixed ulong BarMappedBytes[6];
 
+        /// <summary>Ring-3 virtual address of this device's read-only 4 KB PCIe ECAM configuration mapping, or 0 if unmapped.</summary>
+        internal ulong EcamMappedVirt;
+
         /// <summary>Bitmask of discovered VirtIO PCIe capabilities (bit 0 common, bit 1 notify, bit 2 device config).</summary>
         internal byte VirtioCapFlags;
 

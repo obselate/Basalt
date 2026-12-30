@@ -512,7 +512,7 @@ namespace Basalt.Kernel.Tasks
             {
                 return KernelStatus.IommuRequired;
             }
-            if (barIndexRaw >= 6UL)
+            if (barIndexRaw >= 6UL && barIndexRaw != IommuDomainStore.EcamConfigBarSelect)
             {
                 return KernelStatus.InvalidArgument;
             }

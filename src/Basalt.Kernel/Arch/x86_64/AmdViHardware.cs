@@ -488,7 +488,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 return CommitAndWait(unit);
             }
 
-            uint apicId = AcpiMadt.BspApicId;
+            uint onlineCpus = (CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 0u) ? CpuLocal.OnlineCpuCount : 1u;
+            uint targetCpu = irteIndex % onlineCpus;
+            CpuLocalData* targetSlot = CpuLocal.IsInitialized ? CpuLocal.GetCpuSlot(targetCpu) : null;
+            uint apicId = targetSlot != null ? targetSlot->ApicId : AcpiMadt.BspApicId;
+            if (unit->UseEim == 0 && apicId > 0xFEu)
+            {
+                apicId = AcpiMadt.BspApicId;
+            }
             if (!isLegacyMsi && msixEntryPhys != 0)
             {
                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);

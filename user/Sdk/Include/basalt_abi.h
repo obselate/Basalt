@@ -108,6 +108,27 @@ typedef struct {
 #define BASALT_BOOT_INFO_MAGIC 0xBA5A17B0071F0001ULL
 #define BASALT_THREAD_EXIT_MAGIC 0xBA5A1708E8170001ULL
 #define BASALT_IRQ_VECTOR_LEGACY_MSI 0x80000000ULL
+#define BASALT_BAR_ECAM_CONFIG 0x80000000ULL
+
+#define BASALT_PICO_FAULT_DIVIDE_ERROR 0x0001ULL
+#define BASALT_PICO_FAULT_BREAKPOINT 0x0008ULL
+#define BASALT_PICO_FAULT_INVALID_OPCODE 0x0040ULL
+#define BASALT_PICO_FAULT_GENERAL_PROTECTION 0x2000ULL
+#define BASALT_PICO_FAULT_PAGE_FAULT 0x4000ULL
+#define BASALT_PICO_FAULT_ALL 0x6049ULL
+
+typedef struct {
+    uint64_t regs[31];
+    uint64_t guest_rip;
+    uint64_t guest_rsp;
+    uint64_t guest_flags;
+    uint64_t fault_address;
+    uint64_t handler_rsp;
+    uint32_t fault_vector;
+    uint32_t error_code;
+    uint32_t active_flag;
+    uint32_t fault_count;
+} basalt_pico_fault_frame_t;
 
 extern basalt_status_t SipSyscall6(
     uint64_t call_id,
@@ -332,6 +353,26 @@ static inline basalt_status_t basalt_pico_trap_register(uint64_t trap_handler_ri
     return SipSyscall6(BASALT_SYS_PICO_TRAP_REGISTER, trap_handler_rip, trap_frame_vaddr, 0, 0, 0, 0, &o0, &o1);
 }
 
+static inline basalt_status_t basalt_pico_trap_register_ex(
+    uint64_t trap_handler_rip,
+    uint64_t trap_frame_vaddr,
+    uint64_t fault_handler_rip,
+    uint64_t fault_frame_vaddr,
+    uint64_t fault_mask) {
+    uint64_t o0 = 0;
+    uint64_t o1 = 0;
+    return SipSyscall6(
+        BASALT_SYS_PICO_TRAP_REGISTER,
+        trap_handler_rip,
+        trap_frame_vaddr,
+        fault_handler_rip,
+        fault_frame_vaddr,
+        fault_mask,
+        0,
+        &o0,
+        &o1);
+}
+
 static inline basalt_status_t basalt_iommu_bind_vmo(
     basalt_handle_t device_cap,
     basalt_handle_t vmo,
@@ -349,6 +390,13 @@ static inline basalt_status_t basalt_mmio_map_bar(
     uint64_t *out_vaddr) {
     uint64_t ignored = 0;
     return SipSyscall6(BASALT_SYS_MMIO_MAP_BAR, device_cap, bar_index, target_vaddr, 0, 0, 0, out_vaddr, &ignored);
+}
+
+static inline basalt_status_t basalt_mmio_map_ecam_config(
+    basalt_handle_t device_cap,
+    uint64_t target_vaddr,
+    uint64_t *out_vaddr) {
+    return basalt_mmio_map_bar(device_cap, BASALT_BAR_ECAM_CONFIG, target_vaddr, out_vaddr);
 }
 
 static inline basalt_status_t basalt_irq_bind_event(

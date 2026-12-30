@@ -114,6 +114,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address configured via Call 11, or 0 when unregistered.</summary>
         internal ulong PicoTrapFrameVaddr;
 
+        /// <summary>Registered Ring-3 synchronous Pico fault handler RIP configured via Call 11 Arg2, or 0 when disabled.</summary>
+        internal ulong PicoFaultHandlerRip;
+
+        /// <summary>Registered Ring-3 <see cref="PicoFaultFrame"/> virtual address configured via Call 11 Arg3, or 0 when disabled.</summary>
+        internal ulong PicoFaultFrameVaddr;
+
+        /// <summary>Bitmask of synchronous exceptions reflected into <see cref="PicoFaultHandlerRip"/> configured via Call 11 Arg4.</summary>
+        internal ulong PicoFaultMask;
+
         /// <summary>Cached <see cref="TaskControlBlock.Pml4MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
         internal ulong CachedPicoEpoch;
 
@@ -1190,6 +1199,22 @@ namespace Basalt.Kernel.Tasks
                 return;
             }
 
+            if ((task->Flags & TaskFlags.PicoProcess) != 0 &&
+                thread->PicoFaultHandlerRip != 0UL)
+            {
+                ArchHal.ExtractUserFaultInfo(frame, out _, out _, out _, out ulong reflectFaultAddr);
+                if (PicoTrap.TryReflectException(
+                    task,
+                    thread->PicoFaultHandlerRip,
+                    thread->PicoFaultFrameVaddr,
+                    thread->PicoFaultMask,
+                    reflectFaultAddr,
+                    frame))
+                {
+                    return;
+                }
+            }
+
             SaveThreadExtendedState(thread, savedXmm0To5);
             TrapFrame localFrame = *frame;
             thread->Context = localFrame;
@@ -1226,9 +1251,9 @@ namespace Basalt.Kernel.Tasks
         /// <param name="thread">Active thread registering its trap reflection target.</param>
         /// <param name="trapHandlerRip">User-executable Ring-3 trap handler instruction pointer.</param>
         /// <param name="trapFrameVaddr">8-byte-aligned single-page user-writable <see cref="PicoTrapFrame"/> virtual address.</param>
-        /// <param name="extraArg2">Reserved argument 2 (must be zero).</param>
-        /// <param name="extraArg3">Reserved argument 3 (must be zero).</param>
-        /// <param name="extraArg4">Reserved argument 4 (must be zero).</param>
+        /// <param name="extraArg2">Optional Ring-3 executable synchronous fault handler RIP, or 0 to disable.</param>
+        /// <param name="extraArg3">Optional single-page user-writable <see cref="PicoFaultFrame"/> virtual address, or 0 to disable.</param>
+        /// <param name="extraArg4">Optional bitmask of reflectable synchronous faults, or 0 to disable.</param>
         /// <param name="extraArg5">Reserved argument 5 (must be zero).</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus RegisterPicoTrap(
@@ -1241,8 +1266,7 @@ namespace Basalt.Kernel.Tasks
             ulong extraArg4,
             ulong extraArg5)
         {
-            if (caller == null || thread == null ||
-                extraArg2 != 0UL || extraArg3 != 0UL || extraArg4 != 0UL || extraArg5 != 0UL)
+            if (caller == null || thread == null || extraArg5 != 0UL)
             {
                 return KernelStatus.InvalidArgument;
             }
@@ -1264,8 +1288,22 @@ namespace Basalt.Kernel.Tasks
                     status = PicoTrap.ValidateRegistrationAndResolve(caller->Flags, caller->Pml4Physical, trapHandlerRip, trapFrameVaddr, out ulong framePhys);
                     if (status == KernelStatus.Ok)
                     {
+                        status = PicoTrap.ValidateFaultRegistration(
+                            caller->Flags,
+                            caller->Pml4Physical,
+                            trapFrameVaddr,
+                            extraArg2,
+                            extraArg3,
+                            extraArg4,
+                            extraArg5);
+                    }
+                    if (status == KernelStatus.Ok)
+                    {
                         thread->PicoTrapHandlerRip = trapHandlerRip;
                         thread->PicoTrapFrameVaddr = trapFrameVaddr;
+                        thread->PicoFaultHandlerRip = extraArg2;
+                        thread->PicoFaultFrameVaddr = extraArg3;
+                        thread->PicoFaultMask = extraArg4;
                         thread->CachedPicoEpoch = caller->Pml4MutationEpoch;
                         thread->CachedPicoFramePhys = framePhys;
                         thread->CachedPicoStackPage = 0UL;

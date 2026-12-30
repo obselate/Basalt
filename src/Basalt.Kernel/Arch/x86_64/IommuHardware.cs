@@ -858,7 +858,14 @@ namespace Basalt.Kernel.Arch.X86_64
                         }
                         else
                         {
-                            uint apicId = AcpiMadt.BspApicId;
+                            uint onlineCpus = (CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 0u) ? CpuLocal.OnlineCpuCount : 1u;
+                            uint targetCpu = irteIndex % onlineCpus;
+                            CpuLocalData* targetSlot = CpuLocal.IsInitialized ? CpuLocal.GetCpuSlot(targetCpu) : null;
+                            uint apicId = targetSlot != null ? targetSlot->ApicId : AcpiMadt.BspApicId;
+                            if (irUnit->UseEim == 0 && apicId > 0xFEu)
+                            {
+                                apicId = AcpiMadt.BspApicId;
+                            }
                             ulong dstField = irUnit->UseEim != 0
                                 ? ((ulong)apicId << 32)
                                 : ((ulong)(apicId & 0xFFu) << 40);

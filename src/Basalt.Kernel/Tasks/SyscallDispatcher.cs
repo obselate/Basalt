@@ -343,23 +343,22 @@ namespace Basalt.Kernel.Tasks
 
                 case 11UL:
                 {
-                    if (frame->Arg2 != 0UL ||
-                        frame->Arg3 != 0UL ||
-                        frame->Arg4 != 0UL ||
-                        frame->Arg5 != 0UL ||
+                    if (frame->Arg5 != 0UL ||
                         (caller->Flags & TaskFlags.PicoProcess) == 0 ||
                         thread->PicoTrapHandlerRip != frame->Arg0 ||
                         thread->PicoTrapFrameVaddr != frame->Arg1 ||
+                        thread->PicoFaultHandlerRip != frame->Arg2 ||
+                        thread->PicoFaultFrameVaddr != frame->Arg3 ||
+                        thread->PicoFaultMask != frame->Arg4 ||
                         thread->CachedPicoEpoch == 0UL)
                     {
                         return 0;
                     }
-                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
-                    byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
-                    bool epochMatched = TaskManager.IsTaskAliveLocked(caller) &&
+                    KernelPlatform.AtomicFetchAddU32(&caller->InFlightPicoReflect, 1u);
+                    bool epochMatched = caller->State < TaskState.Frozen &&
                                         thread->OwnerTaskId == caller->TaskId &&
-                                        thread->CachedPicoEpoch == caller->Pml4MutationEpoch;
-                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
+                                        thread->CachedPicoEpoch == KernelPlatform.AtomicLoadAcquireU64(&caller->Pml4MutationEpoch);
+                    KernelPlatform.AtomicFetchAddU32(&caller->InFlightPicoReflect, 0xFFFF_FFFFu);
                     if (!epochMatched)
                     {
                         return 0;

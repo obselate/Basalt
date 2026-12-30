@@ -143,7 +143,42 @@ namespace Basalt.Kernel.Tasks
         internal uint TrapCount;
     }
 
-    /// <summary>Validates Call 11 PicoTrapRegister requests and performs SMAP-clean Ring-0 to Ring-3 Pico-process SYSCALL reflection.</summary>
+    /// <summary>Represents the 304-byte Ring-3 VMO-mapped frame populated by Ring 0 on a reflected synchronous Pico-process exception.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct PicoFaultFrame
+    {
+        /// <summary>Saved guest general-purpose registers (x86_64 indices 0..14, ARM64 X0..X30).</summary>
+        internal fixed ulong Regs[31];
+
+        /// <summary>Faulting guest instruction pointer (x86_64 RIP, ARM64 ELR_EL1).</summary>
+        internal ulong GuestRip;
+
+        /// <summary>Faulting guest stack pointer (x86_64 RSP, ARM64 SP_EL0).</summary>
+        internal ulong GuestRsp;
+
+        /// <summary>Sanitized guest flags (x86_64 RFLAGS, ARM64 NZCV).</summary>
+        internal ulong GuestFlags;
+
+        /// <summary>Faulting linear address (x86_64 CR2 on #PF, ARM64 FAR_EL1 on abort or alignment fault).</summary>
+        internal ulong FaultAddress;
+
+        /// <summary>Optional 16-byte-aligned Ring-3 fault handler stack pointer, or 0 to reuse guest stack.</summary>
+        internal ulong HandlerRsp;
+
+        /// <summary>Normalized synchronous exception vector (0, 3, 6, 13, or 14).</summary>
+        internal uint FaultVector;
+
+        /// <summary>Architecture error code or low 32 bits of ESR_EL1.</summary>
+        internal uint ErrorCode;
+
+        /// <summary>Re-entrancy guard set to 1 by Ring 0 and cleared by the Ring-3 fault handler before resume.</summary>
+        internal uint ActiveFlag;
+
+        /// <summary>Monotonically incremented count of reflected synchronous exceptions.</summary>
+        internal uint FaultCount;
+    }
+
+    /// <summary>Validates Call 11 PicoTrapRegister requests and performs SMAP-clean Ring-0 to Ring-3 Pico-process SYSCALL and exception reflection.</summary>
     internal static unsafe class PicoTrap
     {
         /// <summary>Safe Ring-3 RFLAGS bits preserved across SYSCALL and SYSRETQ (CF, PF, AF, ZF, SF, DF, OF, AC, ID).</summary>
@@ -151,6 +186,29 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Baseline Ring-3 RFLAGS enabling hardware interrupts (IF=1, reserved bit 1 set, DF=0).</summary>
         internal const ulong InitialUserRflags = 0x0000_0202UL;
+
+        /// <summary>Fault mask bit enabling divide-error (#DE, vector 0) reflection.</summary>
+        internal const ulong FaultMaskDivideError = 1UL << 0;
+
+        /// <summary>Fault mask bit enabling breakpoint (#BP, vector 3 or ARM64 BRK) reflection.</summary>
+        internal const ulong FaultMaskBreakpoint = 1UL << 3;
+
+        /// <summary>Fault mask bit enabling invalid-opcode (#UD, vector 6 or ARM64 undefined instruction) reflection.</summary>
+        internal const ulong FaultMaskInvalidOpcode = 1UL << 6;
+
+        /// <summary>Fault mask bit enabling general-protection (#GP, vector 13 or ARM64 alignment) reflection.</summary>
+        internal const ulong FaultMaskGeneralProtection = 1UL << 13;
+
+        /// <summary>Fault mask bit enabling page-fault (#PF, vector 14 or ARM64 abort) reflection.</summary>
+        internal const ulong FaultMaskPageFault = 1UL << 14;
+
+        /// <summary>Combined bitmask of all synchronous Pico exceptions permitted on Call 11.</summary>
+        internal const ulong ValidFaultMask =
+            FaultMaskDivideError |
+            FaultMaskBreakpoint |
+            FaultMaskInvalidOpcode |
+            FaultMaskGeneralProtection |
+            FaultMaskPageFault;
 
         /// <summary>Validates a thread's Call 11 (PicoTrapRegister) handler entry point and trap-frame VMO address.</summary>
         /// <param name="taskFlags">Calling task flags requiring <see cref="TaskFlags.PicoProcess"/>.</param>
@@ -470,6 +528,161 @@ namespace Basalt.Kernel.Tasks
             frame->OutValue0 = tf->Rax;
             frame->OutValue1 = tf->GuestRip;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Validates optional Call 11 synchronous exception reflection handler, frame address, and mask arguments.</summary>
+        /// <param name="taskFlags">Calling task flags requiring <see cref="TaskFlags.PicoProcess"/>.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapFrameVaddr">Validated syscall <see cref="PicoTrapFrame"/> virtual address used for non-overlap checking.</param>
+        /// <param name="faultHandlerRip">Optional Ring-3 executable fault handler RIP, or 0 to disable.</param>
+        /// <param name="faultFrameVaddr">Optional single-page user-writable <see cref="PicoFaultFrame"/> virtual address, or 0 to disable.</param>
+        /// <param name="faultMask">Bitmask of reflectable faults matching <see cref="ValidFaultMask"/>, or 0 to disable.</param>
+        /// <param name="reservedArg5">Reserved Call 11 argument 5 (must be 0).</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when valid, or an explicit negative error code.</returns>
+        internal static KernelStatus ValidateFaultRegistration(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapFrameVaddr,
+            ulong faultHandlerRip,
+            ulong faultFrameVaddr,
+            ulong faultMask,
+            ulong reservedArg5)
+        {
+            if (reservedArg5 != 0UL)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if ((taskFlags & TaskFlags.PicoProcess) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            if (faultHandlerRip == 0UL && faultFrameVaddr == 0UL && faultMask == 0UL)
+            {
+                return KernelStatus.Ok;
+            }
+            if (faultHandlerRip == 0UL ||
+                faultFrameVaddr == 0UL ||
+                faultMask == 0UL ||
+                (faultMask & ~ValidFaultMask) != 0UL)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (taskPml4Phys == 0UL ||
+                faultHandlerRip < PageTables.UserVirtMin ||
+                faultHandlerRip >= VmoStore.UserMapMax ||
+                !PageTables.IsUserExecutableAddress(taskPml4Phys, faultHandlerRip))
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            ulong faultSize = (ulong)sizeof(PicoFaultFrame);
+            if ((faultFrameVaddr & 7UL) != 0UL ||
+                faultFrameVaddr < PageTables.UserVirtMin ||
+                faultFrameVaddr > VmoStore.UserMapMax - faultSize ||
+                ((faultFrameVaddr & (PageTables.Page4K - 1UL)) + faultSize) > PageTables.Page4K ||
+                !PageTables.TryLookupUserPte(taskPml4Phys, faultFrameVaddr, out ulong leafPte) ||
+                !PageTables.IsLeafUserWritableData(leafPte))
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            ulong trapEnd = trapFrameVaddr + (ulong)sizeof(PicoTrapFrame);
+            ulong faultEnd = faultFrameVaddr + faultSize;
+            if (trapFrameVaddr != 0UL && faultFrameVaddr < trapEnd && trapFrameVaddr < faultEnd)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Attempts to reflect a masked synchronous Ring-3 exception into the registered Pico fault handler without acquiring spinlocks.</summary>
+        /// <param name="task">Active Pico-process task control block.</param>
+        /// <param name="faultHandlerRip">Registered Ring-3 executable fault handler RIP.</param>
+        /// <param name="faultFrameVaddr">Registered Ring-3 writable <see cref="PicoFaultFrame"/> virtual address.</param>
+        /// <param name="faultMask">Subscribed fault mask.</param>
+        /// <param name="rawFaultAddr">Raw hardware fault address (CR2 on x86_64 #PF, FAR_EL1 on ARM64).</param>
+        /// <param name="frame">Mutable hardware <see cref="TrapFrame"/> redirected to the handler when returning true.</param>
+        /// <returns>True when redirected cleanly to the Ring-3 handler, or false to fall through to task freeze or termination.</returns>
+        internal static bool TryReflectException(
+            TaskControlBlock* task,
+            ulong faultHandlerRip,
+            ulong faultFrameVaddr,
+            ulong faultMask,
+            ulong rawFaultAddr,
+            TrapFrame* frame)
+        {
+            if (task == null ||
+                frame == null ||
+                (task->Flags & TaskFlags.PicoProcess) == 0 ||
+                faultHandlerRip == 0UL ||
+                faultFrameVaddr == 0UL ||
+                faultMask == 0UL)
+            {
+                return false;
+            }
+            if (!PageTables.TryExtractPicoReflectableFault(
+                frame,
+                faultMask,
+                rawFaultAddr,
+                out uint faultVec,
+                out uint errCode,
+                out ulong faultAddr,
+                out ulong guestRip,
+                out ulong guestRsp,
+                out ulong guestFlags))
+            {
+                return false;
+            }
+
+            ulong faultSize = (ulong)sizeof(PicoFaultFrame);
+            if (faultHandlerRip < PageTables.UserVirtMin ||
+                faultHandlerRip >= VmoStore.UserMapMax ||
+                (faultFrameVaddr & 7UL) != 0UL ||
+                faultFrameVaddr < PageTables.UserVirtMin ||
+                faultFrameVaddr > VmoStore.UserMapMax - faultSize ||
+                ((faultFrameVaddr & (PageTables.Page4K - 1UL)) + faultSize) > PageTables.Page4K)
+            {
+                return false;
+            }
+
+            KernelPlatform.AtomicFetchAddU32(&task->InFlightPicoReflect, 1u);
+            bool reflected = false;
+            ulong pml4 = task->Pml4Physical;
+            if (task->State < TaskState.Frozen &&
+                pml4 != 0UL &&
+                PageTables.IsUserExecutableAddress(pml4, faultHandlerRip) &&
+                PageTables.TryLookupUserPte(pml4, faultFrameVaddr, out ulong leafPte) &&
+                PageTables.IsLeafUserWritableData(leafPte))
+            {
+                ulong framePhys = (leafPte & PageTables.AddrMask) + (faultFrameVaddr & (PageTables.Page4K - 1UL));
+                PicoFaultFrame* ff = (PicoFaultFrame*)KernelPlatform.PhysToVirt(framePhys);
+                if (ff->ActiveFlag == 0u)
+                {
+                    ulong configuredRsp = ff->HandlerRsp;
+                    ulong candidateRsp = configuredRsp != 0UL ? configuredRsp : guestRsp;
+                    ulong alignMask = PageTables.PicoStackAlignMask(configuredRsp);
+                    if ((candidateRsp & alignMask) == 0UL &&
+                        candidateRsp >= PageTables.UserVirtMin + 64UL &&
+                        candidateRsp < VmoStore.SystemUserMapMax &&
+                        PageTables.IsUserWritableAddress(pml4, candidateRsp - 8UL) &&
+                        (((candidateRsp - 64UL) >> 12) == ((candidateRsp - 8UL) >> 12) ||
+                         PageTables.IsUserWritableAddress(pml4, candidateRsp - 64UL)))
+                    {
+                        ff->GuestRip = guestRip;
+                        ff->GuestRsp = guestRsp;
+                        ff->GuestFlags = guestFlags;
+                        ff->FaultAddress = faultAddr;
+                        ff->FaultVector = faultVec;
+                        ff->ErrorCode = errCode;
+                        ff->ActiveFlag = 1u;
+                        ff->FaultCount++;
+                        PageTables.SaveAndRedirectPicoFaultFrame(frame, ff->Regs, faultHandlerRip, candidateRsp, faultFrameVaddr, faultVec, faultAddr);
+                        reflected = true;
+                    }
+                }
+            }
+            KernelPlatform.AtomicFetchAddU32(&task->InFlightPicoReflect, 0xFFFF_FFFFu);
+            return reflected;
         }
     }
 }

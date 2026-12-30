@@ -357,4 +357,65 @@ namespace Basalt.Sdk.Abi
         /// <summary>Optional desktop shell service tag ("UI.SHELL").</summary>
         public const ulong UiShell = 0x4C4C4548532E4955UL;
     }
+
+    /// <summary>Bitmask of synchronous Ring-3 exceptions eligible for Call 11 Pico-process reflection.</summary>
+    [Flags]
+    public enum PicoFaultMask : ulong
+    {
+        /// <summary>No synchronous fault reflection registered.</summary>
+        None = 0,
+
+        /// <summary>Divide error (#DE, vector 0).</summary>
+        DivideError = 1UL << 0,
+
+        /// <summary>Breakpoint (#BP, vector 3 or ARM64 BRK).</summary>
+        Breakpoint = 1UL << 3,
+
+        /// <summary>Invalid opcode (#UD, vector 6 or ARM64 undefined instruction).</summary>
+        InvalidOpcode = 1UL << 6,
+
+        /// <summary>General protection fault (#GP, vector 13 or ARM64 alignment fault).</summary>
+        GeneralProtection = 1UL << 13,
+
+        /// <summary>Page fault (#PF, vector 14 or ARM64 instruction or data abort).</summary>
+        PageFault = 1UL << 14,
+
+        /// <summary>All reflectable synchronous Pico exception classes.</summary>
+        All = DivideError | Breakpoint | InvalidOpcode | GeneralProtection | PageFault
+    }
+
+    /// <summary>304-byte Ring-3 VMO-mapped frame populated by Ring 0 on a reflected synchronous Pico-process exception.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct PicoFaultFrame
+    {
+        /// <summary>Saved guest general-purpose registers (x86_64 indices 0..14, ARM64 X0..X30).</summary>
+        public fixed ulong Regs[31];
+
+        /// <summary>Faulting guest instruction pointer (x86_64 RIP, ARM64 ELR_EL1).</summary>
+        public ulong GuestRip;
+
+        /// <summary>Faulting guest stack pointer (x86_64 RSP, ARM64 SP_EL0).</summary>
+        public ulong GuestRsp;
+
+        /// <summary>Sanitized guest flags (x86_64 RFLAGS, ARM64 NZCV).</summary>
+        public ulong GuestFlags;
+
+        /// <summary>Faulting linear address (x86_64 CR2 on #PF, ARM64 FAR_EL1 on abort or alignment fault).</summary>
+        public ulong FaultAddress;
+
+        /// <summary>Optional 16-byte-aligned Ring-3 fault handler stack pointer, or 0 to reuse guest stack.</summary>
+        public ulong HandlerRsp;
+
+        /// <summary>Normalized synchronous exception vector (0, 3, 6, 13, or 14).</summary>
+        public uint FaultVector;
+
+        /// <summary>Architecture error code or low 32 bits of ESR_EL1.</summary>
+        public uint ErrorCode;
+
+        /// <summary>Re-entrancy guard set to 1 by Ring 0 and cleared by the Ring-3 fault handler before resume.</summary>
+        public uint ActiveFlag;
+
+        /// <summary>Monotonically incremented count of reflected synchronous exceptions.</summary>
+        public uint FaultCount;
+    }
 }
