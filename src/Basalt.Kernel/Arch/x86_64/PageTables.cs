@@ -1330,6 +1330,184 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
+        /// <summary>Reports whether <paramref name="userVirt"/> is currently mapped by a user-accessible 2 MB huge-page leaf PDE.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">Ring-3 virtual address inside the candidate 2 MB region.</param>
+        /// <returns>True when the enclosing PDE is present, user-accessible, and has the Page Size (PS) bit set.</returns>
+        internal static bool HasUser2MLargePageAt(ulong taskPml4Phys, ulong userVirt)
+        {
+            if (taskPml4Phys == 0UL || userVirt < Page2M || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            if ((pml4[pml4Idx] & (PtePresent | PteUser)) != (PtePresent | PteUser))
+            {
+                return false;
+            }
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            if ((pdpt[pdptIdx] & (PtePresent | PteUser)) != (PtePresent | PteUser) || (pdpt[pdptIdx] & PtePs) != 0UL)
+            {
+                return false;
+            }
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            return (pd[pdIdx] & (PtePresent | PteUser | PtePs)) == (PtePresent | PteUser | PtePs);
+        }
+
+        /// <summary>Maps a 2 MB-aligned physically contiguous normal-memory block into a Ring-3 task with strict W^X enforcement.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address inside PML4[0..255].</param>
+        /// <param name="phys2M">2 MB-aligned physical base address of 512 contiguous backing frames.</param>
+        /// <param name="writable">True to grant write permission.</param>
+        /// <param name="executable">True to grant instruction execute permission (disallowed when <paramref name="writable"/> is true).</param>
+        /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PDE changes.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
+        /// <returns>True when the 2 MB user leaf mapping is installed.</returns>
+        internal static bool MapUser2M(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong phys2M,
+            bool writable,
+            bool executable,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
+        {
+            if (writable && executable)
+            {
+                return false;
+            }
+            if ((userVirt & (Page2M - 1UL)) != 0UL || (phys2M & (Page2M - 1UL)) != 0UL)
+            {
+                return false;
+            }
+            if (userVirt < Page2M || userVirt >= UserVirtMax || userVirt + Page2M > UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
+            if (pdptPhys == 0UL)
+            {
+                return false;
+            }
+            SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
+            if (pdPhys == 0UL)
+            {
+                return false;
+            }
+
+            ulong* pd = TableVirt(pdPhys);
+            ulong oldPde = pd[pdIdx];
+            if ((oldPde & PtePresent) != 0UL && (oldPde & PtePs) == 0UL)
+            {
+                return false;
+            }
+
+            ulong flags = PtePresent | PteUser | PtePs;
+            if (writable)
+            {
+                flags |= PteWrite;
+            }
+            if (!executable)
+            {
+                flags |= PteNx;
+            }
+            ulong newPde = (phys2M & ~0x1F_FFFFUL) | flags;
+            if ((oldPde & ~0x60UL) == newPde)
+            {
+                return true;
+            }
+            pd[pdIdx] = newPde;
+            if ((oldPde & PtePresent) != 0UL)
+            {
+                BumpMutationEpoch(mutationEpoch);
+                if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+                {
+                    KernelPlatform.InvalidatePage(userVirt);
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Splits a user 2 MB huge-page PDE enclosing <paramref name="userVirt"/> into 512 4 KB leaf PTEs preserving all original attributes and physical addresses.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">Ring-3 virtual address inside the candidate 2 MB region.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a split occurs.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter incremented for the newly allocated PT frame.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged for the new PT frame.</param>
+        /// <returns>True when no 2 MB leaf was present or the split succeeded, or false on out-of-memory or quota failure.</returns>
+        internal static bool SplitUser2MTo4K(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
+        {
+            if (taskPml4Phys == 0UL || userVirt < Page2M || userVirt >= UserVirtMax)
+            {
+                return true;
+            }
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            if ((pml4[pml4Idx] & PtePresent) == 0UL)
+            {
+                return true;
+            }
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            if ((pdpt[pdptIdx] & PtePresent) == 0UL || (pdpt[pdptIdx] & PtePs) != 0UL)
+            {
+                return true;
+            }
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            ulong pde = pd[pdIdx];
+            if ((pde & (PtePresent | PtePs)) != (PtePresent | PtePs))
+            {
+                return true;
+            }
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                return false;
+            }
+            ulong ptPhys = AllocZeroTablePhys(isKernelTable: false);
+            if (ptPhys == 0UL)
+            {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
+                return false;
+            }
+            if (userTableFrameCount != null)
+            {
+                (*userTableFrameCount)++;
+            }
+            ulong basePhys = pde & ~0x1F_FFFFUL;
+            ulong inheritedFlags = (pde & (PtePresent | PteWrite | PteUser | PtePwt | PtePcd | PteNx))
+                | ((pde & PtePat2M) != 0UL ? PtePat4K : 0UL);
+            ulong* pt = TableVirt(ptPhys);
+            for (int i = 0; i < 512; i++)
+            {
+                pt[i] = (basePhys + ((ulong)i * Page4K)) | inheritedFlags;
+            }
+            pd[pdIdx] = (ptPhys & AddrMask) | PtePresent | PteWrite | PteUser;
+            BumpMutationEpoch(mutationEpoch);
+            return true;
+        }
+
         /// <summary>Unmaps a 2 MB huge Ring-3 virtual mapping from a task address space when present.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">2 MB-aligned Ring-3 virtual address to clear.</param>

@@ -388,7 +388,7 @@ namespace Basalt.Kernel.Ipc
                     return KernelStatus.InvalidHandle;
                 }
                 ChannelEndpoint* portEp = ChannelStore.GetEndpointPtr(portEpId);
-                if (portEp->Active == 0)
+                if (portEp == null || portEp->Active == 0)
                 {
                     IrqSpinLock.Release(tlk, tTok);
                     return KernelStatus.InvalidHandle;
@@ -494,7 +494,7 @@ namespace Basalt.Kernel.Ipc
             uint targetGen = watchedSlot->TargetGeneration;
             if (kind == ObjectKind.Channel)
             {
-                if (objId == 0u || objId > (uint)ChannelStore.MaxEndpoints || ChannelStore.GetEndpointPtr(objId)->Active == 0)
+                if (objId == 0u || objId > (uint)ChannelStore.MaxEndpoints || ChannelStore.GetEndpointPtr(objId) == null || ChannelStore.GetEndpointPtr(objId)->Active == 0)
                 {
                     return KernelStatus.InvalidHandle;
                 }
@@ -570,7 +570,8 @@ namespace Basalt.Kernel.Ipc
                     }
                 }
                 if ((effectiveMask & PortEvents.PeerClosed) != 0 &&
-                    ChannelStore.GetEndpointPtr(ChannelStore.GetPeerEndpointId(objId))->Active == 0)
+                    (ChannelStore.GetEndpointPtr(ChannelStore.GetPeerEndpointId(objId)) == null ||
+                     ChannelStore.GetEndpointPtr(ChannelStore.GetPeerEndpointId(objId))->Active == 0))
                 {
                     if (PushPacketVmoHeldLocked(b, PortEvents.PeerClosed))
                     {
@@ -626,7 +627,7 @@ namespace Basalt.Kernel.Ipc
             if (clearSignalIfDelivered && delivered)
             {
                 ChannelEndpoint* ep = ChannelStore.GetEndpointPtr(epId);
-                if (ep->WaiterRefCount == 0u)
+                if (ep != null && ep->WaiterRefCount == 0u)
                 {
                     ep->SignalPending = 0u;
                 }
@@ -762,7 +763,7 @@ namespace Basalt.Kernel.Ipc
                 }
             }
             uint peerId = ChannelStore.GetPeerEndpointId(epId);
-            if (peerId != 0u && peerId <= (uint)ChannelStore.MaxEndpoints && ChannelStore.GetEndpointPtr(peerId)->Active != 0)
+            if (peerId != 0u && peerId <= (uint)ChannelStore.MaxEndpoints && ChannelStore.GetEndpointPtr(peerId) != null && ChannelStore.GetEndpointPtr(peerId)->Active != 0)
             {
                 _ = NotifyEndpointEventVmoHeldLocked(peerId, PortEvents.PeerClosed);
             }
@@ -924,7 +925,7 @@ namespace Basalt.Kernel.Ipc
                 return false;
             }
             ChannelEndpoint* portEp = ChannelStore.GetEndpointPtr(portEpId);
-            if (portEp->Active == 0 || portEp->EndpointGeneration != b->PortEndpointGen)
+            if (portEp == null || portEp->Active == 0 || portEp->EndpointGeneration != b->PortEndpointGen)
             {
                 return false;
             }
@@ -1275,7 +1276,7 @@ namespace Basalt.Kernel.Ipc
                     }
                     ChannelEndpoint* portEp = ChannelStore.GetEndpointPtr(epId);
                     TaskControlBlock* owner = TaskManager.GetTaskById(b->OwnerTaskId);
-                    if (portEp->Active == 0 || portEp->EndpointGeneration != b->PortEndpointGen || owner == null || owner->State == TaskState.Free)
+                    if (portEp == null || portEp->Active == 0 || portEp->EndpointGeneration != b->PortEndpointGen || owner == null || owner->State == TaskState.Free)
                     {
                         violations++;
                     }

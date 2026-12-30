@@ -363,7 +363,7 @@ namespace Basalt.Kernel.Tests
                 for (uint v = 0; v < VmoStore.MaxVmos; v++)
                 {
                     VmoObject* vmo = VmoStore.GetVmoPtr(v);
-                    if (vmo->Active != 0 && vmo->OwnerTaskId == task2->TaskId && vmo->PageCount == 2u)
+                    if (vmo != null && vmo->Active != 0 && vmo->OwnerTaskId == task2->TaskId && vmo->PageCount == 2u)
                     {
                         ulong* dataPage = (ulong*)PhysicalAllocator.PhysToVirt(VmoStore.GetBackingFramePhys(vmo, 0u));
                         if (dataPage[0] == relocBase + 0x2000UL)

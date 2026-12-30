@@ -282,8 +282,31 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Physical base address of the permanently carved active waiter bitmask words.</summary>
         private static ulong _activeWaiterMaskPhys;
 
-        /// <summary>Physical base address of the permanently carved <see cref="ChannelEndpoint"/> array.</summary>
-        private static ulong _endpointsPhys;
+        /// <summary>Holds the top-level directory physical addresses for the demand-paged 2-level <see cref="ChannelEndpoint"/> table.</summary>
+        [StructLayout(LayoutKind.Sequential)]
+        private unsafe struct EndpointDirRoot
+        {
+            /// <summary>Physical addresses of allocated 4 KB L1 directory pages, each holding 512 4 KB chunk pointers.</summary>
+            internal fixed ulong DirPhys[ChannelStore.MaxEndpointDirs];
+        }
+
+        /// <summary>Number of 128-byte <see cref="ChannelEndpoint"/> descriptors stored per 4 KB chunk page (16 bidirectional pairs).</summary>
+        internal const int EndpointsPerChunk = 32;
+
+        /// <summary>Number of 4 KB chunk pointers stored per 4 KB L1 directory page.</summary>
+        internal const int ChunksPerDir = 512;
+
+        /// <summary>Maximum number of top-level L1 directory pages supporting up to 131,072 endpoints (65,536 channels).</summary>
+        internal const int MaxEndpointDirs = 8;
+
+        /// <summary>Top-level directory root storing physical addresses of demand-paged endpoint directory pages.</summary>
+        private static EndpointDirRoot _endpointDirs;
+
+        /// <summary>Exact count of live demand-paged 4 KB endpoint directory and chunk pages owned by <see cref="ChannelStore"/>.</summary>
+        internal static ulong TableFrameCount;
+
+        /// <summary>Monotonic non-zero generation counter assigned whenever a channel pair is allocated.</summary>
+        private static uint _nextEndpointGeneration = 1u;
 
         /// <summary>Physical base address of the permanently carved <see cref="WaitSlot"/> array.</summary>
         private static ulong _waitersPhys;
@@ -291,11 +314,11 @@ namespace Basalt.Kernel.Ipc
         /// <summary>PhysicalAllocator initialization epoch for which dynamic IPC tables were carved.</summary>
         private static ulong _allocatedEpoch;
 
-        /// <summary>Ensures boot-proportional channel endpoint, wait-slot, and waiter-mask tables are carved for the current <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        /// <summary>Ensures boot-proportional wait-slot and waiter-mask tables are carved for the current <see cref="PhysicalAllocator.InitEpoch"/> without carving endpoint chunks upfront.</summary>
         private static void EnsureInitialized()
         {
             ulong epoch = PhysicalAllocator.InitEpoch;
-            if (_allocatedEpoch == epoch && _endpointsPhys != 0UL && _waitersPhys != 0UL && _activeWaiterMaskPhys != 0UL)
+            if (_allocatedEpoch == epoch && _waitersPhys != 0UL && _activeWaiterMaskPhys != 0UL)
             {
                 return;
             }
@@ -306,6 +329,11 @@ namespace Basalt.Kernel.Ipc
             {
                 channels *= 2;
             }
+            int hardMaxChannels = (MaxEndpointDirs * ChunksPerDir * EndpointsPerChunk) / 2;
+            if (channels > hardMaxChannels)
+            {
+                channels = hardMaxChannels;
+            }
             int endpoints = channels * 2;
             int waiters = PhysicalAllocator.ComputeScaledThreadCapacity();
             int maskWords = waiters >> 6;
@@ -314,17 +342,22 @@ namespace Basalt.Kernel.Ipc
                 maskWords = 8;
             }
 
-            ulong epPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)endpoints * (ulong)sizeof(ChannelEndpoint));
             ulong wPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)waiters * (ulong)sizeof(WaitSlot));
             ulong mPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)maskWords * 8UL);
             ulong tPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)TicklessPolicy.MaxCpus * (ulong)sizeof(CpuTimedWaitState));
-            if (epPhys == 0UL || wPhys == 0UL || mPhys == 0UL || tPhys == 0UL)
+            if (wPhys == 0UL || mPhys == 0UL || tPhys == 0UL)
             {
                 KernelPlatform.Panic("ChannelStore arena carve failed");
                 return;
             }
 
-            _endpointsPhys = epPhys;
+            for (int d = 0; d < MaxEndpointDirs; d++)
+            {
+                _endpointDirs.DirPhys[d] = 0UL;
+            }
+            TableFrameCount = 0UL;
+            _nextEndpointGeneration = 1u;
+            _nextFreeChannelPair = 0u;
             _waitersPhys = wPhys;
             _activeWaiterMaskPhys = mPhys;
             _cpuTimedStatesPhys = tPhys;
@@ -342,6 +375,156 @@ namespace Basalt.Kernel.Ipc
                 cs->TimedCount = 0u;
             }
             _allocatedEpoch = epoch;
+        }
+
+        /// <summary>Allocates the next non-zero monotonic endpoint generation counter.</summary>
+        /// <returns>Fresh non-zero endpoint generation.</returns>
+        private static uint NextEndpointGenerationLocked()
+        {
+            uint gen = _nextEndpointGeneration;
+            _nextEndpointGeneration = gen == 0xFFFF_FFFFu ? 1u : (gen + 1u);
+            if (gen == 0u)
+            {
+                gen = _nextEndpointGeneration;
+                _nextEndpointGeneration = gen == 0xFFFF_FFFFu ? 1u : (gen + 1u);
+            }
+            return gen;
+        }
+
+        /// <summary>Reports whether all 512 64-bit entries of a 4 KB endpoint directory page are zero.</summary>
+        /// <param name="entries">Pointer to the 512 directory entries.</param>
+        /// <returns>True when every entry is zero.</returns>
+        private static bool IsEndpointDirEmpty(ulong* entries)
+        {
+            for (int i = 0; i < 512; i++)
+            {
+                if (entries[i] != 0UL)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Reclaims a demand-paged endpoint chunk whose 32 slots are inactive and frees its parent directory page if empty.</summary>
+        /// <param name="endpointId">One-based endpoint identifier inside the candidate chunk.</param>
+        private static void ReclaimEmptyEndpointChunkLocked(uint endpointId)
+        {
+            if (endpointId == 0u || endpointId > (uint)MaxEndpoints)
+            {
+                return;
+            }
+            uint chunkIdx = (endpointId - 1u) >> 5;
+            uint dirIdx = chunkIdx >> 9;
+            if (dirIdx >= (uint)MaxEndpointDirs)
+            {
+                return;
+            }
+            ulong dirPhys = _endpointDirs.DirPhys[dirIdx];
+            if (dirPhys == 0UL)
+            {
+                return;
+            }
+            ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+            uint dirSlot = chunkIdx & 511u;
+            ulong chunkPhys = dir[dirSlot];
+            if (chunkPhys == 0UL)
+            {
+                return;
+            }
+            ChannelEndpoint* chunk = (ChannelEndpoint*)PhysicalAllocator.PhysToVirt(chunkPhys);
+            for (int s = 0; s < EndpointsPerChunk; s++)
+            {
+                if (chunk[s].Active != 0u || chunk[s].CloseWorklistQueued != 0u)
+                {
+                    return;
+                }
+            }
+            dir[dirSlot] = 0UL;
+            PhysicalAllocator.FreeFrame4K(chunkPhys);
+            if (TableFrameCount > 0UL)
+            {
+                TableFrameCount--;
+            }
+            if (IsEndpointDirEmpty(dir))
+            {
+                _endpointDirs.DirPhys[dirIdx] = 0UL;
+                PhysicalAllocator.FreeFrame4K(dirPhys);
+                if (TableFrameCount > 0UL)
+                {
+                    TableFrameCount--;
+                }
+            }
+        }
+
+        /// <summary>Walks every live demand-paged endpoint directory and chunk frame, marking each unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on overlap or invalid address.</param>
+        /// <returns>Exact count of live 4 KB directory and chunk pages visited.</returns>
+        internal static ulong WalkTableUniqueFrames(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            ulong count = 0UL;
+            for (int d = 0; d < MaxEndpointDirs; d++)
+            {
+                ulong dirPhys = _endpointDirs.DirPhys[d];
+                if (dirPhys == 0UL)
+                {
+                    continue;
+                }
+                MarkAuditFrameUnique(dirPhys, seenWords, freeWords, usedWords, ref violations);
+                count++;
+                ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                for (int c = 0; c < ChunksPerDir; c++)
+                {
+                    ulong chunkPhys = dir[c];
+                    if (chunkPhys == 0UL)
+                    {
+                        continue;
+                    }
+                    MarkAuditFrameUnique(chunkPhys, seenWords, freeWords, usedWords, ref violations);
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        /// <summary>Marks one 4 KB metadata frame unique inside the audit seen bitmap.</summary>
+        /// <param name="phys">4 KB-aligned physical address.</param>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on invalid address or overlap.</param>
+        private static void MarkAuditFrameUnique(
+            ulong phys,
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            if (!PhysicalAllocator.TryPhysToCompactBit(phys, out ulong bitIdx))
+            {
+                violations++;
+                return;
+            }
+            int wordIdx = (int)(bitIdx >> 6);
+            if (wordIdx >= usedWords)
+            {
+                violations++;
+                return;
+            }
+            ulong bit = 1UL << (int)(bitIdx & 63UL);
+            if ((freeWords[wordIdx] & bit) != 0UL || (seenWords[wordIdx] & bit) != 0UL)
+            {
+                violations++;
+                return;
+            }
+            seenWords[wordIdx] |= bit;
         }
 
         /// <summary>Ensures ChannelStore tables are carved before FutexStore accesses wait slots.</summary>
@@ -368,13 +551,34 @@ namespace Basalt.Kernel.Ipc
             return GetWaitSlotPtr(threadId);
         }
 
-        /// <summary>Returns a pointer to the endpoint descriptor for one-based <paramref name="endpointId"/>.</summary>
+        /// <summary>Returns a pointer to the endpoint descriptor for one-based <paramref name="endpointId"/>, or null when unallocated or out of range.</summary>
         /// <param name="endpointId">One-based endpoint identifier (1 to <see cref="MaxEndpoints"/>).</param>
-        /// <returns>Pointer to the <see cref="ChannelEndpoint"/> slot.</returns>
+        /// <returns>Pointer to the <see cref="ChannelEndpoint"/> slot, or null if its chunk is not allocated.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ChannelEndpoint* GetEndpointPtr(uint endpointId)
         {
-            return ((ChannelEndpoint*)PhysicalAllocator.PhysToVirt(_endpointsPhys)) + (endpointId - 1u);
+            if (endpointId == 0u || endpointId > (uint)MaxEndpoints)
+            {
+                return null;
+            }
+            uint zeroBased = endpointId - 1u;
+            uint chunkIdx = zeroBased >> 5;
+            uint dirIdx = chunkIdx >> 9;
+            if (dirIdx >= (uint)MaxEndpointDirs)
+            {
+                return null;
+            }
+            ulong dirPhys = _endpointDirs.DirPhys[dirIdx];
+            if (dirPhys == 0UL)
+            {
+                return null;
+            }
+            ulong chunkPhys = ((ulong*)PhysicalAllocator.PhysToVirt(dirPhys))[chunkIdx & 511u];
+            if (chunkPhys == 0UL)
+            {
+                return null;
+            }
+            return ((ChannelEndpoint*)PhysicalAllocator.PhysToVirt(chunkPhys)) + (zeroBased & 31u);
         }
 
         /// <summary>Returns the one-based peer endpoint identifier opposite <paramref name="endpointId"/>.</summary>
@@ -543,7 +747,7 @@ namespace Basalt.Kernel.Ipc
                         if (epId >= 1u && epId <= MaxEndpoints)
                         {
                             ChannelEndpoint* ep = GetEndpointPtr(epId);
-                            if (ep->WaiterRefCount > 0u)
+                            if (ep != null && ep->WaiterRefCount > 0u)
                             {
                                 ep->WaiterRefCount--;
                             }
@@ -588,16 +792,28 @@ namespace Basalt.Kernel.Ipc
             {
                 mask[w] = 0UL;
             }
-            ulong* epWordsPtr = (ulong*)PhysicalAllocator.PhysToVirt(_endpointsPhys);
-            int epWords = (MaxEndpoints * sizeof(ChannelEndpoint)) / 8;
-            for (int i = 0; i < epWords; i++)
+            for (int d = 0; d < MaxEndpointDirs; d++)
             {
-                epWordsPtr[i] = 0UL;
+                ulong dirPhys = _endpointDirs.DirPhys[d];
+                if (dirPhys == 0UL)
+                {
+                    continue;
+                }
+                ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                for (int c = 0; c < ChunksPerDir; c++)
+                {
+                    ulong chunkPhys = dir[c];
+                    if (chunkPhys != 0UL)
+                    {
+                        dir[c] = 0UL;
+                        PhysicalAllocator.FreeFrame4K(chunkPhys);
+                    }
+                }
+                _endpointDirs.DirPhys[d] = 0UL;
+                PhysicalAllocator.FreeFrame4K(dirPhys);
             }
-            for (uint id = 1u; id <= (uint)MaxEndpoints; id++)
-            {
-                GetEndpointPtr(id)->EndpointGeneration = 1u;
-            }
+            TableFrameCount = 0UL;
+            _nextEndpointGeneration = 1u;
             ulong* wWordsPtr = (ulong*)PhysicalAllocator.PhysToVirt(_waitersPhys);
             int wWords = (MaxWaiters * sizeof(WaitSlot)) / 8;
             for (int i = 0; i < wWords; i++)
@@ -628,16 +844,76 @@ namespace Basalt.Kernel.Ipc
             endpointB = 0;
 
             int freePair = -1;
-            uint startPair = _nextFreeChannelPair;
-            for (int step = 0; step < MaxChannels; step++)
+            int maxChunks = MaxEndpoints >> 5;
+            uint startChunk = (_nextFreeChannelPair >> 4) & (uint)(maxChunks - 1);
+            for (int step = 0; step < maxChunks && freePair < 0; step++)
             {
-                int c = (int)((startPair + (uint)step) & (uint)(MaxChannels - 1));
-                uint idA = (uint)(c * 2 + 1);
-                uint idB = (uint)(c * 2 + 2);
-                if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
+                int chunkIdx = (int)((startChunk + (uint)step) & (uint)(maxChunks - 1));
+                int dirIdx = chunkIdx >> 9;
+                ulong dirPhys = _endpointDirs.DirPhys[dirIdx];
+                if (dirPhys == 0UL)
                 {
-                    freePair = c;
-                    _nextFreeChannelPair = (uint)((c + 1) & (MaxChannels - 1));
+                    continue;
+                }
+                ulong chunkPhys = ((ulong*)PhysicalAllocator.PhysToVirt(dirPhys))[chunkIdx & 511];
+                if (chunkPhys == 0UL)
+                {
+                    continue;
+                }
+                ChannelEndpoint* chunk = (ChannelEndpoint*)PhysicalAllocator.PhysToVirt(chunkPhys);
+                for (int p = 0; p < (EndpointsPerChunk / 2); p++)
+                {
+                    if (chunk[p * 2].Active == 0u && chunk[p * 2 + 1].Active == 0u)
+                    {
+                        freePair = (chunkIdx << 4) | p;
+                        _nextFreeChannelPair = (uint)((freePair + 1) & (MaxChannels - 1));
+                        break;
+                    }
+                }
+            }
+            if (freePair < 0)
+            {
+                bool allowEmergency = taskA->IsRootTask != 0u || taskB->IsRootTask != 0u;
+                for (int chunkIdx = 0; chunkIdx < maxChunks; chunkIdx++)
+                {
+                    int dirIdx = chunkIdx >> 9;
+                    int dirSlot = chunkIdx & 511;
+                    ulong dirPhys = _endpointDirs.DirPhys[dirIdx];
+                    ulong chunkPhys = dirPhys != 0UL ? ((ulong*)PhysicalAllocator.PhysToVirt(dirPhys))[dirSlot] : 0UL;
+                    if (chunkPhys != 0UL)
+                    {
+                        continue;
+                    }
+                    ulong metaNeeded = dirPhys == 0UL ? 2UL : 1UL;
+                    if (!allowEmergency && !PhysicalAllocator.HasUnprivilegedHeadroom(metaNeeded))
+                    {
+                        return KernelStatus.OutOfMemory;
+                    }
+                    if (dirPhys == 0UL)
+                    {
+                        dirPhys = PhysicalAllocator.AllocZeroFrame4K();
+                        if (dirPhys == 0UL)
+                        {
+                            return KernelStatus.OutOfMemory;
+                        }
+                        _endpointDirs.DirPhys[dirIdx] = dirPhys;
+                        TableFrameCount++;
+                    }
+                    chunkPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    if (chunkPhys == 0UL)
+                    {
+                        if (IsEndpointDirEmpty((ulong*)PhysicalAllocator.PhysToVirt(dirPhys)))
+                        {
+                            _endpointDirs.DirPhys[dirIdx] = 0UL;
+                            PhysicalAllocator.FreeFrame4K(dirPhys);
+                            TableFrameCount--;
+                        }
+                        return KernelStatus.OutOfMemory;
+                    }
+                    ((ulong*)PhysicalAllocator.PhysToVirt(dirPhys))[dirSlot] = chunkPhys;
+                    TableFrameCount++;
+                    freePair = chunkIdx << 4;
+                    _nextFreeChannelPair = (uint)((freePair + 1) & (MaxChannels - 1));
                     break;
                 }
             }
@@ -651,19 +927,21 @@ namespace Basalt.Kernel.Ipc
 
             if (!TaskManager.TryInsertHandleLocked(taskA, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
             {
+                ReclaimEmptyEndpointChunkLocked(epIdA);
                 return KernelStatus.OutOfMemory;
             }
             if (!TaskManager.TryInsertHandleLocked(taskB, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
             {
                 TaskManager.ClearSlotForLinearMoveLocked(taskA, slotA);
+                ReclaimEmptyEndpointChunkLocked(epIdA);
                 return KernelStatus.OutOfMemory;
             }
 
             uint ringVmoGen = VmoStore.GetVmoGenerationLocked(vmoId);
             ChannelEndpoint* epA = GetEndpointPtr(epIdA);
             ChannelEndpoint* epB = GetEndpointPtr(epIdB);
-            uint genA = epA->EndpointGeneration == 0u ? 1u : epA->EndpointGeneration;
-            uint genB = epB->EndpointGeneration == 0u ? 1u : epB->EndpointGeneration;
+            uint genA = NextEndpointGenerationLocked();
+            uint genB = NextEndpointGenerationLocked();
 
             epA->Active = 1;
             epA->HolderTaskId = taskA->TaskId;
@@ -931,14 +1209,14 @@ namespace Basalt.Kernel.Ipc
                 return true;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 status = KernelStatus.InvalidHandle;
                 return true;
             }
             uint peerId = GetPeerEndpointId(epId);
             ChannelEndpoint* peer = GetEndpointPtr(peerId);
-            if (peer->Active == 0)
+            if (peer == null || peer->Active == 0)
             {
                 status = KernelStatus.PeerClosed;
                 return true;
@@ -973,7 +1251,7 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidHandle;
             }
             ChannelEndpoint* fastEp = GetEndpointPtr(fastEpId);
-            if (fastEp->Active == 0)
+            if (fastEp == null || fastEp->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -982,7 +1260,8 @@ namespace Basalt.Kernel.Ipc
                 fastEp->SignalPending = 0;
                 return KernelStatus.Ok;
             }
-            if (GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
+            ChannelEndpoint* fastPeer = GetEndpointPtr(GetPeerEndpointId(fastEpId));
+            if (fastPeer == null || fastPeer->Active == 0)
             {
                 return KernelStatus.PeerClosed;
             }
@@ -1021,14 +1300,14 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidHandle;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
 
             uint peerId = GetPeerEndpointId(epId);
             ChannelEndpoint* peer = GetEndpointPtr(peerId);
-            if (peer->Active == 0)
+            if (peer == null || peer->Active == 0)
             {
                 return KernelStatus.PeerClosed;
             }
@@ -1066,12 +1345,12 @@ namespace Basalt.Kernel.Ipc
                 return false;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return false;
             }
             ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(epId));
-            if (peer->Active == 0 || peer->HolderTaskId == 0u)
+            if (peer == null || peer->Active == 0 || peer->HolderTaskId == 0u)
             {
                 return false;
             }
@@ -1175,14 +1454,14 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidHandle;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
             if (ep->TransferCount == 0)
             {
                 ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(epId));
-                return peer->Active == 0 ? KernelStatus.PeerClosed : KernelStatus.TimedOut;
+                return (peer == null || peer->Active == 0) ? KernelStatus.PeerClosed : KernelStatus.TimedOut;
             }
 
             ulong candidate = ep->TransferHandles[ep->TransferHead];
@@ -1386,14 +1665,14 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidHandle;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
 
             uint peerId = GetPeerEndpointId(epId);
             ChannelEndpoint* peer = GetEndpointPtr(peerId);
-            if (peer->Active == 0)
+            if (peer == null || peer->Active == 0)
             {
                 return KernelStatus.PeerClosed;
             }
@@ -1458,7 +1737,7 @@ namespace Basalt.Kernel.Ipc
                     return KernelStatus.InvalidArgument;
                 }
                 ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
-                if (movedEp->Active == 0)
+                if (movedEp == null || movedEp->Active == 0)
                 {
                     return KernelStatus.InvalidHandle;
                 }
@@ -1630,7 +1909,7 @@ namespace Basalt.Kernel.Ipc
                     return true;
                 }
                 ChannelEndpoint* fastEp = GetEndpointPtr(fastEpId);
-                if (fastEp->Active == 0)
+                if (fastEp == null || fastEp->Active == 0)
                 {
                     immediateStatus = KernelStatus.InvalidHandle;
                     IrqSpinLock.Release(tlk, tTok);
@@ -1643,7 +1922,7 @@ namespace Basalt.Kernel.Ipc
                     IrqSpinLock.Release(tlk, tTok);
                     return true;
                 }
-                if (GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
+                if (GetEndpointPtr(GetPeerEndpointId(fastEpId)) == null || GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
                 {
                     immediateStatus = KernelStatus.PeerClosed;
                     IrqSpinLock.Release(tlk, tTok);
@@ -1757,7 +2036,7 @@ namespace Basalt.Kernel.Ipc
                         IrqSpinLock.Release(tlk, tTok);
                         return;
                     }
-                    if (GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
+                    if (GetEndpointPtr(GetPeerEndpointId(fastEpId)) == null || GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
                     {
                         immediateStatus = KernelStatus.PeerClosed;
                         signaledIndex = 0;
@@ -1845,7 +2124,7 @@ namespace Basalt.Kernel.Ipc
                         IrqSpinLock.Release(tlk, tTok);
                         return;
                     }
-                    if (k == ObjectKind.Channel && (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId)->Active == 0))
+                    if (k == ObjectKind.Channel && (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId) == null || GetEndpointPtr(slot->ObjectId)->Active == 0))
                     {
                         immediateStatus = KernelStatus.InvalidHandle;
                         IrqSpinLock.Release(tlk, tTok);
@@ -1967,7 +2246,7 @@ namespace Basalt.Kernel.Ipc
                     if (k == ObjectKind.Channel)
                     {
                         ChannelEndpoint* ep = GetEndpointPtr(id);
-                        if (ep->Active == 0)
+                        if (ep == null || ep->Active == 0)
                         {
                             if (!sawPeerClosed)
                             {
@@ -1984,7 +2263,7 @@ namespace Basalt.Kernel.Ipc
                             return true;
                         }
                         ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(id));
-                        if (peer->Active == 0 && !sawPeerClosed)
+                        if ((peer == null || peer->Active == 0) && !sawPeerClosed)
                         {
                             sawPeerClosed = true;
                             closedIdx = i;
@@ -2036,7 +2315,7 @@ namespace Basalt.Kernel.Ipc
                 if (k == ObjectKind.Channel)
                 {
                     ChannelEndpoint* ep = GetEndpointPtr(id);
-                    if (ep->Active == 0)
+                    if (ep == null || ep->Active == 0)
                     {
                         status = KernelStatus.PeerClosed;
                         signaledIndex = i;
@@ -2045,7 +2324,7 @@ namespace Basalt.Kernel.Ipc
                     if (ep->SignalPending == 0 && ep->TransferCount == 0)
                     {
                         ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(id));
-                        if (peer->Active == 0)
+                        if (peer == null || peer->Active == 0)
                         {
                             status = KernelStatus.PeerClosed;
                             signaledIndex = i;
@@ -2416,7 +2695,7 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidHandle;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -2469,7 +2748,7 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidArgument;
             }
             ChannelEndpoint* ep = GetEndpointPtr(epId);
-            if (ep->Active == 0)
+            if (ep == null || ep->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -2576,7 +2855,7 @@ namespace Basalt.Kernel.Ipc
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 ChannelEndpoint* ep = GetEndpointPtr(faultEndpointId);
-                if (ep->Active == 0 || (expectedEndpointGen != 0u && ep->EndpointGeneration != expectedEndpointGen))
+                if (ep == null || ep->Active == 0 || (expectedEndpointGen != 0u && ep->EndpointGeneration != expectedEndpointGen))
                 {
                     IrqSpinLock.Release(tlk, tTok);
                     return false;
@@ -2672,7 +2951,7 @@ namespace Basalt.Kernel.Ipc
             {
                 return false;
             }
-            if (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId)->Active == 0)
+            if (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId) == null || GetEndpointPtr(slot->ObjectId)->Active == 0)
             {
                 return false;
             }
@@ -2712,7 +2991,13 @@ namespace Basalt.Kernel.Ipc
             }
 
             ulong* queuedHandles = stackalloc ulong[MaxTransferInbox];
+            uint* touchedEps = stackalloc uint[64];
+            int touchedCount = 0;
             ChannelEndpoint* firstEp = GetEndpointPtr(endpointId);
+            if (firstEp == null)
+            {
+                return true;
+            }
             firstEp->CloseWorklistNext = 0u;
             firstEp->CloseWorklistQueued = 1u;
             uint epHead = endpointId;
@@ -2723,6 +3008,10 @@ namespace Basalt.Kernel.Ipc
             {
                 uint curEpId = epHead;
                 ChannelEndpoint* ep = GetEndpointPtr(curEpId);
+                if (ep == null)
+                {
+                    break;
+                }
                 epHead = ep->CloseWorklistNext;
                 if (epHead == 0u)
                 {
@@ -2733,6 +3022,10 @@ namespace Basalt.Kernel.Ipc
                 if (ep->Active == 0)
                 {
                     continue;
+                }
+                if (touchedCount < 64)
+                {
+                    touchedEps[touchedCount++] = curEpId;
                 }
 
                 uint holderTaskId = ep->HolderTaskId;
@@ -2802,7 +3095,7 @@ namespace Basalt.Kernel.Ipc
                         if (nestedEpId != 0 && nestedEpId <= (uint)MaxEndpoints)
                         {
                             ChannelEndpoint* nestedEp = GetEndpointPtr(nestedEpId);
-                            if (nestedEp->Active != 0 && nestedEp->CloseWorklistQueued == 0u)
+                            if (nestedEp != null && nestedEp->Active != 0 && nestedEp->CloseWorklistQueued == 0u)
                             {
                                 nestedEp->CloseWorklistNext = 0u;
                                 nestedEp->CloseWorklistQueued = 1u;
@@ -2856,6 +3149,10 @@ namespace Basalt.Kernel.Ipc
                     }
                 }
             }
+            for (int t = 0; t < touchedCount; t++)
+            {
+                ReclaimEmptyEndpointChunkLocked(touchedEps[t]);
+            }
             return allHardwareSynced;
         }
 
@@ -2871,7 +3168,7 @@ namespace Basalt.Kernel.Ipc
                 return false;
             }
             ChannelEndpoint* ep = GetEndpointPtr(endpointId);
-            return ep->Active != 0 && ep->HolderTaskId == taskId && ep->HolderSlotIndex == slotIndex;
+            return ep != null && ep->Active != 0 && ep->HolderTaskId == taskId && ep->HolderSlotIndex == slotIndex;
         }
 
         /// <summary>Audits every active channel endpoint against task handle tables and VMO liveness while holding TaskLock and VmoLock.</summary>
@@ -2879,23 +3176,43 @@ namespace Basalt.Kernel.Ipc
         internal static ulong AuditEndpointsLocked()
         {
             ulong violations = 0;
-            for (uint id = 1u; id <= MaxEndpoints; id++)
+            for (int d = 0; d < MaxEndpointDirs; d++)
             {
-                ChannelEndpoint* ep = GetEndpointPtr(id);
-                if (ep->Active == 0)
+                ulong dirPhys = _endpointDirs.DirPhys[d];
+                if (dirPhys == 0UL)
                 {
                     continue;
                 }
-                TaskControlBlock* holder = TaskManager.GetTaskById(ep->HolderTaskId);
-                if (holder == null || holder->State == TaskState.Free || ep->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                ulong* dir = (ulong*)PhysicalAllocator.PhysToVirt(dirPhys);
+                for (int c = 0; c < ChunksPerDir; c++)
                 {
-                    violations++;
-                    continue;
-                }
-                CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(holder, ep->HolderSlotIndex);
-                if (slot == null || slot->Kind != ObjectKind.Channel || slot->ObjectId != id)
-                {
-                    violations++;
+                    ulong chunkPhys = dir[c];
+                    if (chunkPhys == 0UL)
+                    {
+                        continue;
+                    }
+                    ChannelEndpoint* chunk = (ChannelEndpoint*)PhysicalAllocator.PhysToVirt(chunkPhys);
+                    uint baseId = (uint)(((d << 9) + c) << 5) + 1u;
+                    for (uint s = 0u; s < (uint)EndpointsPerChunk; s++)
+                    {
+                        ChannelEndpoint* ep = chunk + s;
+                        if (ep->Active == 0)
+                        {
+                            continue;
+                        }
+                        uint id = baseId + s;
+                        TaskControlBlock* holder = TaskManager.GetTaskById(ep->HolderTaskId);
+                        if (holder == null || holder->State == TaskState.Free || ep->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                        {
+                            violations++;
+                            continue;
+                        }
+                        CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(holder, ep->HolderSlotIndex);
+                        if (slot == null || slot->Kind != ObjectKind.Channel || slot->ObjectId != id)
+                        {
+                            violations++;
+                        }
+                    }
                 }
             }
             violations += EventPortStore.AuditBindingsLocked();

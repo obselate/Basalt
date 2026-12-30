@@ -563,14 +563,14 @@ namespace Basalt.Kernel.Tasks
         {
             CpuNative.VolatileWriteU64(resultPtr + 49, rep.TotalFrames);
             CpuNative.VolatileWriteU64(resultPtr + 50, rep.FreeReported);
-            CpuNative.VolatileWriteU64(resultPtr + 51, rep.KernelTableFrames + rep.CpuFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 51, rep.KernelTableFrames + rep.IpcFrames + rep.CpuFrames);
             CpuNative.VolatileWriteU64(resultPtr + 52, rep.TaskFrames + rep.ThreadFrames);
             CpuNative.VolatileWriteU64(resultPtr + 53, rep.VmoFrames);
             CpuNative.VolatileWriteU64(resultPtr + 54, rep.IommuFrames);
             CpuNative.VolatileWriteU64(resultPtr + 55, rep.FrameAccountingDelta);
             CpuNative.VolatileWriteU64(resultPtr + 56, rep.Passed ? 1UL : 0UL);
             CpuNative.VolatileWriteU64(resultPtr + 57, rep.FreeBitmapPopcount);
-            CpuNative.VolatileWriteU64(resultPtr + 58, rep.KernelTableFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 58, rep.KernelTableFrames + rep.IpcFrames);
             CpuNative.VolatileWriteU64(resultPtr + 59, rep.CpuFrames);
             CpuNative.VolatileWriteU64(resultPtr + 60, rep.TaskFrames);
             CpuNative.VolatileWriteU64(resultPtr + 61, rep.ThreadFrames);

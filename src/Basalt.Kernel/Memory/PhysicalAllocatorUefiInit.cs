@@ -77,10 +77,12 @@ namespace Basalt.Kernel.Memory
                 ? PhysicalAllocator.ComputeBitmapWordCount(maxUsableEnd)
                 : PhysicalAllocator.ComputeCompactBitmapWordCount(totalCompactFrames);
             ulong bytesPerBitmap = (((ulong)(uint)wordCount * 8UL) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
+            int summaryWords = PhysicalAllocator.ComputeSummary2MWordCount(wordCount);
+            ulong summaryBytes = (((ulong)(uint)summaryWords * 8UL) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
             ulong regionsBytes = useDenseIdentity
                 ? 0UL
                 : ((((ulong)regionCount * (ulong)sizeof(PhysRamRegion)) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL));
-            ulong totalMetaBytes = (bytesPerBitmap * 4UL) + regionsBytes;
+            ulong totalMetaBytes = (bytesPerBitmap * 4UL) + summaryBytes + regionsBytes;
 
             ulong bmpBase = FindBitmapPlacement(
                 memMapBuffer,
@@ -122,12 +124,14 @@ namespace Basalt.Kernel.Memory
             ulong seenPhys = freePhys + bytesPerBitmap;
             ulong qPhys = seenPhys + bytesPerBitmap;
             ulong allocPhys = qPhys + bytesPerBitmap;
+            ulong summaryPhys = allocPhys + bytesPerBitmap;
 
             PhysicalAllocator.BindDynamicBitmaps(
                 freePhys,
                 seenPhys,
                 qPhys,
                 allocPhys,
+                summaryPhys,
                 wordCount,
                 maxObservedPhys);
 
@@ -143,7 +147,7 @@ namespace Basalt.Kernel.Memory
             }
             else
             {
-                ulong regionsPhys = allocPhys + bytesPerBitmap;
+                ulong regionsPhys = summaryPhys + summaryBytes;
                 PhysRamRegion* regionsOut = (PhysRamRegion*)KernelPlatform.PhysToVirt(regionsPhys);
                 _ = CollectMergedRegions(memMapBuffer, descCount, descriptorSize, regionsOut, out _);
                 PhysicalAllocator.BindRamRegions(regionsPhys, regionCount);

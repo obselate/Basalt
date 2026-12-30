@@ -702,7 +702,7 @@ namespace Basalt.Kernel.Tasks
             for (uint v = 0u; v < (uint)VmoStore.MaxVmos; v++)
             {
                 VmoObject* vmo = VmoStore.GetVmoPtr(v);
-                if (vmo->Active == 0u)
+                if (vmo == null || vmo->Active == 0u)
                 {
                     continue;
                 }

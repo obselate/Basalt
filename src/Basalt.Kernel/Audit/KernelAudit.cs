@@ -42,6 +42,9 @@ namespace Basalt.Kernel.Audit
         /// <summary>4 KB frames owned by active VMOs (frame lists plus backing data and thread stack pages).</summary>
         internal ulong VmoFrames;
 
+        /// <summary>4 KB frames owned by demand-paged IPC channel endpoint directory and chunk tables.</summary>
+        internal ulong IpcFrames;
+
         /// <summary>4 KB frames owned by IOMMU hardware tables (Root, Context, IRTA, QI) and active device SLPT hierarchies.</summary>
         internal ulong IommuFrames;
 
@@ -81,7 +84,11 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
-            if (sizeof(VmoMappingBlock) > 4096 || sizeof(VmoDerivedBlock) > 4096 || sizeof(VmoObject) == 0)
+            if (sizeof(VmoMappingBlock) > 4096 ||
+                sizeof(VmoDerivedBlock) > 4096 ||
+                sizeof(VmoObject) == 0 ||
+                (sizeof(VmoObject) * VmoStore.VmosPerChunk) > 4096 ||
+                (sizeof(ChannelEndpoint) * ChannelStore.EndpointsPerChunk) != 4096)
             {
                 return false;
             }
@@ -446,6 +453,16 @@ namespace Basalt.Kernel.Audit
                 }
 
                 report.HandleIntegrityViolations += ChannelStore.AuditEndpointsLocked();
+                ulong walkedIpcFrames = ChannelStore.WalkTableUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
+                if (walkedIpcFrames != ChannelStore.TableFrameCount)
+                {
+                    report.HandleIntegrityViolations++;
+                }
+                report.IpcFrames = walkedIpcFrames;
 
                 ulong walkedIommu = 0;
                 walkedIommu += IommuDomainStore.WalkPermanentUniqueFrames(
@@ -488,10 +505,21 @@ namespace Basalt.Kernel.Audit
                 }
                 report.HandleIntegrityViolations += IommuDomainStore.AuditLocked();
 
+                ulong walkedVmoTableFrames = VmoStore.WalkTableUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
+                if (walkedVmoTableFrames != VmoStore.TableFrameCount)
+                {
+                    report.HandleIntegrityViolations++;
+                }
+                report.VmoFrames += walkedVmoTableFrames;
+
                 for (uint v = 0; v < (uint)VmoStore.MaxVmos; v++)
                 {
                     VmoObject* vmo = VmoStore.GetVmoPtr(v);
-                    if (vmo->Active == 0)
+                    if (vmo == null || vmo->Active == 0)
                     {
                         continue;
                     }
@@ -628,6 +656,7 @@ namespace Basalt.Kernel.Audit
                             + report.TaskFrames
                             + report.ThreadFrames
                             + report.VmoFrames
+                            + report.IpcFrames
                             + report.IommuFrames;
             report.FrameAccountingDelta = accounted >= report.TotalFrames
                 ? (accounted - report.TotalFrames)

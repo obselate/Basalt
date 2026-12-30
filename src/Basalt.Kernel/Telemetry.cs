@@ -102,7 +102,7 @@ namespace Basalt.Kernel
             FieldDec("total", report.TotalFrames);
             FieldDec("free", report.FreeReported);
             FieldDec("popcount", report.FreeBitmapPopcount);
-            FieldDec("ktables", report.KernelTableFrames);
+            FieldDec("ktables", report.KernelTableFrames + report.IpcFrames);
             FieldDec("cpu", report.CpuFrames);
             FieldDec("tasks", report.TaskFrames);
             FieldDec("threads", report.ThreadFrames);

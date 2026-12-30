@@ -38,6 +38,9 @@ namespace Basalt.Kernel.Tests
             TestCrossTaskSharedVmoFutexAndTimeouts(resetKernelWorld);
             TestPicoSynchronousExceptionReflectionAndContainment(resetKernelWorld);
             TestReadOnlyEcamMappingAndLifecycle(resetKernelWorld);
+            TestPhysicalAllocator2MSummarySegregation(resetKernelWorld);
+            TestUser2MLargePageMappingAndSplit(resetKernelWorld);
+            TestDemandPagedVmoAndChannelChunkReclamation(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -965,6 +968,127 @@ namespace Basalt.Kernel.Tests
             PhysicalAllocator.FreeFrame4K(ecamFrame);
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after ECAM test teardown");
             Assert(PhysicalAllocator.FreeFrameCount == freeBefore, "ECAM test leaked physical frames");
+        }
+
+        /// <summary>Verifies that 4 KB refills prefer partially used 2 MB blocks so intact 2 MB blocks remain preserved in the summary bitmap.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestPhysicalAllocator2MSummarySegregation(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            _ = PhysicalAllocator.DrainAllMagazinesToBitmap();
+            ulong initialSummary = PhysicalAllocator.CountSummary2MFreeBlocks();
+            Assert(initialSummary >= 2UL, "Expected at least 2 intact 2 MB blocks in host arena");
+
+            ulong partialSeed = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(partialSeed != 0UL, "Initial 4 KB frame alloc failed");
+            ulong afterSeedSummary = PhysicalAllocator.CountSummary2MFreeBlocks();
+            Assert(afterSeedSummary == initialSummary || afterSeedSummary == initialSummary - 1UL, "Seed allocation must touch at most one 2 MB block");
+
+            ulong[] extra = new ulong[8];
+            for (int i = 0; i < extra.Length; i++)
+            {
+                extra[i] = PhysicalAllocator.AllocZeroFrame4K();
+                Assert(extra[i] != 0UL, "Subsequent 4 KB alloc failed");
+            }
+            Assert(PhysicalAllocator.CountSummary2MFreeBlocks() == afterSeedSummary, "4 KB allocations must stay segregated inside partially used 2 MB blocks");
+
+            ulong hugeBlock = PhysicalAllocator.AllocZeroFrame2M();
+            Assert(hugeBlock != 0UL && (hugeBlock & (PhysicalAllocator.Page2M - 1UL)) == 0UL, "2 MB alloc from summary bitmap failed");
+            Assert(PhysicalAllocator.CountSummary2MFreeBlocks() == afterSeedSummary - 1UL, "2 MB alloc must clear exactly one summary bit");
+            Assert(!PhysicalAllocator.IsSummary2MBlockFree(hugeBlock), "Allocated 2 MB block must have summary bit clear");
+
+            PhysicalAllocator.FreeFrame2M(hugeBlock);
+            Assert(PhysicalAllocator.IsSummary2MBlockFree(hugeBlock), "Freed 2 MB block must have summary bit set");
+            Assert(PhysicalAllocator.CountSummary2MFreeBlocks() == afterSeedSummary, "2 MB free must restore summary bit");
+            for (int i = 0; i < extra.Length; i++)
+            {
+                PhysicalAllocator.FreeFrame4K(extra[i]);
+            }
+            PhysicalAllocator.FreeFrame4K(partialSeed);
+            _ = PhysicalAllocator.DrainAllMagazinesToBitmap();
+            Assert(PhysicalAllocator.CountSummary2MFreeBlocks() == initialSummary, "Summary 2 MB count must return to initial value after frees");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after 2 MB summary segregation teardown");
+        }
+
+        /// <summary>Verifies 2 MB user VMO huge-page mappings and clean 2 MB to 4 KB splitting on partial reprotect and partial unmap.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestUser2MLargePageMappingAndSplit(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            _ = PhysicalAllocator.DrainAllMagazinesToBitmap();
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed");
+
+            const ulong vmoBytes = 4UL * 1024UL * 1024UL;
+            const ulong mapVa = 0x0000_0040_0000_0000UL;
+            Assert(VmoStore.Create(task, vmoBytes, 0UL, out ulong vmoHandle) == KernelStatus.Ok, "4 MB VMO create failed");
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, mapVa, 0UL, vmoBytes, MapProt.Read | MapProt.Write, out ulong mappedVa) == KernelStatus.Ok && mappedVa == mapVa, "4 MB VMO map failed");
+
+            Assert(PageTables.HasUser2MLargePageAt(task->Pml4Physical, mapVa), "First 2 MB half must use a 2 MB large leaf");
+            Assert(PageTables.HasUser2MLargePageAt(task->Pml4Physical, mapVa + PageTables.Page2M), "Second 2 MB half must use a 2 MB large leaf");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed on live 2 MB user VMO mappings");
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, mapVa + PageTables.Page4K, PageTables.Page4K, PageTables.Page4K, MapProt.Read | MapProt.Replace, out _) == KernelStatus.Ok, "Partial RO reprotect failed");
+            Assert(!PageTables.HasUser2MLargePageAt(task->Pml4Physical, mapVa), "First 2 MB half must split to 4 KB on partial reprotect");
+            Assert(PageTables.HasUser2MLargePageAt(task->Pml4Physical, mapVa + PageTables.Page2M), "Second 2 MB half must remain 2 MB");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, mapVa + PageTables.Page4K, out ulong roPte) && (roPte & PageTables.PteWrite) == 0UL, "Reprotected page must be RO");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, mapVa, out ulong rwPte) && (rwPte & PageTables.PteWrite) != 0UL, "Adjacent page must remain RW after split");
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, mapVa + PageTables.Page2M + PageTables.Page4K, PageTables.Page2M + PageTables.Page4K, PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "Partial unmap failed");
+            Assert(!PageTables.HasUser2MLargePageAt(task->Pml4Physical, mapVa + PageTables.Page2M), "Second 2 MB half must split to 4 KB on partial unmap");
+            Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, mapVa + PageTables.Page2M + PageTables.Page4K, out _), "Unmapped hole must not resolve");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, mapVa + PageTables.Page2M, out _), "Page before hole must remain mapped");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, mapVa + PageTables.Page2M + (2UL * PageTables.Page4K), out _), "Page after hole must remain mapped");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after 2 MB split reprotect and unmap");
+
+            Assert(SyscallContractCore.DispatchCapRevoke(task, vmoHandle, 1UL, 0UL) == KernelStatus.Ok, "4 MB VMO close failed");
+            TaskManager.DestroyHostTask(task);
+            _ = PhysicalAllocator.DrainAllMagazinesToBitmap();
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after 2 MB user VMO teardown");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, $"2 MB user VMO test leaked frames: expected {freeBefore}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies demand-paged 2-level VMO and ChannelEndpoint chunk allocation, audit accounting, and full reclamation on close.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestDemandPagedVmoAndChannelChunkReclamation(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            Assert(VmoStore.TableFrameCount == 0UL, "VmoStore must start with zero demand-paged chunk frames");
+            Assert(ChannelStore.TableFrameCount == 0UL, "ChannelStore must start with zero demand-paged chunk frames");
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed");
+
+            const int objectCount = 48;
+            ulong[] vmoHandles = new ulong[objectCount];
+            ulong[] chA = new ulong[objectCount];
+            ulong[] chB = new ulong[objectCount];
+            for (int i = 0; i < objectCount; i++)
+            {
+                Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out vmoHandles[i]) == KernelStatus.Ok, $"VmoCreate {i} failed");
+                Assert(ChannelStore.CreateChannel(task, vmoHandles[i], 16u, out chA[i], out chB[i]) == KernelStatus.Ok, $"ChannelCreate {i} failed");
+            }
+
+            Assert(VmoStore.TableFrameCount >= 8UL, "Expected multiple demand-paged VMO table frames");
+            Assert(ChannelStore.TableFrameCount >= 4UL, "Expected multiple demand-paged channel table frames");
+            AuditReport liveAudit = KernelAudit.VerifyAll();
+            Assert(liveAudit.Passed && liveAudit.IpcFrames == ChannelStore.TableFrameCount, "Live audit failed for demand-paged VMO and channel tables");
+
+            for (int i = 0; i < objectCount; i++)
+            {
+                Assert(SyscallContractCore.DispatchCapRevoke(task, chA[i], 1UL, 0UL) == KernelStatus.Ok, $"Close chA {i} failed");
+                Assert(SyscallContractCore.DispatchCapRevoke(task, chB[i], 1UL, 0UL) == KernelStatus.Ok, $"Close chB {i} failed");
+                Assert(SyscallContractCore.DispatchCapRevoke(task, vmoHandles[i], 1UL, 0UL) == KernelStatus.Ok, $"Close vmo {i} failed");
+            }
+
+            Assert(VmoStore.TableFrameCount == 0UL, $"Expected 0 VMO table frames after close, got {VmoStore.TableFrameCount}");
+            Assert(ChannelStore.TableFrameCount == 0UL, $"Expected 0 channel table frames after close, got {ChannelStore.TableFrameCount}");
+            TaskManager.DestroyHostTask(task);
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.IpcFrames == 0UL, "Final audit failed after demand-paged chunk reclamation");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, $"Demand-paged chunk test leaked frames: expected {freeBefore}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

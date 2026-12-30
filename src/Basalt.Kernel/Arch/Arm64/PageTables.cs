@@ -792,6 +792,198 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
+        /// <summary>Reports whether <paramref name="userVirt"/> is currently mapped by a user-accessible 2 MB block descriptor at L2.</summary>
+        /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
+        /// <param name="userVirt">Ring-3 virtual address inside the candidate 2 MB region.</param>
+        /// <returns>True when the enclosing L2 descriptor is a valid EL0 2 MB block.</returns>
+        internal static bool HasUser2MLargePageAt(ulong taskRootPhys, ulong userVirt)
+        {
+            if (taskRootPhys == 0UL || userVirt < Page2M || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+            int l0Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int l1Idx = (int)((userVirt >> 30) & 0x1FFUL);
+            int l2Idx = (int)((userVirt >> 21) & 0x1FFUL);
+            if (l0Idx >= 256)
+            {
+                return false;
+            }
+            ulong* l0 = TableVirt(taskRootPhys);
+            if ((l0[l0Idx] & 0x3UL) != 0x3UL)
+            {
+                return false;
+            }
+            ulong* l1 = TableVirt(l0[l0Idx] & AddrMask);
+            if ((l1[l1Idx] & 0x3UL) != 0x3UL)
+            {
+                return false;
+            }
+            ulong* l2 = TableVirt(l1[l1Idx] & AddrMask);
+            ulong entry = l2[l2Idx];
+            return (entry & 0x3UL) == 0x1UL && (entry & PteApUser) != 0UL;
+        }
+
+        /// <summary>Maps a 2 MB-aligned physically contiguous normal-memory block into <paramref name="taskRootPhys"/> with strict W^X and I-cache coherency.</summary>
+        /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys2M">2 MB-aligned physical base address of 512 contiguous backing frames.</param>
+        /// <param name="writable">True for RW+UXN+PXN mapping.</param>
+        /// <param name="executable">True for RO+ExecEL0+PXN mapping (mutually exclusive with <paramref name="writable"/>).</param>
+        /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch counter incremented when replacing an existing descriptor.</param>
+        /// <param name="userTableFrameCount">Optional per-task page-table frame counter incremented on table allocation.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
+        /// <returns>True when the 2 MB block mapping is installed.</returns>
+        internal static bool MapUser2M(
+            ulong taskRootPhys,
+            ulong userVirt,
+            ulong phys2M,
+            bool writable,
+            bool executable,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
+        {
+            if (writable && executable)
+            {
+                return false;
+            }
+            if (taskRootPhys == 0UL ||
+                (userVirt & (Page2M - 1UL)) != 0UL ||
+                (phys2M & (Page2M - 1UL)) != 0UL ||
+                userVirt < Page2M ||
+                userVirt >= UserVirtMax ||
+                userVirt + Page2M > UserVirtMax)
+            {
+                return false;
+            }
+            int l0Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int l1Idx = (int)((userVirt >> 30) & 0x1FFUL);
+            int l2Idx = (int)((userVirt >> 21) & 0x1FFUL);
+            if (l0Idx >= 256)
+            {
+                return false;
+            }
+            if (!EnsureUserTable(taskRootPhys, l0Idx, userTableFrameCount, quotaGroupId, out ulong l1Phys) ||
+                !EnsureUserTable(l1Phys, l1Idx, userTableFrameCount, quotaGroupId, out ulong l2Phys))
+            {
+                return false;
+            }
+            ulong* l2 = TableVirt(l2Phys);
+            ulong oldEntry = l2[l2Idx];
+            if ((oldEntry & 0x3UL) == 0x3UL)
+            {
+                return false;
+            }
+            ulong attrs = AttrNormalWb | PteApUser | PteShInner | PteAf | PteNg | PtePxn;
+            if (!writable)
+            {
+                attrs |= PteApReadOnly;
+            }
+            if (!executable)
+            {
+                attrs |= PteUxn;
+            }
+            ulong newEntry = (phys2M & ~0x1F_FFFFUL) | attrs | DescValid;
+            if (oldEntry == newEntry)
+            {
+                return true;
+            }
+            l2[l2Idx] = newEntry;
+            if (oldEntry != 0UL && mutationEpoch != null)
+            {
+                (*mutationEpoch)++;
+            }
+            if (executable)
+            {
+                ulong baseVirt = KernelPlatform.PhysToVirt(phys2M & ~0x1F_FFFFUL);
+                for (uint i = 0u; i < 512u; i++)
+                {
+                    CpuNative.SyncInstructionCachePage(baseVirt + ((ulong)i * Page4K));
+                }
+            }
+            if (oldEntry != 0UL && flushLocalTlb)
+            {
+                KernelPlatform.InvalidatePage(userVirt);
+            }
+            return true;
+        }
+
+        /// <summary>Splits a user 2 MB L2 block descriptor enclosing <paramref name="userVirt"/> into 512 4 KB L3 page descriptors preserving all original attributes.</summary>
+        /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
+        /// <param name="userVirt">Ring-3 virtual address inside the candidate 2 MB region.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch counter incremented when a split occurs.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter incremented for the newly allocated L3 table frame.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged for the new L3 table frame.</param>
+        /// <returns>True when no 2 MB block was present or the split succeeded, or false on out-of-memory or quota failure.</returns>
+        internal static bool SplitUser2MTo4K(
+            ulong taskRootPhys,
+            ulong userVirt,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
+        {
+            if (taskRootPhys == 0UL || userVirt < Page2M || userVirt >= UserVirtMax)
+            {
+                return true;
+            }
+            int l0Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int l1Idx = (int)((userVirt >> 30) & 0x1FFUL);
+            int l2Idx = (int)((userVirt >> 21) & 0x1FFUL);
+            if (l0Idx >= 256)
+            {
+                return true;
+            }
+            ulong* l0 = TableVirt(taskRootPhys);
+            if ((l0[l0Idx] & 0x3UL) != 0x3UL)
+            {
+                return true;
+            }
+            ulong* l1 = TableVirt(l0[l0Idx] & AddrMask);
+            if ((l1[l1Idx] & 0x3UL) != 0x3UL)
+            {
+                return true;
+            }
+            ulong* l2 = TableVirt(l1[l1Idx] & AddrMask);
+            ulong l2Entry = l2[l2Idx];
+            if ((l2Entry & 0x3UL) != 0x1UL)
+            {
+                return true;
+            }
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                return false;
+            }
+            ulong l3Phys = PhysicalAllocator.AllocZeroFrame4K();
+            if (l3Phys == 0UL)
+            {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
+                return false;
+            }
+            if (userTableFrameCount != null)
+            {
+                (*userTableFrameCount)++;
+            }
+            ulong basePhys = l2Entry & ~0x1F_FFFFUL;
+            ulong leafAttrs = (l2Entry & ~AddrMask) & ~0x3UL;
+            ulong* l3 = TableVirt(l3Phys);
+            for (int i = 0; i < 512; i++)
+            {
+                l3[i] = (basePhys + ((ulong)i * Page4K)) | leafAttrs | DescValid | DescTableOrPage;
+            }
+            l2[l2Idx] = (l3Phys & AddrMask) | DescValid | DescTableOrPage;
+            if (mutationEpoch != null)
+            {
+                (*mutationEpoch)++;
+            }
+            return true;
+        }
+
         /// <summary>Unmaps a 2 MB user block entry at <paramref name="userVirt"/>.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
         /// <param name="userVirt">2 MB-aligned Ring-3 virtual address.</param>
