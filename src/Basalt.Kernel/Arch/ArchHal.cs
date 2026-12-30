@@ -130,15 +130,17 @@ namespace Basalt.Kernel.Arch
         /// <param name="taskGen">Target task object generation.</param>
         /// <param name="taskPml4Phys">Physical address of the task's kernel-side root page table.</param>
         /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <param name="isPicoTask">True when the incoming task runs with <c>TaskFlags.PicoProcess</c>.</param>
         /// <returns>Encoded CR3 or TTBR0_EL1 word passed to <see cref="CpuNative.DispatchThread"/>.</returns>
         internal static ulong PrepareTaskDispatchCr3(
             CpuLocalData* cpu,
             uint taskId,
             uint taskGen,
             ulong taskPml4Phys,
-            ulong mutationEpoch)
+            ulong mutationEpoch,
+            bool isPicoTask = false)
         {
-            return ArchHalBackend.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskPml4Phys, mutationEpoch);
+            return ArchHalBackend.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskPml4Phys, mutationEpoch, isPicoTask);
         }
 
         /// <summary>Clears active per-CPU PCID/ASID and KPTI dispatch tracking fields upon returning to kernel scheduler context.</summary>

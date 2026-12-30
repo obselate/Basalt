@@ -166,6 +166,12 @@ AsmAtomicFetchAddU32:
     lock xadd dword ptr [rcx], eax
     ret
 
+.global AsmAtomicFetchAddU64
+AsmAtomicFetchAddU64:
+    mov rax, rdx
+    lock xadd qword ptr [rcx], rax
+    ret
+
 .global AsmAtomicCompareExchangeU32
 AsmAtomicCompareExchangeU32:
     mov eax, r8d
@@ -693,6 +699,10 @@ AsmDispatchThread:
     mov cr3, r10
     pop r10
     pop rax
+    cmp byte ptr gs:[0xB1], 0
+    jz .Lskip_verw_dispatch
+    verw word ptr gs:[0xB2]
+.Lskip_verw_dispatch:
     swapgs
     iretq
 
@@ -800,6 +810,10 @@ AsmSyscallEntry:
 .Lsyscall_kpti_exit_skip:
     xor r9d, r9d
     xor r10d, r10d
+    cmp byte ptr gs:[0xB1], 0
+    jz .Lskip_verw_sysret
+    verw word ptr gs:[0xB2]
+.Lskip_verw_sysret:
     swapgs
     sysretq
 .Lsyscall_fast_return:
@@ -818,6 +832,10 @@ AsmSyscallEntry:
 .Lsyscall_fast_kpti_exit_skip:
     xor r9d, r9d
     xor r10d, r10d
+    cmp byte ptr gs:[0xB1], 0
+    jz .Lskip_verw_sysret_fast
+    verw word ptr gs:[0xB2]
+.Lskip_verw_sysret_fast:
     swapgs
     sysretq
 .Lsyscall_iret_return:
@@ -841,6 +859,10 @@ AsmSyscallEntry:
 .Lsyscall_iret_kpti_exit_skip:
     xor r9d, r9d
     xor r10d, r10d
+    cmp byte ptr gs:[0xB1], 0
+    jz .Lskip_verw_sysret_iret
+    verw word ptr gs:[0xB2]
+.Lskip_verw_sysret_iret:
     swapgs
     iretq
 
@@ -924,6 +946,10 @@ isr_common_stub:
 .Lisr_kpti_exit_skip:
     test r12d, r12d
     jz .Lisr_to_ring0
+    cmp byte ptr gs:[0xB1], 0
+    jz .Lskip_verw_isr
+    verw word ptr gs:[0xB2]
+.Lskip_verw_isr:
     swapgs
 .Lisr_to_ring0:
     pop rax

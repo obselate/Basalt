@@ -43,18 +43,19 @@ namespace Basalt.Kernel.Tests
             }
         }
 
-        /// <summary>Verifies per-core PCID/ASID tag hits, 128-slot wraparound eviction, generation changes, epoch mismatches, and paired KPTI user PCID derivation.</summary>
+        /// <summary>Verifies 8-way set-associative LRU PCID/ASID hits, full-set coexistence, 9th-way LRU eviction, epochs, and paired KPTI user PCID derivation.</summary>
         /// <param name="resetKernelWorld">World reset callback.</param>
         private static void TestContextTagCacheHitsWrapAndEpochs(Action resetKernelWorld)
         {
             resetKernelWorld();
-            ContextTagCache.Reset(8u);
+            ContextTagCache.Reset(8u, ContextTagCache.MaxX64KptiPcidTag);
 
+            Assert(ContextTagCache.SlotsPerCore == 2047, "Default x86_64 KPTI tag capacity must be 2047");
             Assert(ContextTagCache.ComputeTagForTask(1u) == 1, "Task 1 must map to tag 1");
-            Assert(ContextTagCache.ComputeTagForTask(128u) == 128, "Task 128 must map to tag 128");
-            Assert(ContextTagCache.ComputeTagForTask(129u) == 1, "Task 129 must wrap to tag 1");
+            Assert(ContextTagCache.ComputeTagForTask(2047u) == 2047, "Task 2047 must map to tag 2047");
+            Assert(ContextTagCache.ComputeTagForTask(2048u) == 1, "Task 2048 must wrap to tag 1");
             Assert(ContextTagCache.ComputeKptiUserPcid(1) == 0x0801, "KPTI user PCID must set bit 11");
-            Assert(ContextTagCache.ComputeKptiUserPcid(128) == 0x0880, "KPTI user PCID for tag 128 must be 0x0880");
+            Assert(ContextTagCache.ComputeKptiUserPcid(2047) == 0x0FFF, "KPTI user PCID for tag 2047 must be 0x0FFF");
 
             Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 1UL, out ushort tag1), "First dispatch on CPU 0 must miss");
             Assert(tag1 == 1, "Task 1 tag mismatch");
@@ -71,9 +72,23 @@ namespace Basalt.Kernel.Tests
             Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Bumped task generation must miss");
             Assert(ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Updated task generation must hit on repeat");
 
-            Assert(!ContextTagCache.PrepareDispatch(0u, 129u, 1u, 0x200000UL, 1UL, out ushort wrapTag), "Wrapping task 129 must evict slot 0 and miss");
-            Assert(wrapTag == 1, "Wrap task 129 must reuse tag 1");
-            Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Evicted task 1 must miss when returning to CPU 0");
+            for (uint t = 2u; t <= 8u; t++)
+            {
+                Assert(!ContextTagCache.PrepareDispatch(0u, t, 1u, 0x100000UL + (t * 0x1000UL), 1UL, out ushort wayTag), $"Initial dispatch for set-0 task {t} must miss");
+                Assert(wayTag == t, $"Set-0 task {t} expected way tag {t}, got {wayTag}");
+            }
+            for (uint t = 1u; t <= 8u; t++)
+            {
+                uint gen = t == 1u ? 2u : 1u;
+                ulong ep = t == 1u ? 2UL : 1UL;
+                Assert(ContextTagCache.PrepareDispatch(0u, t, gen, 0x100000UL + (t == 1u ? 0UL : (t * 0x1000UL)), ep, out _), $"All 8 tasks in set 0 must coexist (task {t})");
+            }
+
+            Assert(ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Refresh task 1 recency");
+            Assert(!ContextTagCache.PrepareDispatch(0u, 2049u, 1u, 0x300000UL, 1UL, out ushort lruTag), "9th task in set 0 must miss and evict LRU way");
+            Assert(lruTag == 2, $"LRU eviction must replace task 2 (tag 2), got tag {lruTag}");
+            Assert(ContextTagCache.PrepareDispatch(0u, 1u, 2u, 0x100000UL, 2UL, out _), "Recently used task 1 must remain hot after 9th-way eviction");
+            Assert(!ContextTagCache.PrepareDispatch(0u, 2u, 1u, 0x102000UL, 1UL, out _), "Evicted task 2 must miss when returning to CPU 0");
 
             CpuMask everMask;
             CpuMask.Clear(&everMask);

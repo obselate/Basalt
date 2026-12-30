@@ -41,6 +41,8 @@ namespace Basalt.Kernel.Tests
             TestPhysicalAllocator2MSummarySegregation(resetKernelWorld);
             TestUser2MLargePageMappingAndSplit(resetKernelWorld);
             TestDemandPagedVmoAndChannelChunkReclamation(resetKernelWorld);
+            TestPerTaskAndPerVmoShootdownTrackingIsolation(resetKernelWorld);
+            TestExpandedContextTagCacheCapacitiesAndLru(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -1089,6 +1091,93 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.IpcFrames == 0UL, "Final audit failed after demand-paged chunk reclamation");
             Assert(PhysicalAllocator.FreeFrameCount == freeBefore, $"Demand-paged chunk test leaked frames: expected {freeBefore}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies deferred per-task and per-VMO shootdown counters pin affected objects without interfering with unrelated VMOs or tasks.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestPerTaskAndPerVmoShootdownTrackingIsolation(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "CreateHostTask failed");
+
+            uint localCpu = KernelPlatform.GetCurrentCpuId();
+            uint remoteCpu = (localCpu + 1u) & 63u;
+            CpuMask.AtomicSet(&taskA->ActiveCpuMask, remoteCpu);
+            CpuMask.AtomicSet(&taskA->EverLoadedCpuMask, remoteCpu);
+            CpuMask.AtomicSet(&taskB->ActiveCpuMask, remoteCpu);
+            CpuMask.AtomicSet(&taskB->EverLoadedCpuMask, remoteCpu);
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0UL, out ulong vmoAHandle) == KernelStatus.Ok, "VmoCreate A failed");
+            Assert(VmoStore.Create(taskB, PageTables.Page4K, 0UL, out ulong vmoBHandle) == KernelStatus.Ok, "VmoCreate B failed");
+            ulong virtBase = 0x0000_0040_0000_0000UL;
+            Assert(VmoStore.Map(taskA, 0UL, vmoAHandle, virtBase, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "VmoMap A failed");
+            Assert(VmoStore.Map(taskB, 0UL, vmoBHandle, virtBase, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "VmoMap B failed");
+
+            DeferredVmoRelease deferred = default;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(TaskManager.TryResolveHandleLocked(taskA, vmoAHandle, ObjectKind.Vmo, out CapabilitySlot* slotA), "Resolve A failed");
+                VmoObject* vmoA = VmoStore.GetVmoPtr(slotA->ObjectId);
+                Assert(vmoA != null, "vmoA pointer null");
+                Assert(VmoStore.MapLocked(taskA, 0UL, vmoAHandle, virtBase, 0UL, PageTables.Page4K, MapProt.None, false, &deferred, out _) == KernelStatus.Ok, "Deferred unmap A failed");
+                Assert(deferred.HasShootdown && deferred.ShootdownVmo == vmoA, "Deferred unmap A must pin vmoA");
+                Assert(taskA->InFlightShootdowns == 1u && vmoA->InFlightShootdowns == 1u, "Task A and VMO A counters must increment");
+                Assert(taskB->InFlightShootdowns == 0u, "Unrelated task B must not be pinned");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            Assert(SyscallContractCore.DispatchCapRevoke(taskB, vmoBHandle, 1UL, 0UL) == KernelStatus.Ok, "Unrelated task B VMO close must succeed while A shootdown is pending");
+            VmoStore.ExecuteDeferredRelease(ref deferred);
+            Assert(taskA->InFlightShootdowns == 0u && !deferred.HasShootdown && deferred.ShootdownVmo == null, "ExecuteDeferredRelease must decrement counters and clear pointers");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "Shootdown isolation test failed audit");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, $"Shootdown isolation test leaked frames: expected {freeBefore}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies 255, 2,047, and 4,096 tag capacities, cross-CPU isolation, and LRU replacement across all three hardware ceilings.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestExpandedContextTagCacheCapacitiesAndLru(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ushort[] caps = new ushort[]
+            {
+                ContextTagCache.MaxArm64Asid8Tag,
+                ContextTagCache.MaxX64KptiPcidTag,
+                ContextTagCache.MaxArm64Asid16Tag
+            };
+            for (int c = 0; c < caps.Length; c++)
+            {
+                ushort cap = caps[c];
+                ContextTagCache.Reset(4u, cap);
+                Assert(ContextTagCache.SlotsPerCore == cap, $"Expected SlotsPerCore={cap}, got {ContextTagCache.SlotsPerCore}");
+                Assert(!ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 1UL, out ushort t1), $"cap={cap} first miss");
+                Assert(ContextTagCache.PrepareDispatch(0u, 1u, 1u, 0x100000UL, 1UL, out ushort t1Hit) && t1Hit == t1, $"cap={cap} repeat hit");
+                Assert(!ContextTagCache.PrepareDispatch(2u, cap, 1u, 0x200000UL, 1UL, out ushort tMax), $"cap={cap} max tag miss");
+                Assert(tMax >= 1 && tMax <= cap, $"cap={cap} tag {tMax} out of range");
+                Assert(ContextTagCache.PrepareDispatch(2u, cap, 1u, 0x200000UL, 1UL, out _), $"cap={cap} max tag hit");
+
+                uint setCount = (uint)((cap + ContextTagCache.WaysPerSet - 1) / ContextTagCache.WaysPerSet);
+                uint ninthTask = 1u + (setCount * (uint)ContextTagCache.WaysPerSet);
+                for (uint w = 2u; w <= 8u; w++)
+                {
+                    Assert(!ContextTagCache.PrepareDispatch(0u, w, 1u, 0x100000UL + (w * 0x1000UL), 1UL, out _), $"cap={cap} fill way {w}");
+                }
+                Assert(ContextTagCache.PrepareDispatch(0u, 2u, 1u, 0x102000UL, 1UL, out _), $"cap={cap} refresh way 2");
+                Assert(!ContextTagCache.PrepareDispatch(0u, ninthTask, 1u, 0x400000UL, 1UL, out ushort evictedTag), $"cap={cap} 9th task evict");
+                Assert(evictedTag == 1, $"cap={cap} expected LRU victim tag 1, got {evictedTag}");
+                Assert(ContextTagCache.PrepareDispatch(0u, 2u, 1u, 0x102000UL, 1UL, out _), $"cap={cap} refreshed task 2 must stay hot");
+            }
+            ContextTagCache.Reset(64u, ContextTagCache.MaxX64KptiPcidTag);
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

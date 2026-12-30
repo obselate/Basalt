@@ -81,6 +81,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 SerialPl011.WriteLine("[FAIL] ARM64 processor lacks 4 KB translation granule");
                 return false;
             }
+            ContextTagCache.ConfigureHardwareMaxTag(Has16BitAsid ? ContextTagCache.MaxArm64Asid16Tag : ContextTagCache.MaxArm64Asid8Tag);
             return true;
         }
 

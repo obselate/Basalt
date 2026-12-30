@@ -731,7 +731,8 @@ namespace Basalt.Verify
             else if (runMode == "smp-preempt")
             {
                 TelemetryEvent ctxIso = TelemetryParser.RequirePass(events, "smp", "context_isolation");
-                if (ctxIso.GetUInt64("tag_slots") != 128UL || ctxIso.GetUInt64("kpti") != 0UL)
+                ulong expectedTagSlots = ctxIso.GetUInt64("asid16") != 0UL ? 4096UL : 255UL;
+                if (ctxIso.GetUInt64("tag_slots") != expectedTagSlots || ctxIso.GetUInt64("kpti") != 0UL)
                 {
                     throw new InvalidOperationException("ARM64 smp-preempt context_isolation telemetry mismatch");
                 }

@@ -170,6 +170,12 @@ namespace Basalt.Kernel.Memory
         /// <summary>Explicit alignment padding.</summary>
         internal ushort InitPad;
 
+        /// <summary>Count of active out-of-lock TLB shootdowns referencing this VMO descriptor.</summary>
+        internal uint InFlightShootdowns;
+
+        /// <summary>Explicit alignment padding keeping <see cref="FrameListPages"/> 8-byte aligned.</summary>
+        internal uint ShootdownPad;
+
         /// <summary>Top-level radix slots: inline backing frame addresses (depth 0), L0 frame-list pages (depth 1), or L1 directory pages (depth 2).</summary>
         internal fixed ulong FrameListPages[32];
 
@@ -223,35 +229,198 @@ namespace Basalt.Kernel.Memory
         /// <summary>Optional single task whose <see cref="TaskControlBlock.InFlightShootdowns"/> counter was incremented.</summary>
         internal TaskControlBlock* RestoreTask;
 
+        /// <summary>Optional live VMO descriptor whose <see cref="VmoObject.InFlightShootdowns"/> counter was incremented.</summary>
+        internal VmoObject* ShootdownVmo;
+
+        /// <summary>Number of additional unique tasks recorded in <see cref="ExtraTask0"/> through <see cref="ExtraTask2"/>.</summary>
+        internal uint ExtraTaskCount;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint ExtraTaskPad;
+
+        /// <summary>First additional task whose <see cref="TaskControlBlock.InFlightShootdowns"/> counter was incremented.</summary>
+        internal TaskControlBlock* ExtraTask0;
+
+        /// <summary>Second additional task whose <see cref="TaskControlBlock.InFlightShootdowns"/> counter was incremented.</summary>
+        internal TaskControlBlock* ExtraTask1;
+
+        /// <summary>Third additional task whose <see cref="TaskControlBlock.InFlightShootdowns"/> counter was incremented.</summary>
+        internal TaskControlBlock* ExtraTask2;
+
         /// <summary>Multi-word bitmask of logical CPUs requiring synchronous TLB invalidation.</summary>
         internal CpuMask ShootdownMask;
+    }
+
+    /// <summary>Captures up to four distinct tasks affected by a multi-mapping TLB shootdown before falling back to synchronous execution.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ShootdownTaskSet
+    {
+        /// <summary>First recorded unique task control block.</summary>
+        internal TaskControlBlock* Task0;
+
+        /// <summary>Second recorded unique task control block.</summary>
+        internal TaskControlBlock* Task1;
+
+        /// <summary>Third recorded unique task control block.</summary>
+        internal TaskControlBlock* Task2;
+
+        /// <summary>Fourth recorded unique task control block.</summary>
+        internal TaskControlBlock* Task3;
+
+        /// <summary>Number of unique tasks stored in <see cref="Task0"/> through <see cref="Task3"/>.</summary>
+        internal uint Count;
+
+        /// <summary>True when more than four distinct tasks were affected, requiring synchronous shootdown.</summary>
+        internal bool Overflow;
     }
 
     /// <summary>Implements capability-checked Virtual Memory Object creation, mapping, attenuation, revocation, and shootdown-ordered teardown.</summary>
     internal static unsafe class VmoStore
     {
-        /// <summary>Count of synchronous TLB shootdowns currently executing outside TaskLock and VmoLock.</summary>
-        private static uint _inFlightTlbShootdowns = 0u;
-
-        /// <summary>Spins until all out-of-lock TLB shootdowns finish before freeing backing frames.</summary>
-        private static void WaitInFlightTlbShootdowns()
+        /// <summary>Spins until all out-of-lock TLB shootdowns referencing <paramref name="vmo"/> finish.</summary>
+        /// <param name="vmo">Target VMO descriptor.</param>
+        private static void WaitVmoInFlightShootdowns(VmoObject* vmo)
         {
-            uint* ptr = (uint*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _inFlightTlbShootdowns);
-            while (KernelPlatform.AtomicLoadAcquireU32(ptr) != 0u)
+            if (vmo == null)
+            {
+                return;
+            }
+            while (KernelPlatform.AtomicLoadAcquireU32(&vmo->InFlightShootdowns) != 0u)
             {
                 KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
                 KernelPlatform.SpinPause();
             }
         }
 
-        /// <summary>Increments global and optional per-task in-flight shootdown counters strictly under VmoLock.</summary>
-        /// <param name="targetTask">Optional single task affected by the shootdown, or null for multi-task revokes.</param>
-        private static void BeginInFlightShootdownLocked(TaskControlBlock* targetTask)
+        /// <summary>Spins until all out-of-lock TLB shootdowns referencing <paramref name="task"/> finish.</summary>
+        /// <param name="task">Target task control block.</param>
+        private static void WaitTaskInFlightShootdowns(TaskControlBlock* task)
         {
-            KernelPlatform.AtomicFetchAddU32((uint*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _inFlightTlbShootdowns), 1u);
+            if (task == null)
+            {
+                return;
+            }
+            while (KernelPlatform.AtomicLoadAcquireU32(&task->InFlightShootdowns) != 0u)
+            {
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                KernelPlatform.SpinPause();
+            }
+        }
+
+        /// <summary>Records one unique affected task inside <paramref name="set"/>, setting <see cref="ShootdownTaskSet.Overflow"/> when exceeding four tasks.</summary>
+        /// <param name="set">Target bounded task set.</param>
+        /// <param name="task">Affected task control block, or null.</param>
+        private static void RecordTaskInSet(ShootdownTaskSet* set, TaskControlBlock* task)
+        {
+            if (set == null || task == null || set->Overflow)
+            {
+                return;
+            }
+            if ((set->Count > 0u && set->Task0 == task) ||
+                (set->Count > 1u && set->Task1 == task) ||
+                (set->Count > 2u && set->Task2 == task) ||
+                (set->Count > 3u && set->Task3 == task))
+            {
+                return;
+            }
+            if (set->Count == 0u)
+            {
+                set->Task0 = task;
+            }
+            else if (set->Count == 1u)
+            {
+                set->Task1 = task;
+            }
+            else if (set->Count == 2u)
+            {
+                set->Task2 = task;
+            }
+            else if (set->Count == 3u)
+            {
+                set->Task3 = task;
+            }
+            else
+            {
+                set->Overflow = true;
+                return;
+            }
+            set->Count++;
+        }
+
+        /// <summary>Increments per-task and optional per-VMO in-flight shootdown counters for a single-task deferred release.</summary>
+        /// <param name="rel">Target deferred release batch.</param>
+        /// <param name="targetTask">Single affected task, or null.</param>
+        /// <param name="shootdownVmo">Optional live VMO descriptor pinned during the deferred shootdown.</param>
+        private static void BeginInFlightShootdownLocked(DeferredVmoRelease* rel, TaskControlBlock* targetTask, VmoObject* shootdownVmo)
+        {
+            rel->RestoreTask = targetTask;
+            rel->ShootdownVmo = shootdownVmo;
+            rel->ExtraTaskCount = 0u;
+            rel->ExtraTask0 = null;
+            rel->ExtraTask1 = null;
+            rel->ExtraTask2 = null;
             if (targetTask != null)
             {
                 KernelPlatform.AtomicFetchAddU32(&targetTask->InFlightShootdowns, 1u);
+            }
+            if (shootdownVmo != null)
+            {
+                KernelPlatform.AtomicFetchAddU32(&shootdownVmo->InFlightShootdowns, 1u);
+            }
+        }
+
+        /// <summary>Increments per-task and optional per-VMO in-flight shootdown counters for up to four unique affected tasks.</summary>
+        /// <param name="rel">Target deferred release batch.</param>
+        /// <param name="shootdownVmo">Optional live VMO descriptor pinned during the deferred shootdown.</param>
+        /// <param name="restoreTask">Optional primary task eligible for local context-tag restoration.</param>
+        /// <param name="tasks">Bounded set of up to four unique affected tasks.</param>
+        private static void BeginInFlightShootdownMultiLocked(
+            DeferredVmoRelease* rel,
+            VmoObject* shootdownVmo,
+            TaskControlBlock* restoreTask,
+            in ShootdownTaskSet tasks)
+        {
+            rel->RestoreTask = restoreTask;
+            rel->ShootdownVmo = shootdownVmo;
+            rel->ExtraTaskCount = 0u;
+            rel->ExtraTask0 = null;
+            rel->ExtraTask1 = null;
+            rel->ExtraTask2 = null;
+            if (restoreTask != null)
+            {
+                KernelPlatform.AtomicFetchAddU32(&restoreTask->InFlightShootdowns, 1u);
+            }
+            if (shootdownVmo != null)
+            {
+                KernelPlatform.AtomicFetchAddU32(&shootdownVmo->InFlightShootdowns, 1u);
+            }
+            for (uint i = 0u; i < tasks.Count; i++)
+            {
+                TaskControlBlock* t = i == 0u ? tasks.Task0 : (i == 1u ? tasks.Task1 : (i == 2u ? tasks.Task2 : tasks.Task3));
+                if (t == null || t == restoreTask)
+                {
+                    continue;
+                }
+                KernelPlatform.AtomicFetchAddU32(&t->InFlightShootdowns, 1u);
+                if (rel->RestoreTask == null)
+                {
+                    rel->RestoreTask = t;
+                }
+                else if (rel->ExtraTaskCount == 0u)
+                {
+                    rel->ExtraTask0 = t;
+                    rel->ExtraTaskCount = 1u;
+                }
+                else if (rel->ExtraTaskCount == 1u)
+                {
+                    rel->ExtraTask1 = t;
+                    rel->ExtraTaskCount = 2u;
+                }
+                else if (rel->ExtraTaskCount == 2u)
+                {
+                    rel->ExtraTask2 = t;
+                    rel->ExtraTaskCount = 3u;
+                }
             }
         }
 
@@ -303,14 +472,35 @@ namespace Basalt.Kernel.Memory
                 if (rel.RestoreTask != null)
                 {
                     KernelPlatform.AtomicFetchAddU32(&rel.RestoreTask->InFlightShootdowns, 0xFFFF_FFFFu);
+                    rel.RestoreTask = null;
                 }
-                KernelPlatform.AtomicFetchAddU32((uint*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _inFlightTlbShootdowns), 0xFFFF_FFFFu);
+                uint extraCount = rel.ExtraTaskCount;
+                if (extraCount > 0u && rel.ExtraTask0 != null)
+                {
+                    KernelPlatform.AtomicFetchAddU32(&rel.ExtraTask0->InFlightShootdowns, 0xFFFF_FFFFu);
+                    rel.ExtraTask0 = null;
+                }
+                if (extraCount > 1u && rel.ExtraTask1 != null)
+                {
+                    KernelPlatform.AtomicFetchAddU32(&rel.ExtraTask1->InFlightShootdowns, 0xFFFF_FFFFu);
+                    rel.ExtraTask1 = null;
+                }
+                if (extraCount > 2u && rel.ExtraTask2 != null)
+                {
+                    KernelPlatform.AtomicFetchAddU32(&rel.ExtraTask2->InFlightShootdowns, 0xFFFF_FFFFu);
+                    rel.ExtraTask2 = null;
+                }
+                rel.ExtraTaskCount = 0u;
+                if (rel.ShootdownVmo != null)
+                {
+                    KernelPlatform.AtomicFetchAddU32(&rel.ShootdownVmo->InFlightShootdowns, 0xFFFF_FFFFu);
+                    rel.ShootdownVmo = null;
+                }
                 rel.HasShootdown = false;
             }
 
             if (rel.FrameCount > 0u || rel.HasDeferredFree)
             {
-                WaitInFlightTlbShootdowns();
                 for (uint i = 0u; i < rel.FrameCount; i++)
                 {
                     ulong f = rel.Frames[i];
@@ -1297,7 +1487,6 @@ namespace Basalt.Kernel.Memory
             fixed (TicketSpinLock* lk = &VmoLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.VmoTable);
-                KernelPlatform.AtomicStoreReleaseU32((uint*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _inFlightTlbShootdowns), 0u);
                 for (int d = 0; d < MaxVmoDirs; d++)
                 {
                     ulong dirPhys = _vmoDirs.DirPhys[d];
@@ -2123,7 +2312,7 @@ namespace Basalt.Kernel.Memory
                 vmo->MappingOverflowHeadPhys != 0UL ||
                 vmo->DerivedOverflowHeadPhys != 0UL ||
                 (vmo->EverMapped != 0u &&
-                 KernelPlatform.AtomicLoadAcquireU32((uint*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _inFlightTlbShootdowns)) != 0u))
+                 KernelPlatform.AtomicLoadAcquireU32(&vmo->InFlightShootdowns) != 0u))
             {
                 return false;
             }
@@ -3105,33 +3294,52 @@ namespace Basalt.Kernel.Memory
             CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
             bool anyShootdown = CpuMask.IsAnySet(&shootdownMask, cpuWords);
             bool hasRemote = anyShootdown && CpuMask.HasAnyOtherCpu(&shootdownMask, localCpu, cpuWords);
+            bool noPriorTaskShootdowns = KernelPlatform.AtomicLoadAcquireU32(&targetTask->InFlightShootdowns) == 0u;
+            bool canDeferUnlinked = unlinkedCount == 0u || noPriorTaskShootdowns;
             if (deferred != null)
             {
-                if (hasRemote)
+                if (hasRemote && canDeferUnlinked && !deferred->HasShootdown)
                 {
-                    BeginInFlightShootdownLocked(targetTask);
+                    BeginInFlightShootdownLocked(deferred, targetTask, vmo);
                     deferred->HasShootdown = true;
                     deferred->FullFlush = fullFlush;
                     deferred->CpuWords = cpuWords;
                     deferred->ShootdownVaddr = vaddrHint;
                     deferred->ShootdownPages = pageCount;
                     CpuMask.Copy(&deferred->ShootdownMask, &shootdownMask, cpuWords);
-                    deferred->RestoreTask = targetTask;
                     deferred->RestoreTaskGen = targetTask->ObjectGeneration;
                     deferred->RestorePostEpoch = targetTask->Pml4MutationEpoch;
                     deferred->RestoreLocalTag = localMatchedPreEpoch;
-                }
-                else if (anyShootdown)
-                {
-                    KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
-                    if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                    for (uint f = 0; f < unlinkedCount; f++)
                     {
-                        ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                        EnqueueDeferredFrame(ref *deferred, unlinkedTables[f]);
                     }
                 }
-                for (uint f = 0; f < unlinkedCount; f++)
+                else
                 {
-                    EnqueueDeferredFrame(ref *deferred, unlinkedTables[f]);
+                    if (anyShootdown)
+                    {
+                        KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
+                        if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                        {
+                            ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                        }
+                    }
+                    if (unlinkedCount > 0u && !noPriorTaskShootdowns)
+                    {
+                        WaitTaskInFlightShootdowns(targetTask);
+                        for (uint f = 0; f < unlinkedCount; f++)
+                        {
+                            PhysicalAllocator.FreeFrame4K(unlinkedTables[f]);
+                        }
+                    }
+                    else
+                    {
+                        for (uint f = 0; f < unlinkedCount; f++)
+                        {
+                            EnqueueDeferredFrame(ref *deferred, unlinkedTables[f]);
+                        }
+                    }
                 }
             }
             else
@@ -3580,16 +3788,15 @@ namespace Basalt.Kernel.Memory
                 if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
                 {
                     bool hasRemote = CpuMask.HasAnyOtherCpu(&shootdownMask, localCpu, cpuWords);
-                    if (deferred != null && hasRemote)
+                    if (deferred != null && hasRemote && !deferred->HasShootdown)
                     {
-                        BeginInFlightShootdownLocked(targetTask);
+                        BeginInFlightShootdownLocked(deferred, targetTask, vmo);
                         deferred->HasShootdown = true;
                         deferred->FullFlush = fullFlush;
                         deferred->CpuWords = cpuWords;
                         deferred->ShootdownVaddr = vaddrHint;
                         deferred->ShootdownPages = pageCount;
                         CpuMask.Copy(&deferred->ShootdownMask, &shootdownMask, cpuWords);
-                        deferred->RestoreTask = targetTask;
                         deferred->RestoreTaskGen = targetTask->ObjectGeneration;
                         deferred->RestorePostEpoch = targetTask->Pml4MutationEpoch;
                         deferred->RestoreLocalTag = localMatchedPreEpoch;
@@ -4122,13 +4329,14 @@ namespace Basalt.Kernel.Memory
             int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
+            ShootdownTaskSet affectedTasks = default;
 
             if (vmo->ActiveMappingCount > 0u)
             {
                 VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
                 for (int i = 0; i < InlineMappingCount; i++)
                 {
-                    RevokeSingleMappingEntryLocked(vmo, null, inlineMaps + i, caller->TaskId, &shootdownMask, cpuWords);
+                    RevokeSingleMappingEntryLocked(vmo, null, inlineMaps + i, caller->TaskId, &shootdownMask, cpuWords, &affectedTasks);
                 }
                 ulong blkPhys = vmo->MappingOverflowHeadPhys;
                 while (blkPhys != 0UL)
@@ -4137,7 +4345,7 @@ namespace Basalt.Kernel.Memory
                     VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
                     for (int i = 0; i < MappingsPerOverflowBlock; i++)
                     {
-                        RevokeSingleMappingEntryLocked(vmo, blk, entries + i, caller->TaskId, &shootdownMask, cpuWords);
+                        RevokeSingleMappingEntryLocked(vmo, blk, entries + i, caller->TaskId, &shootdownMask, cpuWords, &affectedTasks);
                     }
                     blkPhys = blk->NextBlockPhys;
                 }
@@ -4168,16 +4376,17 @@ namespace Basalt.Kernel.Memory
             bool dmaFlushed = vmo->DmaBindCount == 0 || IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: true);
             uint localCpu = KernelPlatform.GetCurrentCpuId();
             bool hasRemote = CpuMask.HasAnyOtherCpu(&shootdownMask, localCpu, cpuWords);
-            if (deferred != null && hasRemote)
+            if (deferred != null && hasRemote && !affectedTasks.Overflow && !deferred->HasShootdown)
             {
-                BeginInFlightShootdownLocked(null);
+                BeginInFlightShootdownMultiLocked(deferred, vmo, restoreTask: null, in affectedTasks);
                 deferred->HasShootdown = true;
                 deferred->FullFlush = true;
                 deferred->CpuWords = cpuWords;
                 deferred->ShootdownVaddr = 0UL;
                 deferred->ShootdownPages = 1u;
                 CpuMask.Copy(&deferred->ShootdownMask, &shootdownMask, cpuWords);
-                deferred->RestoreTask = null;
+                deferred->RestoreTaskGen = 0u;
+                deferred->RestorePostEpoch = 0UL;
                 deferred->RestoreLocalTag = false;
             }
             else
@@ -4194,13 +4403,15 @@ namespace Basalt.Kernel.Memory
         /// <param name="ownerTaskId">Task identifier of the root owner invoking revoke.</param>
         /// <param name="shootdownMask">Cumulative CPU mask requiring TLB shootdown.</param>
         /// <param name="cpuWords">Active 64-bit word count of <paramref name="shootdownMask"/>.</param>
+        /// <param name="affectedTasks">Bounded set capturing distinct affected tasks for deferred tracking.</param>
         private static void RevokeSingleMappingEntryLocked(
             VmoObject* vmo,
             VmoMappingBlock* ownerBlock,
             VmoMappingEntry* entry,
             uint ownerTaskId,
             CpuMask* shootdownMask,
-            int cpuWords)
+            int cpuWords,
+            ShootdownTaskSet* affectedTasks)
         {
             if (entry->Active == 0)
             {
@@ -4213,6 +4424,7 @@ namespace Basalt.Kernel.Memory
             TaskControlBlock* targetTask = TaskManager.GetTaskById(entry->TaskId);
             if (targetTask != null && targetTask->Pml4Physical != 0)
             {
+                RecordTaskInSet(affectedTasks, targetTask);
                 for (uint p = 0; p < entry->PageCount;)
                 {
                     ulong curVirt = entry->UserVirt + ((ulong)p * Page4K);
@@ -4380,6 +4592,9 @@ namespace Basalt.Kernel.Memory
 
             /// <summary>True when the executing CPU's context tag matched <see cref="SingleTask"/> prior to unmapping.</summary>
             internal bool LocalMatchedPreEpoch;
+
+            /// <summary>Bounded set of unique affected tasks tracked for deferred shootdown teardown.</summary>
+            internal ShootdownTaskSet Tasks;
         }
 
         /// <summary>Unmaps, shoots down TLBs, and frees or quarantines every physical frame belonging to <paramref name="vmoId"/> while holding TaskLock and VmoLock.</summary>
@@ -4418,6 +4633,8 @@ namespace Basalt.Kernel.Memory
                                   deferredFlushDeviceId == 0u &&
                                   vmo->MmioPhysBase == 0UL &&
                                   vmo->RadixDepth == 0 &&
+                                  !summary.Tasks.Overflow &&
+                                  KernelPlatform.AtomicLoadAcquireU32(&vmo->InFlightShootdowns) == 0u &&
                                   (deferred->FrameCount + vmo->PageCount) <= DeferredVmoRelease.MaxDeferredFrames;
             if (anyShootdown)
             {
@@ -4429,14 +4646,13 @@ namespace Basalt.Kernel.Memory
                 if (deferred != null && canDeferFrames && hasRemote && !deferred->HasShootdown)
                 {
                     TaskControlBlock* singleTask = !fullFlush ? summary.SingleTask : null;
-                    BeginInFlightShootdownLocked(singleTask);
+                    BeginInFlightShootdownMultiLocked(deferred, shootdownVmo: null, restoreTask: singleTask, in summary.Tasks);
                     deferred->HasShootdown = true;
                     deferred->FullFlush = fullFlush;
                     deferred->CpuWords = cpuWords;
                     deferred->ShootdownVaddr = fullFlush ? 0UL : summary.SingleVaddr;
                     deferred->ShootdownPages = fullFlush ? 1u : summary.SinglePageCount;
                     CpuMask.Copy(&deferred->ShootdownMask, &shootdownMask, cpuWords);
-                    deferred->RestoreTask = singleTask;
                     deferred->RestoreTaskGen = singleTask != null ? singleTask->ObjectGeneration : 0u;
                     deferred->RestorePostEpoch = singleTask != null ? singleTask->Pml4MutationEpoch : 0UL;
                     deferred->RestoreLocalTag = !fullFlush && summary.LocalMatchedPreEpoch && singleTask != null;
@@ -4457,7 +4673,7 @@ namespace Basalt.Kernel.Memory
             }
             if (!canDeferFrames)
             {
-                WaitInFlightTlbShootdowns();
+                WaitVmoInFlightShootdowns(vmo);
             }
             FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed, deferredFlushDeviceId: confirmed ? deferredFlushDeviceId : 0u, canDeferFrames ? deferred : null);
             return confirmed;
@@ -4530,6 +4746,7 @@ namespace Basalt.Kernel.Memory
             {
                 if (summary != null)
                 {
+                    RecordTaskInSet(&summary->Tasks, targetTask);
                     if (summary->MappingCount == 0u)
                     {
                         uint localCpu = KernelPlatform.GetCurrentCpuId();
@@ -4627,6 +4844,8 @@ namespace Basalt.Kernel.Memory
             vmo->AllocatedBackingPages = 0;
             vmo->Initializing = 0;
             vmo->AbortedInit = 0;
+            vmo->InFlightShootdowns = 0;
+            vmo->ShootdownPad = 0;
         }
 
         /// <summary>Frees, buffers for deferred IOTLB flush, or quarantines backing frames and releases all Depth-1/Depth-2 radix metadata pages owned by <paramref name="vmo"/>.</summary>
@@ -4953,7 +5172,6 @@ namespace Basalt.Kernel.Memory
             {
                 KernelPlatform.ShootdownTlb(&shootdownMask, 0, fullFlush: true);
             }
-            WaitInFlightTlbShootdowns();
 
             for (int d = 0; d < MaxVmoDirs; d++)
             {
@@ -4984,6 +5202,7 @@ namespace Basalt.Kernel.Memory
                         {
                             continue;
                         }
+                        WaitVmoInFlightShootdowns(vmo);
                         FreeVmoFramesLocked(v, vmo, quarantineBackingFrames: vmo->UnconfirmedDma != 0u);
                         if (_vmoDirs.DirPhys[d] == 0UL || dir[c] == 0UL)
                         {

@@ -1649,11 +1649,15 @@ namespace Basalt.Kernel.Tasks
                 TaskQuotaStore.RefundFramesLocked(qg, finalTaskFrames);
                 TaskQuotaStore.ReleaseReferenceLocked(qg);
                 task->QuotaGroupId = 0u;
-            task->InFlightShootdowns = 0u;
             }
 
             if (task->Pml4Physical != 0)
             {
+                while (KernelPlatform.AtomicLoadAcquireU32(&task->InFlightShootdowns) != 0u)
+                {
+                    KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                    KernelPlatform.SpinPause();
+                }
                 if (task->TrampolineOnlyPt != 0)
                 {
                     PageTables.DestroyTrampolineOnlyPml4(task->Pml4Physical, 0x0000_7FFF_FFFF_0000UL);

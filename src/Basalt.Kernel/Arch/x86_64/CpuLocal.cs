@@ -116,6 +116,26 @@ namespace Basalt.Kernel.Arch
         /// <summary>Non-zero while <see cref="CachedUserFsBase"/> and <see cref="CachedUserGsBase"/> match live hardware MSRs.</summary>
         [FieldOffset(0xB0)]
         internal byte UserTlsCacheValid;
+
+        /// <summary>Non-zero when Ring-3 exits on this core must execute VERW to overwrite microarchitectural buffers.</summary>
+        [FieldOffset(0xB1)]
+        internal byte VerwOnReturn;
+
+        /// <summary>Data segment selector operand passed to VERW on Ring-3 return.</summary>
+        [FieldOffset(0xB2)]
+        internal ushort VerwSelector;
+
+        /// <summary>Identifier of the last task dispatched on this logical processor for Pico IBPB tracking.</summary>
+        [FieldOffset(0xB4)]
+        internal uint LastTaskId;
+
+        /// <summary>Generation of the last task dispatched on this logical processor for Pico IBPB tracking.</summary>
+        [FieldOffset(0xB8)]
+        internal uint LastTaskGen;
+
+        /// <summary>Non-zero when the last task dispatched on this logical processor had <c>TaskFlags.PicoProcess</c>.</summary>
+        [FieldOffset(0xBC)]
+        internal byte LastTaskWasPico;
     }
 
     /// <summary>Fixed 48-slot early boot ledger holding BSP boot, descriptor, and guarded kernel stack frame physical addresses prior to SMP discovery.</summary>
@@ -244,6 +264,7 @@ namespace Basalt.Kernel.Arch
             ulong ledgerPhys = PhysicalAllocator.CarvePermanentArenaBytes(ledgerBytes);
             if (cpusPhys == 0UL || gdtsPhys == 0UL || tssesPhys == 0UL || ledgerPhys == 0UL ||
                 !ContextTagCache.EnsureCapacityForCpus(totalCpuCount) ||
+                !TlbShootdown.EnsureCapacityForCpus(totalCpuCount) ||
                 !PhysicalAllocator.EnsureMagazinesForCpus(totalCpuCount))
             {
                 return false;
@@ -491,7 +512,10 @@ namespace Basalt.Kernel.Arch
             cpu->CpuId = 0u;
             cpu->ApicId = ReadInitialApicId();
             cpu->ActiveCr3 = PageTables.Pml4Physical;
+            cpu->VerwOnReturn = CpuIdFloor.NeedsVerw ? (byte)1 : (byte)0;
+            cpu->VerwSelector = DescriptorTables.KernelDataSelector;
 
+            CpuIdFloor.ConfigureCurrentCoreSpeculationControls();
             DescriptorTables.LoadCoreGdtAndTss(GetGdtSlot(0u), GetTssSlot(0u), rsp0Top, ist1Top, ist2Top);
             LoadGsAndSyscallMsrs(cpu);
 
@@ -539,6 +563,8 @@ namespace Basalt.Kernel.Arch
             cpu->CpuId = cpuId;
             cpu->ApicId = apicId;
             cpu->ActiveCr3 = PageTables.Pml4Physical;
+            cpu->VerwOnReturn = CpuIdFloor.NeedsVerw ? (byte)1 : (byte)0;
+            cpu->VerwSelector = DescriptorTables.KernelDataSelector;
         }
 
         /// <summary>Loads per-core GDT, TSS, GS_BASE, KERNEL_GS_BASE, and SYSCALL MSRs on an Application Processor.</summary>

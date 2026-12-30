@@ -162,6 +162,14 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap", EntryPoint = "AsmAtomicFetchAddU32")]
         internal static extern uint AtomicFetchAddU32(uint* target, uint value);
 
+        /// <summary>Atomically adds <paramref name="value"/> to a 64-bit unsigned integer via LOCK XADD.</summary>
+        /// <param name="target">Pointer to the 64-bit counter.</param>
+        /// <param name="value">Addend value.</param>
+        /// <returns>The previous 64-bit value prior to addition.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmAtomicFetchAddU64")]
+        internal static extern ulong AtomicFetchAddU64(ulong* target, ulong value);
+
         /// <summary>Atomically compares and exchanges a 32-bit unsigned integer via LOCK CMPXCHG.</summary>
         /// <param name="target">Pointer to the 32-bit memory location.</param>
         /// <param name="newValue">Replacement value stored when equal to <paramref name="expected"/>.</param>

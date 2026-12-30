@@ -1,31 +1,103 @@
+using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns across up to 1,024 CPUs.</summary>
+    /// <summary>Holds one initiator processor's cache-line-isolated TLB shootdown request and pending remote CPU acknowledgement mask.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
+    internal struct ShootdownMailbox
+    {
+        /// <summary>Starting virtual page address for range INVLPG or INVPCID shootdowns.</summary>
+        [FieldOffset(0x00)]
+        internal ulong TargetVaddr;
+
+        /// <summary>Number of contiguous 4 KB pages to invalidate starting at <see cref="TargetVaddr"/>.</summary>
+        [FieldOffset(0x08)]
+        internal uint TargetPageCount;
+
+        /// <summary>Non-zero when remote cores must execute a full non-global TLB flush rather than range invalidations.</summary>
+        [FieldOffset(0x0C)]
+        internal uint FullFlush;
+
+        /// <summary>Multi-word bitmask of remote logical CPUs that have not yet acknowledged this initiator's shootdown.</summary>
+        [FieldOffset(0x40)]
+        internal CpuMask PendingCpuMask;
+    }
+
+    /// <summary>Implements concurrent deadlock-free synchronous cross-core IPI TLB shootdowns across up to 1,024 CPUs using per-initiator mailboxes.</summary>
     internal static unsafe class TlbShootdown
     {
-        /// <summary>Atomic serialization guard ensuring one active cross-core shootdown round at a time.</summary>
-        private static uint _busy;
+        /// <summary>Static shootdown mailbox owned by logical processor 0.</summary>
+        private static ShootdownMailbox _bspMailbox;
 
-        /// <summary>Multi-word bitmask of logical CPUs that must still flush their local TLB before the current shootdown completes.</summary>
-        private static CpuMask _pendingCpuMask;
+        /// <summary>Physical base address of the permanently carved AP shootdown mailbox array for CPUs 1..CapacityCpuCount-1.</summary>
+        private static ulong _apMailboxesPhys;
 
-        /// <summary>Starting virtual page address for range INVLPG or INVPCID shootdowns.</summary>
-        private static ulong _targetVaddr;
+        /// <summary>Logical CPU capacity currently backed by <see cref="_bspMailbox"/> and <see cref="_apMailboxesPhys"/>.</summary>
+        private static uint _capacityCpuCount = 1u;
 
-        /// <summary>Number of contiguous 4 KB pages to invalidate starting at <see cref="_targetVaddr"/>.</summary>
-        private static uint _targetPageCount;
-
-        /// <summary>Non-zero when remote cores must reload CR3 rather than executing range invalidations.</summary>
-        private static uint _fullFlush;
+        /// <summary>Multi-word bitmask of initiator CPUs currently publishing an active TLB shootdown mailbox.</summary>
+        private static CpuMask _activeInitiators;
 
         /// <summary>Cumulative count of remote CPU acknowledgements completed across all cross-core shootdown rounds.</summary>
         internal static ulong CompletedIpiAcks;
 
         /// <summary>Cumulative count of cross-core shootdown rounds initiated.</summary>
         internal static ulong ShootdownRounds;
+
+        /// <summary>Permanently carves per-initiator shootdown mailboxes for APs up to <paramref name="totalCpuCount"/>.</summary>
+        /// <param name="totalCpuCount">Total logical processors discovered (1 to <see cref="CpuMask.MaxCpus"/>).</param>
+        /// <returns>True when shootdown mailboxes for all processors are ready.</returns>
+        internal static bool EnsureCapacityForCpus(uint totalCpuCount)
+        {
+            if (totalCpuCount <= 1u)
+            {
+                if (_capacityCpuCount < 1u)
+                {
+                    _capacityCpuCount = 1u;
+                }
+                return true;
+            }
+            if (totalCpuCount > (uint)CpuMask.MaxCpus)
+            {
+                totalCpuCount = (uint)CpuMask.MaxCpus;
+            }
+            if (_capacityCpuCount >= totalCpuCount && _apMailboxesPhys != 0UL)
+            {
+                return true;
+            }
+            uint apCount = totalCpuCount - 1u;
+            ulong bytes = (ulong)apCount * (ulong)sizeof(ShootdownMailbox);
+            ulong phys = PhysicalAllocator.CarvePermanentArenaBytes(bytes);
+            if (phys == 0UL)
+            {
+                return false;
+            }
+            _apMailboxesPhys = phys;
+            _capacityCpuCount = totalCpuCount;
+            return true;
+        }
+
+        /// <summary>Returns the <see cref="ShootdownMailbox"/> dedicated to initiator processor <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the initiator mailbox, or null if out of range.</returns>
+        private static ShootdownMailbox* GetMailbox(uint cpuId)
+        {
+            if (cpuId == 0u)
+            {
+                fixed (ShootdownMailbox* bsp = &_bspMailbox)
+                {
+                    return bsp;
+                }
+            }
+            if (_apMailboxesPhys == 0UL || cpuId >= _capacityCpuCount)
+            {
+                return null;
+            }
+            return ((ShootdownMailbox*)PhysicalAllocator.PhysToVirt(_apMailboxesPhys)) + (cpuId - 1u);
+        }
 
         /// <summary>Flushes local TLB entries on the executing processor honoring PCID, INVPCID, range invalidation, and paired KPTI user roots.</summary>
         /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot, or null during early boot.</param>
@@ -89,7 +161,7 @@ namespace Basalt.Kernel.Arch
             }
         }
 
-        /// <summary>Services a pending shootdown bit for this core assuming maskable interrupts are already disabled.</summary>
+        /// <summary>Services all pending shootdown mailbox requests targeting this core assuming maskable interrupts are already disabled.</summary>
         internal static void ServicePendingNoIrqToggle()
         {
             if (!CpuLocal.IsInitialized)
@@ -104,19 +176,58 @@ namespace Basalt.Kernel.Arch
             }
             int wordIdx = (int)(cpuId >> 6);
             ulong bit = 1UL << (int)(cpuId & 63u);
-            fixed (CpuMask* pendingPtr = &_pendingCpuMask)
+            uint onlineCount = CpuLocal.OnlineCpuCount;
+            if (onlineCount > (uint)CpuMask.MaxCpus)
             {
-                ulong* wordPtr = &pendingPtr->Words[wordIdx];
-                if ((CpuNative.VolatileReadU64(wordPtr) & bit) != 0UL)
+                onlineCount = (uint)CpuMask.MaxCpus;
+            }
+            int activeWords = CpuMask.ActiveWordCount(onlineCount);
+            bool didFullFlush = false;
+
+            fixed (CpuMask* activePtr = &_activeInitiators)
+            {
+                for (int w = 0; w < activeWords; w++)
                 {
-                    FlushLocalTlbForShootdown(cpu, _targetVaddr, _targetPageCount, _fullFlush != 0u);
-                    CpuNative.AtomicAndU64(wordPtr, ~bit);
-                    cpu->TlbShootdownAckCount++;
+                    ulong initiators = CpuNative.VolatileReadU64(&activePtr->Words[w]);
+                    uint baseCpu = (uint)(w << 6);
+                    while (initiators != 0UL)
+                    {
+                        int tz = CpuNative.Tzcnt64(initiators);
+                        initiators &= initiators - 1UL;
+                        uint initiatorCpu = baseCpu + (uint)tz;
+                        if (initiatorCpu == cpuId)
+                        {
+                            continue;
+                        }
+                        ShootdownMailbox* mbox = GetMailbox(initiatorCpu);
+                        if (mbox == null)
+                        {
+                            continue;
+                        }
+                        ulong* wordPtr = &mbox->PendingCpuMask.Words[wordIdx];
+                        if ((CpuNative.VolatileReadU64(wordPtr) & bit) != 0UL)
+                        {
+                            ulong vaddr = CpuNative.VolatileReadU64(&mbox->TargetVaddr);
+                            uint pages = CpuNative.VolatileReadU32(&mbox->TargetPageCount);
+                            bool full = CpuNative.VolatileReadU32(&mbox->FullFlush) != 0u;
+                            bool isFull = full || pages == 0u || pages > KernelPlatform.MaxRangeShootdownPages;
+                            if (!didFullFlush)
+                            {
+                                FlushLocalTlbForShootdown(cpu, vaddr, pages, isFull);
+                                if (isFull)
+                                {
+                                    didFullFlush = true;
+                                }
+                            }
+                            CpuNative.AtomicAndU64(wordPtr, ~bit);
+                            cpu->TlbShootdownAckCount++;
+                        }
+                    }
                 }
             }
         }
 
-        /// <summary>Checks whether this core has a pending shootdown bit and immediately flushes its local TLB if targeted.</summary>
+        /// <summary>Checks whether this core has any pending shootdown request and immediately flushes its local TLB if targeted.</summary>
         internal static void ServicePendingIfTargeted()
         {
             if (!CpuLocal.IsInitialized)
@@ -195,23 +306,33 @@ namespace Basalt.Kernel.Arch
             }
 
             ulong savedFlags = CpuNative.SaveAndDisableIrqs();
-            fixed (uint* busyPtr = &_busy)
-            fixed (CpuMask* pendingPtr = &_pendingCpuMask)
+            uint initiatorWord = localCpu >> 6;
+            ulong initiatorBit = 1UL << (int)(localCpu & 63u);
+            ShootdownMailbox* mbox = GetMailbox(localCpu);
+            if (mbox == null)
             {
-                while (CpuNative.AtomicCompareExchangeU32(busyPtr, 1u, 0u) != 0u)
+                if (flushLocal)
                 {
-                    ServicePendingNoIrqToggle();
-                    CpuNative.SpinPause();
+                    FlushLocalTlbForShootdown(CpuLocal.Current(), vaddr, pageCount, fullFlush);
                 }
+                CpuNative.RestoreIrqs(savedFlags);
+                return;
+            }
 
-                _targetVaddr = vaddr;
-                _targetPageCount = pageCount;
-                _fullFlush = fullFlush ? 1u : 0u;
-                for (int w = 0; w < activeWords; w++)
-                {
-                    CpuNative.VolatileWriteU64(&pendingPtr->Words[w], remoteMask.Words[w]);
-                }
-                ShootdownRounds++;
+            CpuNative.VolatileWriteU64(&mbox->TargetVaddr, vaddr);
+            CpuNative.VolatileWriteU32(&mbox->TargetPageCount, pageCount);
+            CpuNative.VolatileWriteU32(&mbox->FullFlush, fullFlush ? 1u : 0u);
+            for (int w = 0; w < activeWords; w++)
+            {
+                CpuNative.VolatileWriteU64(&mbox->PendingCpuMask.Words[w], remoteMask.Words[w]);
+            }
+
+            fixed (CpuMask* activePtr = &_activeInitiators)
+            fixed (ulong* roundsPtr = &ShootdownRounds)
+            fixed (ulong* acksPtr = &CompletedIpiAcks)
+            {
+                CpuNative.AtomicOrU64(&activePtr->Words[initiatorWord], initiatorBit);
+                CpuNative.AtomicFetchAddU64(roundsPtr, 1UL);
 
                 ulong remoteCount = 0;
                 for (int w = 0; w < activeWords; w++)
@@ -258,7 +379,7 @@ namespace Basalt.Kernel.Arch
                     bool done = true;
                     for (int w = 0; w < activeWords; w++)
                     {
-                        if (CpuNative.VolatileReadU64(&pendingPtr->Words[w]) != 0UL)
+                        if (CpuNative.VolatileReadU64(&mbox->PendingCpuMask.Words[w]) != 0UL)
                         {
                             done = false;
                             break;
@@ -272,8 +393,8 @@ namespace Basalt.Kernel.Arch
                     CpuNative.SpinPause();
                 }
 
-                CompletedIpiAcks += remoteCount;
-                CpuNative.VolatileWriteU32(busyPtr, 0u);
+                CpuNative.AtomicAndU64(&activePtr->Words[initiatorWord], ~initiatorBit);
+                CpuNative.AtomicFetchAddU64(acksPtr, remoteCount);
             }
             CpuNative.RestoreIrqs(savedFlags);
         }

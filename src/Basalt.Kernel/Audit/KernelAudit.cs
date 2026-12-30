@@ -100,7 +100,8 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
-            if (sizeof(TaskQuotaGroup) != 64 || sizeof(TaskQuotaAuditSlot) != 32)
+            if (sizeof(TaskQuotaGroup) != 64 || sizeof(TaskQuotaAuditSlot) != 32 ||
+                sizeof(ContextTagSlot) != 32 || sizeof(CoreContextHeader) != 32)
             {
                 return false;
             }

@@ -309,6 +309,7 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong cr4 = Cr4Pae | CpuIdFloor.BuildEnabledCr4FeatureMask();
             CpuNative.WriteCr4(cr4);
             CpuIdFloor.EnableCurrentCoreXsave();
+            CpuIdFloor.ConfigureCurrentCoreSpeculationControls();
 
             DescriptorTables.LoadSharedIdt();
             CpuLocal.ActivateAp(cpuId);

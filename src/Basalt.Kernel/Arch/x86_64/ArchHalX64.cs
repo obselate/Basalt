@@ -311,14 +311,28 @@ namespace Basalt.Kernel.Arch
         /// <param name="taskGen">Target task object generation.</param>
         /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
         /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <param name="isPicoTask">True when the incoming task runs with <c>TaskFlags.PicoProcess</c>.</param>
         /// <returns>Encoded CR3 value passed to <see cref="CpuNative.DispatchThread"/>.</returns>
         internal static ulong PrepareTaskDispatchCr3(
             CpuLocalData* cpu,
             uint taskId,
             uint taskGen,
             ulong taskPml4Phys,
-            ulong mutationEpoch)
+            ulong mutationEpoch,
+            bool isPicoTask = false)
         {
+            byte nextPico = isPicoTask ? (byte)1 : (byte)0;
+            if (CpuIdFloor.HasIbpb &&
+                cpu->LastTaskId != 0u &&
+                (cpu->LastTaskId != taskId || cpu->LastTaskGen != taskGen) &&
+                (cpu->LastTaskWasPico != 0 || nextPico != 0))
+            {
+                CpuNative.WriteMsr(CpuIdFloor.MsrPredCmd, 1UL);
+            }
+            cpu->LastTaskId = taskId;
+            cpu->LastTaskGen = taskGen;
+            cpu->LastTaskWasPico = nextPico;
+
             bool hit = ContextTagCache.PrepareDispatch(cpu->CpuId, taskId, taskGen, taskPml4Phys, mutationEpoch, out ushort tag);
             if (!CpuIdFloor.HasPcid)
             {

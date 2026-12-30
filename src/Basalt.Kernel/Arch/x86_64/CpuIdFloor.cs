@@ -86,8 +86,35 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether conditional Kernel Page Table Isolation (KPTI) is required for this processor.</summary>
         internal static bool NeedsKpti;
 
+        /// <summary>Indicates whether IA32_SPEC_CTRL.IBRS is supported via CPUID.</summary>
+        internal static bool HasSpecCtrlIbrs;
+
+        /// <summary>Indicates whether hardware-enhanced always-on IBRS or AMD AutoIBRS is supported.</summary>
+        internal static bool HasEnhancedIbrs;
+
+        /// <summary>Indicates whether AMD AutoIBRS (EFER bit 21) is supported.</summary>
+        internal static bool HasAutoIbrs;
+
+        /// <summary>Indicates whether IA32_PRED_CMD.IBPB is supported via CPUID.</summary>
+        internal static bool HasIbpb;
+
+        /// <summary>Indicates whether Ring-3 returns must execute VERW to clear microarchitectural buffers (MDS, TAA, or RFDS).</summary>
+        internal static bool NeedsVerw;
+
+        /// <summary>Model-Specific Register address for IA32_SPEC_CTRL.</summary>
+        internal const uint MsrSpecCtrl = 0x0000_0048u;
+
+        /// <summary>Model-Specific Register address for IA32_PRED_CMD.</summary>
+        internal const uint MsrPredCmd = 0x0000_0049u;
+
         /// <summary>Model-Specific Register address for IA32_ARCH_CAPABILITIES.</summary>
         private const uint MsrArchCapabilities = 0x10Au;
+
+        /// <summary>Model-Specific Register address for IA32_EFER.</summary>
+        private const uint MsrEfer = 0xC000_0080u;
+
+        /// <summary>IA32_EFER bit enabling AMD Automatic IBRS across privilege transitions.</summary>
+        private const ulong EferAutoIbrs = 1UL << 21;
 
         /// <summary>Enabled extended thread state buffer size in bytes (512 for baseline FXSAVE64 or CPUID leaf 0x0D EBX for XSAVE).</summary>
         internal static uint XsaveAreaSize;
@@ -174,6 +201,14 @@ namespace Basalt.Kernel.Arch.X86_64
             HasShaNi = false;
             HasArchCapabilities = false;
             HasRdclNo = false;
+            bool hasRtm = false;
+            bool mdClear = false;
+            bool intelIbrsIbpb = false;
+            bool archIbrsAll = false;
+            bool hasMdsNo = false;
+            bool hasTaaNo = false;
+            bool hasRfdsNo = false;
+            bool hasRfdsClear = false;
             if (maxBasicLeaf >= 0x07u)
             {
                 CpuNative.CpuId(0x00000007, 0, regs);
@@ -186,20 +221,52 @@ namespace Basalt.Kernel.Arch.X86_64
                 HasSmep = (leaf7Ebx & (1u << 7)) != 0;
                 HasBmi2 = (leaf7Ebx & (1u << 8)) != 0;
                 HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
+                hasRtm = (leaf7Ebx & (1u << 11)) != 0;
                 HasRdSeed = (leaf7Ebx & (1u << 18)) != 0;
                 HasAdx = (leaf7Ebx & (1u << 19)) != 0;
                 HasSmap = (leaf7Ebx & (1u << 20)) != 0;
                 HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
                 HasShaNi = (leaf7Ebx & (1u << 29)) != 0;
                 HasUmip = (leaf7Ecx & (1u << 2)) != 0;
+                mdClear = (leaf7Edx & (1u << 10)) != 0;
+                intelIbrsIbpb = (leaf7Edx & (1u << 26)) != 0;
                 HasArchCapabilities = (leaf7Edx & (1u << 29)) != 0;
             }
             if (HasArchCapabilities)
             {
                 ulong archCaps = CpuNative.ReadMsr(MsrArchCapabilities);
                 HasRdclNo = (archCaps & 1UL) != 0UL;
+                archIbrsAll = (archCaps & (1UL << 1)) != 0UL;
+                hasMdsNo = (archCaps & (1UL << 5)) != 0UL;
+                hasTaaNo = (archCaps & (1UL << 8)) != 0UL;
+                hasRfdsNo = (archCaps & (1UL << 27)) != 0UL;
+                hasRfdsClear = (archCaps & (1UL << 28)) != 0UL;
+            }
+            bool amdIbpb = false;
+            bool amdIbrs = false;
+            bool amdIbrsAlwaysOn = false;
+            if (maxExtLeaf >= 0x80000008u)
+            {
+                CpuNative.CpuId(0x80000008u, 0, regs);
+                uint ext8Ebx = regs[1];
+                amdIbpb = (ext8Ebx & (1u << 12)) != 0;
+                amdIbrs = (ext8Ebx & (1u << 14)) != 0;
+                amdIbrsAlwaysOn = (ext8Ebx & (1u << 16)) != 0;
+            }
+            bool amdAutoIbrs = false;
+            if (maxExtLeaf >= 0x80000021u)
+            {
+                CpuNative.CpuId(0x80000021u, 0, regs);
+                amdAutoIbrs = (regs[0] & (1u << 8)) != 0;
             }
             NeedsKpti = !IsAmdOrHygon && !HasRdclNo;
+            HasSpecCtrlIbrs = intelIbrsIbpb || amdIbrs;
+            bool specCtrlEnhanced = (intelIbrsIbpb && archIbrsAll) || (amdIbrs && amdIbrsAlwaysOn);
+            HasAutoIbrs = amdAutoIbrs;
+            HasEnhancedIbrs = specCtrlEnhanced || HasAutoIbrs;
+            HasIbpb = intelIbrsIbpb || amdIbpb;
+            _ = mdClear;
+            NeedsVerw = !IsAmdOrHygon && (!hasMdsNo || (hasRtm && !hasTaaNo) || (hasRfdsClear && !hasRfdsNo));
 
             CpuNative.CpuId(0x80000001, 0, regs);
             uint ext1Edx = regs[3];
@@ -226,7 +293,13 @@ namespace Basalt.Kernel.Arch.X86_64
             Telemetry.FieldDec("smap", HasSmap ? 1UL : 0UL);
             Telemetry.FieldDec("rdcl_no", HasRdclNo ? 1UL : 0UL);
             Telemetry.FieldDec("kpti", NeedsKpti ? 1UL : 0UL);
+            Telemetry.FieldDec("ibrs", HasSpecCtrlIbrs ? 1UL : 0UL);
+            Telemetry.FieldDec("eibrs", HasEnhancedIbrs ? 1UL : 0UL);
+            Telemetry.FieldDec("ibpb", HasIbpb ? 1UL : 0UL);
+            Telemetry.FieldDec("verw", NeedsVerw ? 1UL : 0UL);
             Telemetry.End();
+
+            ContextTagCache.ConfigureHardwareMaxTag(ContextTagCache.MaxX64KptiPcidTag);
 
             SerialCom1.Write("[BASALT] CPUID floor verified (x86-64-v1 xsave=");
             SerialCom1.WriteDec(HasXsave ? 1UL : 0UL);
@@ -321,6 +394,20 @@ namespace Basalt.Kernel.Arch.X86_64
             if (Xcr0Mask != 0)
             {
                 CpuNative.Xsetbv(0u, Xcr0Mask);
+            }
+        }
+
+        /// <summary>Enables AMD AutoIBRS or hardware-enhanced always-on IBRS on the executing logical processor without latching legacy slow IBRS.</summary>
+        internal static void ConfigureCurrentCoreSpeculationControls()
+        {
+            if (HasAutoIbrs)
+            {
+                ulong efer = CpuNative.ReadMsr(MsrEfer);
+                CpuNative.WriteMsr(MsrEfer, efer | EferAutoIbrs);
+            }
+            else if (HasEnhancedIbrs)
+            {
+                CpuNative.WriteMsr(MsrSpecCtrl, 1UL);
             }
         }
 

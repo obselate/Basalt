@@ -925,6 +925,7 @@ namespace Basalt.Kernel.Tasks
             uint taskGen;
             ulong taskCr3;
             ulong taskEpoch;
+            bool isPicoTask;
 
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             {
@@ -970,6 +971,7 @@ namespace Basalt.Kernel.Tasks
                 taskGen = task->ObjectGeneration;
                 taskCr3 = task->Pml4Physical;
                 taskEpoch = task->Pml4MutationEpoch;
+                isPicoTask = (task->Flags & TaskFlags.PicoProcess) != 0;
                 IrqSpinLock.Release(tlk, tok);
             }
 
@@ -977,7 +979,7 @@ namespace Basalt.Kernel.Tasks
             cpu->CurrentTask = (ulong)task;
             cpu->ActiveCr3 = taskCr3;
             cpu->ReschedPending = 0;
-            ulong dispatchCr3 = ArchHal.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskCr3, taskEpoch);
+            ulong dispatchCr3 = ArchHal.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskCr3, taskEpoch, isPicoTask);
 
             RestoreThreadExtendedState(thread);
             thread->WakeBoostPending = 0;
