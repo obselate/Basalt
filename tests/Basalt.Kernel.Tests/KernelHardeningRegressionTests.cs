@@ -31,6 +31,9 @@ namespace Basalt.Kernel.Tests
             TestCloseRegistrationOverflowAndFullTableSafety(resetKernelWorld);
             TestVmoFragmentedSpanVerification(resetKernelWorld);
             TestEventPortHashLookupAndChurn(resetKernelWorld);
+            TestBulkVmoOutOfLockZeroingAndConcurrentAudit(resetKernelWorld);
+            TestLockFreePicoReflectDekkerAndConcurrentUnmap(resetKernelWorld);
+            TestDetachedIommuBindUnbindAndTimeoutQuarantine(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -582,6 +585,163 @@ namespace Basalt.Kernel.Tests
 
             TaskManager.DestroyHostTask(task);
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after EventPort hash lookup test");
+        }
+
+        /// <summary>Verifies staged bulk VMO creation (&gt; 8 pages) zeroes all frames outside TaskLock and VmoLock while maintaining KernelAudit conservation under concurrent audits.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestBulkVmoOutOfLockZeroingAndConcurrentAudit(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed for bulk VMO test");
+
+            Exception workerError = null;
+            bool stopAudit = false;
+            System.Threading.Thread auditor = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    while (!System.Threading.Volatile.Read(ref stopAudit))
+                    {
+                        AuditReport r = KernelAudit.VerifyAll();
+                        if (!r.Passed || r.FrameAccountingDelta != 0UL || r.HandleIntegrityViolations != 0UL)
+                        {
+                            throw new InvalidOperationException($"Concurrent audit failed during bulk VMO create: delta={r.FrameAccountingDelta} h={r.HandleIntegrityViolations}");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Threading.Interlocked.CompareExchange(ref workerError, ex, null);
+                }
+            });
+            auditor.Start();
+
+            byte* sample = stackalloc byte[16];
+            for (int iter = 0; iter < 6; iter++)
+            {
+                ulong bulkBytes = 4UL * 1024UL * 1024UL;
+                Assert(VmoStore.Create(task, bulkBytes, 0UL, out ulong vmoHandle) == KernelStatus.Ok, $"Bulk 4 MB VmoCreate failed on iter {iter}");
+                for (int i = 0; i < 16; i++)
+                {
+                    sample[i] = 0xAA;
+                }
+                Assert(VmoStore.ReadBytes(task, vmoHandle, 0UL, sample, 16UL) == KernelStatus.Ok, "ReadBytes start failed");
+                for (int i = 0; i < 16; i++)
+                {
+                    Assert(sample[i] == 0, "Bulk VMO start byte not zeroed");
+                }
+                Assert(VmoStore.ReadBytes(task, vmoHandle, bulkBytes - 16UL, sample, 16UL) == KernelStatus.Ok, "ReadBytes end failed");
+                for (int i = 0; i < 16; i++)
+                {
+                    Assert(sample[i] == 0, "Bulk VMO tail byte not zeroed");
+                }
+                Assert(SyscallContractCore.DispatchCapRevoke(task, vmoHandle, 1UL, 0UL) == KernelStatus.Ok, $"Bulk VMO close failed on iter {iter}");
+            }
+
+            System.Threading.Volatile.Write(ref stopAudit, true);
+            Assert(auditor.Join(10000), "Bulk VMO concurrent auditor timed out");
+            Assert(workerError == null, $"Bulk VMO concurrent auditor error: {workerError}");
+
+            TaskManager.DestroyHostTask(task);
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Final audit failed after bulk VMO test");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Bulk VMO frame leak: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies lock-free Pico fast-path reflection Dekker coordination against concurrent VmoMap reprotect and unmap.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestLockFreePicoReflectDekkerAndConcurrentUnmap(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.PicoProcess);
+            Assert(task != null, "CreateHostTask(PicoProcess) failed");
+
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong codeVmo) == KernelStatus.Ok, "Code VMO create failed");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong frameVmo) == KernelStatus.Ok, "Frame VMO create failed");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong stackVmo) == KernelStatus.Ok, "Stack VMO create failed");
+
+            ulong codeVirt = 0x0000_0080_1000_0000UL;
+            ulong frameVirt = 0x0000_0080_1001_0000UL;
+            ulong stackVirt = 0x0000_0080_1002_0000UL;
+            Assert(VmoStore.Map(task, 0UL, codeVmo, codeVirt, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Map code failed");
+            Assert(VmoStore.Map(task, 0UL, frameVmo, frameVirt, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map frame failed");
+            Assert(VmoStore.Map(task, 0UL, stackVmo, stackVirt, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map stack failed");
+
+            Assert(PicoTrap.ValidateRegistrationAndResolve(task->Flags, task->Pml4Physical, codeVirt, frameVirt, out ulong framePhys) == KernelStatus.Ok, "Pico registration failed");
+            ulong cachedEpoch = task->Pml4MutationEpoch;
+            ulong cachedStackPage = (stackVirt + PageTables.Page4K - 64UL) >> 12;
+
+            SyscallFrame sf = default;
+            sf.CallId = 39UL;
+            sf.UserRip = codeVirt + 0x10UL;
+            sf.UserRsp = stackVirt + PageTables.Page4K - 16UL;
+            sf.UserRflags = 0x202UL;
+
+            KernelPlatform.AtomicFetchAddU32(&task->InFlightPicoReflect, 1u);
+            ulong curEpoch = KernelPlatform.AtomicLoadAcquireU64(&task->Pml4MutationEpoch);
+            bool hit = curEpoch == cachedEpoch &&
+                       PicoTrap.TryReflectSyscallFast(task->Flags, task->Pml4Physical, curEpoch, codeVirt, frameVirt, &sf, cachedEpoch, framePhys, cachedStackPage);
+            KernelPlatform.AtomicFetchAddU32(&task->InFlightPicoReflect, 0xFFFF_FFFFu);
+            Assert(hit, "Lock-free Pico fast reflection must succeed on matching epoch");
+
+            PicoTrapFrame* tf = (PicoTrapFrame*)KernelPlatform.PhysToVirt(framePhys);
+            tf->ActiveFlag = 0u;
+
+            Assert(VmoStore.Map(task, 0UL, frameVmo, frameVirt, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Replace, out _) == KernelStatus.Ok, "Reprotect frame RO failed");
+            ulong postEpoch = KernelPlatform.AtomicLoadAcquireU64(&task->Pml4MutationEpoch);
+            Assert(postEpoch != cachedEpoch, "Reprotect must advance Pml4MutationEpoch");
+            Assert(task->InFlightPicoReflect == 0u, "InFlightPicoReflect must be 0 after reprotect");
+
+            bool staleHit = PicoTrap.TryReflectSyscallFast(task->Flags, task->Pml4Physical, postEpoch, codeVirt, frameVirt, &sf, cachedEpoch, framePhys, cachedStackPage);
+            Assert(!staleHit, "Stale cachedEpoch must reject lock-free Pico fast reflection after reprotect");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after lock-free Pico reflection test");
+        }
+
+        /// <summary>Verifies detached Call 12 IOMMU bind and unbind execute IOTLB flushes outside locks and quarantine cleanly on timeout.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestDetachedIommuBindUnbindAndTimeoutQuarantine(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true, supportsSuperpage2M: true);
+            DeviceDescriptor desc = default;
+            desc.Segment = 0;
+            desc.Bdf = 0x0010;
+            desc.VendorDeviceId = 0x100E8086u;
+            desc.ClassRev = 0x02000000u;
+            desc.BarBasePhys[0] = 0xFE00_0000UL;
+            desc.BarByteSize[0] = 0x10000UL;
+            desc.MsixTableCount = 4;
+            desc.MsixTableBir = 0;
+            desc.MsixTableOffset = 0x2000u;
+            uint devId = IommuDomainStore.RegisterDiscoveredDevice(in desc);
+            Assert(devId != 0u, "RegisterDiscoveredDevice failed");
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed for detached IOMMU test");
+            Assert(IommuDomainStore.GrantDeviceToTask(task, devId, out ulong devCap) == KernelStatus.Ok, "GrantDeviceToTask failed");
+            Assert(VmoStore.Create(task, 2UL * PageTables.Page4K, 0UL, out ulong vmo1) == KernelStatus.Ok, "Create vmo1 failed");
+            Assert(VmoStore.Create(task, 2UL * PageTables.Page4K, 0UL, out ulong vmo2) == KernelStatus.Ok, "Create vmo2 failed");
+
+            Assert(IommuDomainStore.BindVmo(task, devCap, vmo1, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "First root-creating bind failed");
+            Assert(IommuDomainStore.BindVmo(task, devCap, vmo2, 0x1_0001_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "Second detached steady-state bind failed");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after detached bind");
+
+            Assert(IommuDomainStore.BindVmo(task, devCap, vmo2, 0x1_0001_0000UL, DmaRights.None) == KernelStatus.Ok, "Detached unbind of vmo2 failed");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after detached unbind");
+
+            Assert(IommuDomainStore.BindVmo(task, devCap, vmo2, 0x1_0001_0000UL, DmaRights.Read) == KernelStatus.Ok, "Rebind vmo2 failed");
+            KernelPlatform.FailNextIommuIotlbFlush = true;
+            KernelStatus timeoutSt = IommuDomainStore.BindVmo(task, devCap, vmo2, 0x1_0001_0000UL, DmaRights.None);
+            KernelPlatform.FailNextIommuIotlbFlush = false;
+            Assert(timeoutSt == KernelStatus.HardwareError, $"Expected HardwareError on detached unbind timeout, got {timeoutSt}");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after detached unbind timeout quarantine");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after detached IOMMU task teardown");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

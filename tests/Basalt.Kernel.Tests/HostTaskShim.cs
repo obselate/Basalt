@@ -117,6 +117,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Count of synchronous TLB shootdowns currently executing outside locks against this task address space.</summary>
         internal uint InFlightShootdowns;
 
+        /// <summary>Count of lock-free Pico fast-path syscall reflections currently executing against this task's cached trap frame.</summary>
+        internal uint InFlightPicoReflect;
+
         /// <summary>Non-zero when handle slots require a full reset before task slot reuse.</summary>
         internal byte SlotsDirty;
 
@@ -395,6 +398,25 @@ namespace Basalt.Kernel.Tasks
             return task != null && (task->State == TaskState.Ready || task->State == TaskState.Running);
         }
 
+        /// <summary>Waits until all lock-free Pico fast-path syscall reflections targeting <paramref name="task"/> have drained after a <see cref="TaskControlBlock.Pml4MutationEpoch"/> update.</summary>
+        /// <param name="task">Target task control block whose page tables were just mutated.</param>
+        internal static void WaitInFlightPicoReflect(TaskControlBlock* task)
+        {
+            if (task == null || (task->Flags & TaskFlags.PicoProcess) == 0)
+            {
+                return;
+            }
+            if (KernelPlatform.AtomicFetchAddU32(&task->InFlightPicoReflect, 0u) == 0u)
+            {
+                return;
+            }
+            while (KernelPlatform.AtomicLoadAcquireU32(&task->InFlightPicoReflect) != 0u)
+            {
+                KernelPlatform.PollIpiWhileSpinningIrqsDisabled();
+                KernelPlatform.SpinPause();
+            }
+        }
+
         /// <summary>Allocates a simulated Ring-3 task with its own PML4 and trampoline frame under <see cref="TaskLock"/>.</summary>
         /// <param name="flags">Fault policy flags.</param>
         /// <returns>Pointer to the newly created task, or null when slots or physical memory are exhausted.</returns>
@@ -482,6 +504,7 @@ namespace Basalt.Kernel.Tasks
             task->VmoRefCount = 0;
             task->QuotaGroupId = 0;
             task->InFlightShootdowns = 0;
+            task->InFlightPicoReflect = 0;
             task->SlotsDirty = 0;
             task->TrampolineOnlyPt = 1;
             task->TaskMetaPad = 0;

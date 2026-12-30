@@ -86,20 +86,22 @@ namespace Basalt.Kernel.Tasks
                     return 0;
                 }
 
-                TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
-                byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
-                bool reflected = caller->State < TaskState.Frozen &&
+                KernelPlatform.AtomicFetchAddU32(&caller->InFlightPicoReflect, 1u);
+                TaskState curState = (TaskState)KernelPlatform.AtomicLoadAcquireU32((uint*)&caller->State);
+                ulong curEpoch = KernelPlatform.AtomicLoadAcquireU64(&caller->Pml4MutationEpoch);
+                bool reflected = curState < TaskState.Frozen &&
+                                 curEpoch == thread->CachedPicoEpoch &&
                                  PicoTrap.TryReflectSyscallFast(
                                      caller->Flags,
                                      caller->Pml4Physical,
-                                     caller->Pml4MutationEpoch,
+                                     curEpoch,
                                      thread->PicoTrapHandlerRip,
                                      thread->PicoTrapFrameVaddr,
                                      frame,
                                      thread->CachedPicoEpoch,
                                      thread->CachedPicoFramePhys,
                                      thread->CachedPicoStackPage);
-                IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
+                KernelPlatform.AtomicFetchAddU32(&caller->InFlightPicoReflect, 0xFFFF_FFFFu);
                 return reflected ? 1 : 0;
             }
 
@@ -377,7 +379,31 @@ namespace Basalt.Kernel.Tasks
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                         return 0;
                     }
-                    KernelStatus st = IommuDomainStore.UnbindSingleVmoIovaLocked(caller, frame->Arg0, frame->Arg1, frame->Arg2);
+                    bool needsFlush = IommuDomainStore.TryBeginUnbindLocked(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        allowLeafReclaim: false,
+                        out PendingIotlbOp pendingOp,
+                        out KernelStatus st);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    if (!needsFlush)
+                    {
+                        if (st == KernelStatus.Ok)
+                        {
+                            return 0;
+                        }
+                        frame->ReturnStatus = (long)st;
+                        frame->OutValue0 = 0;
+                        frame->OutValue1 = 0;
+                        return 1;
+                    }
+                    bool synced = IommuDomainStore.ExecutePendingIotlbOp(in pendingOp);
+                    prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    st = IommuDomainStore.CompleteUnbindLocked(in pendingOp, synced);
                     IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
@@ -620,6 +646,12 @@ namespace Basalt.Kernel.Tasks
                     break;
 
                 case 7:
+                    if (frame->Arg4 != 0UL || frame->Arg5 != 0UL)
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                        break;
+                    }
                     frame->ReturnStatus = (long)ThreadManager.SpawnUserThread(
                         caller,
                         frame->Arg0,

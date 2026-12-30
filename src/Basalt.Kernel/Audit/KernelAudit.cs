@@ -515,12 +515,18 @@ namespace Basalt.Kernel.Audit
                         }
                         else
                         {
+                            uint backingLimit = vmo->Initializing != 0 ? vmo->AllocatedBackingPages : vmo->PageCount;
                             if (vmo->RadixDepth == 1)
                             {
                                 for (uint l = 0; l < vmo->TopRadixSlots; l++)
                                 {
+                                    ulong l0Phys = vmo->FrameListPages[l];
+                                    if (vmo->Initializing != 0 && l0Phys == 0UL)
+                                    {
+                                        continue;
+                                    }
                                     walkedVmoMeta++;
-                                    MarkUniqueOwnedFrame(vmo->FrameListPages[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                    MarkUniqueOwnedFrame(l0Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                                 }
                             }
                             else if (vmo->RadixDepth == 2)
@@ -529,23 +535,32 @@ namespace Basalt.Kernel.Audit
                                 for (uint d = 0; d < vmo->TopRadixSlots; d++)
                                 {
                                     ulong l1Phys = vmo->FrameListPages[d];
+                                    uint batch = remainingL0 > 512u ? 512u : remainingL0;
+                                    remainingL0 -= batch;
+                                    if (vmo->Initializing != 0 && l1Phys == 0UL)
+                                    {
+                                        continue;
+                                    }
                                     walkedVmoMeta++;
                                     MarkUniqueOwnedFrame(l1Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                                     if (l1Phys != 0UL)
                                     {
                                         ulong* l1Virt = (ulong*)PhysicalAllocator.PhysToVirt(l1Phys);
-                                        uint batch = remainingL0 > 512u ? 512u : remainingL0;
                                         for (uint l = 0; l < batch; l++)
                                         {
+                                            ulong l0Phys = l1Virt[l];
+                                            if (vmo->Initializing != 0 && l0Phys == 0UL)
+                                            {
+                                                continue;
+                                            }
                                             walkedVmoMeta++;
-                                            MarkUniqueOwnedFrame(l1Virt[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                            MarkUniqueOwnedFrame(l0Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                                         }
-                                        remainingL0 -= batch;
                                     }
                                 }
                             }
-                            report.VmoFrames += vmo->PageCount;
-                            for (uint p = 0; p < vmo->PageCount; p++)
+                            report.VmoFrames += backingLimit;
+                            for (uint p = 0; p < backingLimit; p++)
                             {
                                 ulong frame = VmoStore.GetBackingFramePhys(vmo, p);
                                 MarkUniqueOwnedFrame(frame, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
@@ -553,7 +568,7 @@ namespace Basalt.Kernel.Audit
                         }
                     }
 
-                    if (TaskManager.GetTaskById(vmo->OwnerTaskId) == null)
+                    if (vmo->AbortedInit == 0 && TaskManager.GetTaskById(vmo->OwnerTaskId) == null)
                     {
                         report.HandleIntegrityViolations++;
                     }

@@ -189,7 +189,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 | (1UL << 15)
                 | (1UL << 20)
                 | (1UL << 22)
-                | (1UL << 23)
+                | (Arm64CpuFloor.HasPan ? 0UL : (1UL << 23))
                 | (1UL << 26)
                 | (1UL << 28)
                 | (1UL << 29);

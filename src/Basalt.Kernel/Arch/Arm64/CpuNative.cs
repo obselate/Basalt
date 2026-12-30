@@ -108,6 +108,12 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Mmfr0")]
         internal static extern ulong ReadIdAa64Mmfr0();
 
+        /// <summary>Reads the architectural memory model feature register ID_AA64MMFR1_EL1 to detect FEAT_PAN support.</summary>
+        /// <returns>Raw ID_AA64MMFR1_EL1 register value.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Mmfr1")]
+        internal static extern ulong ReadIdAa64Mmfr1();
+
         /// <summary>Reads the architectural processor feature register ID_AA64PFR0_EL1.</summary>
         /// <returns>Raw ID_AA64PFR0_EL1 register value.</returns>
         [SuppressGCTransition]

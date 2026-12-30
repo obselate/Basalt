@@ -65,8 +65,33 @@ namespace Basalt.Kernel.Io
         /// <summary>Exact count of currently active DMA bindings across all devices.</summary>
         private static uint _activeBindingCount;
 
+        /// <summary>Binding state indicating a committed, hardware-confirmed DMA mapping.</summary>
+        private const byte BindingStateBound = 0;
+
+        /// <summary>Binding state indicating a DMA mapping whose IOTLB invalidation is executing outside locks.</summary>
+        private const byte BindingStateBinding = 1;
+
+        /// <summary>Binding state indicating an unmapped DMA entry whose IOTLB invalidation is executing outside locks.</summary>
+        private const byte BindingStateUnbinding = 2;
+
+        /// <summary>Monotonic non-zero sequence counter identifying in-flight detached IOTLB bind and unbind operations.</summary>
+        private static uint _nextBindingOpSeq = 1u;
+
         /// <summary>PhysicalAllocator initialization epoch for which IOMMU tables were carved.</summary>
         private static ulong _allocatedEpoch;
+
+        /// <summary>Returns the next non-zero operation sequence number while holding TaskLock and VmoLock.</summary>
+        /// <returns>Non-zero monotonic sequence counter.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint NextBindingOpSeqLocked()
+        {
+            uint seq = _nextBindingOpSeq++;
+            if (seq == 0u)
+            {
+                seq = _nextBindingOpSeq++;
+            }
+            return seq;
+        }
 
         /// <summary>Ensures boot-proportional device and IRQ event tables are carved for the active <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
         private static void EnsureInitialized()
@@ -162,6 +187,8 @@ namespace Basalt.Kernel.Io
                 DmaBindingEntry* slot = GetBindingPtr(id);
                 _freeBindingHead = slot->NextFreeOrDevId;
                 slot->Active = 0u;
+                slot->State = BindingStateBound;
+                slot->OpSeq = 0u;
                 slot->LeftId = 0u;
                 slot->RightId = 0u;
                 slot->ParentId = 0u;
@@ -222,6 +249,8 @@ namespace Basalt.Kernel.Io
         {
             bool wasActive = b->Active != 0u;
             b->Active = 0u;
+            b->State = BindingStateBound;
+            b->OpSeq = 0u;
             b->DeviceId = 0u;
             b->VmoId = 0u;
             b->TaskId = 0u;
@@ -720,6 +749,7 @@ namespace Basalt.Kernel.Io
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                _nextBindingOpSeq = 1u;
 
                 for (uint id = 1u; id <= MaxDevices; id++)
                 {
@@ -1179,12 +1209,23 @@ namespace Basalt.Kernel.Io
             return dev != null && dev->Active != 0 ? dev->ObjectGeneration : 0u;
         }
 
-        /// <summary>Maps a VMO into a PCIe device's hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).</summary>
+        /// <summary>Executes a detached hardware IOMMU IOTLB invalidation strictly outside TaskLock and VmoLock.</summary>
+        /// <param name="op">Captured hardware invalidation parameters.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool ExecutePendingIotlbOp(in PendingIotlbOp op)
+        {
+            return op.FullDomainFlush != 0
+                ? KernelPlatform.IommuSyncIotlb(op.UnitIndex, op.DomainId)
+                : KernelPlatform.IommuSyncIotlbRange(op.UnitIndex, op.DomainId, op.Iova, op.PageCount, wasPresent: op.IsBind == 0);
+        }
+
+        /// <summary>Maps or unmaps a VMO in a device's IOMMU domain, executing steady-state IOTLB flushes outside TaskLock and VmoLock (Call 12).</summary>
         /// <param name="caller">Task invoking IommuBindVmo.</param>
         /// <param name="deviceCapHandle">Exclusive DeviceCap handle with Map rights.</param>
         /// <param name="vmoHandle">VMO capability handle with Map and matching Read/Write rights.</param>
         /// <param name="iova">4 KB-aligned non-zero target I/O virtual address.</param>
-        /// <param name="rights">Requested hardware DMA Read/Write permissions.</param>
+        /// <param name="rights">Requested hardware DMA Read/Write permissions, or <see cref="DmaRights.None"/> to unbind.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, <see cref="KernelStatus.IommuRequired"/> when no IOMMU is active, or another error code.</returns>
         internal static KernelStatus BindVmo(
             TaskControlBlock* caller,
@@ -1206,82 +1247,166 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.InvalidArgument;
             }
 
+            PendingIotlbOp pendingOp = default;
+            KernelStatus status;
+            bool needsFlush;
+
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = rights == DmaRights.None
-                    ? UnbindSingleVmoIovaLocked(caller, deviceCapHandle, vmoHandle, iova)
-                    : BindVmoLocked(caller, deviceCapHandle, vmoHandle, iova, rights);
+                needsFlush = rights == DmaRights.None
+                    ? TryBeginUnbindLocked(caller, deviceCapHandle, vmoHandle, iova, allowLeafReclaim: true, out pendingOp, out status)
+                    : TryBeginBindLocked(caller, deviceCapHandle, vmoHandle, iova, rights, out pendingOp, out status);
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
+            }
+
+            if (!needsFlush)
+            {
                 return status;
             }
+
+            bool synced = ExecutePendingIotlbOp(in pendingOp);
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                status = pendingOp.IsBind != 0
+                    ? CompleteBindLocked(in pendingOp, synced)
+                    : CompleteUnbindLocked(in pendingOp, synced);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            return status;
         }
 
-        /// <summary>Selectively unbinds one active VMO-to-IOVA DMA mapping and confirms synchronous IOTLB completion while preserving all other bindings.</summary>
+        /// <summary>Phase 1 of selective DMA unbind under TaskLock and VmoLock: unmaps SLPT entries and transitions the binding to Unbinding for an out-of-lock IOTLB flush.</summary>
         /// <param name="caller">Calling task.</param>
         /// <param name="deviceCapHandle">Active DeviceCap handle with Map rights.</param>
         /// <param name="vmoHandle">VMO capability handle previously bound at <paramref name="iova"/>.</param>
         /// <param name="iova">4 KB-aligned IOVA base address of the binding to remove.</param>
-        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> on timeout, or another negative error code.</returns>
+        /// <param name="allowLeafReclaim">True on slow path to run synchronous SLPT leaf reclaim when frame count exceeds 64, or false on fast path to signal slow fallback.</param>
+        /// <param name="pendingOp">Receives out-of-lock IOTLB flush parameters when returning true.</param>
+        /// <param name="immediateStatus">Receives final status when returning false (or <see cref="KernelStatus.Ok"/> when <paramref name="allowLeafReclaim"/> is false and slow fallback is required).</param>
+        /// <returns>True when the caller must release locks, run <see cref="ExecutePendingIotlbOp"/>, and call <see cref="CompleteUnbindLocked"/>.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static KernelStatus UnbindSingleVmoIovaLocked(
+        internal static bool TryBeginUnbindLocked(
             TaskControlBlock* caller,
             ulong deviceCapHandle,
             ulong vmoHandle,
-            ulong iova)
+            ulong iova,
+            bool allowLeafReclaim,
+            out PendingIotlbOp pendingOp,
+            out KernelStatus immediateStatus)
         {
+            pendingOp = default;
             KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
             if (devSt != KernelStatus.Ok)
             {
-                return devSt;
+                immediateStatus = devSt;
+                return false;
             }
             if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
             {
-                return KernelStatus.InvalidHandle;
+                immediateStatus = KernelStatus.InvalidHandle;
+                return false;
             }
             if ((vmoSlot->Rights & RightsMask.Map) == 0)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
 
             uint vmoId = vmoSlot->ObjectId;
             if (!VmoStore.IsVmoActive(vmoId))
             {
-                return KernelStatus.InvalidHandle;
+                immediateStatus = KernelStatus.InvalidHandle;
+                return false;
             }
 
             uint matchId = FindBindingByIovaLocked(dev, iova, out DmaBindingEntry* match);
             if (matchId == 0u || match == null || match->VmoId != vmoId)
             {
-                return KernelStatus.InvalidArgument;
+                immediateStatus = KernelStatus.InvalidArgument;
+                return false;
+            }
+            if (match->State != BindingStateBound)
+            {
+                immediateStatus = KernelStatus.Busy;
+                return false;
             }
             if (vmoSlot->IsDerivedGrant != 0 && match->IsDerivedGrant == 0)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
 
             uint unbindPages = match->PageCount;
             if (dev->SlptRootPhys != 0 && dev->SlptFrameCount > 64u)
             {
-                return FinishUnbindWithLeafReclaimLocked(dev, matchId, match, vmoId, iova, unbindPages);
+                immediateStatus = allowLeafReclaim
+                    ? FinishUnbindWithLeafReclaimLocked(dev, matchId, match, vmoId, iova, unbindPages)
+                    : KernelStatus.Ok;
+                return false;
             }
+
             bool touched2M = false;
             if (dev->SlptRootPhys != 0)
             {
                 UnmapSlptRange(dev->SlptRootPhys, iova, unbindPages, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out touched2M);
             }
-            UnlinkAndFreeBindingLocked(dev, matchId, match);
-            VmoStore.OnDmaUnboundLocked(vmoId);
+            uint seq = NextBindingOpSeqLocked();
+            match->State = BindingStateUnbinding;
+            match->OpSeq = seq;
 
-            bool synced = touched2M
-                ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
-                : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
-            if (!synced)
+            pendingOp.UnitIndex = dev->UnitIndex;
+            pendingOp.FullDomainFlush = touched2M ? (byte)1 : (byte)0;
+            pendingOp.IsBind = 0;
+            pendingOp.DomainId = dev->DomainId;
+            pendingOp.Iova = iova;
+            pendingOp.PageCount = unbindPages;
+            pendingOp.DeviceId = devSlot->ObjectId;
+            pendingOp.DeviceGen = dev->ObjectGeneration;
+            pendingOp.BindingId = matchId;
+            pendingOp.OpSeq = seq;
+            pendingOp.VmoId = vmoId;
+            immediateStatus = KernelStatus.Ok;
+            return true;
+        }
+
+        /// <summary>Phase 3 of selective DMA unbind under TaskLock and VmoLock: retires the binding after out-of-lock IOTLB flush completion or quarantines on failure.</summary>
+        /// <param name="op">Pending operation descriptor returned by <see cref="TryBeginUnbindLocked"/>.</param>
+        /// <param name="synced">True when <see cref="ExecutePendingIotlbOp"/> succeeded.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> or <see cref="KernelStatus.HardwareError"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static KernelStatus CompleteUnbindLocked(in PendingIotlbOp op, bool synced)
+        {
+            DeviceDescriptor* dev = GetDevicePtr(op.DeviceId);
+            DmaBindingEntry* b = GetBindingPtr(op.BindingId);
+            if (b != null &&
+                b->Active != 0 &&
+                b->State == BindingStateUnbinding &&
+                b->OpSeq == op.OpSeq &&
+                b->DeviceId == op.DeviceId &&
+                dev != null &&
+                dev->Active != 0)
             {
-                QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
+                UnlinkAndFreeBindingLocked(dev, op.BindingId, b);
+                VmoStore.OnDmaUnboundLocked(op.VmoId);
+                if (!synced)
+                {
+                    QuarantineDeviceOnUnbindSyncFailureLocked(dev, op.VmoId);
+                    return KernelStatus.HardwareError;
+                }
+                return KernelStatus.Ok;
+            }
+            if (!synced && dev != null && dev->Active != 0 && dev->ObjectGeneration == op.DeviceGen)
+            {
+                QuarantineDeviceOnUnbindSyncFailureLocked(dev, op.VmoId);
                 return KernelStatus.HardwareError;
             }
             return KernelStatus.Ok;
@@ -1358,60 +1483,74 @@ namespace Basalt.Kernel.Io
             dev->PermanentlyQuarantined = 1u;
         }
 
-        /// <summary>Maps a VMO into a device's IOMMU SLPT while holding TaskLock and VmoLock.</summary>
+        /// <summary>Phase 1 of DMA bind under TaskLock and VmoLock: maps SLPT entries and detaches steady-state IOTLB invalidations while keeping first-time domain root programming synchronous.</summary>
         /// <param name="caller">Calling task.</param>
         /// <param name="deviceCapHandle">Device capability handle.</param>
         /// <param name="vmoHandle">VMO capability handle.</param>
         /// <param name="iova">Validated 4 KB-aligned IOVA.</param>
         /// <param name="rights">Validated DMA rights.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> or an error code.</returns>
-        private static KernelStatus BindVmoLocked(
+        /// <param name="pendingOp">Receives out-of-lock IOTLB flush parameters when returning true.</param>
+        /// <param name="immediateStatus">Receives final status when returning false.</param>
+        /// <returns>True when the caller must release locks, run <see cref="ExecutePendingIotlbOp"/>, and call <see cref="CompleteBindLocked"/>.</returns>
+        private static bool TryBeginBindLocked(
             TaskControlBlock* caller,
             ulong deviceCapHandle,
             ulong vmoHandle,
             ulong iova,
-            DmaRights rights)
+            DmaRights rights,
+            out PendingIotlbOp pendingOp,
+            out KernelStatus immediateStatus)
         {
+            pendingOp = default;
             KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
             if (devSt != KernelStatus.Ok)
             {
-                return devSt;
+                immediateStatus = devSt;
+                return false;
             }
 
             if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
             {
-                return KernelStatus.InvalidHandle;
+                immediateStatus = KernelStatus.InvalidHandle;
+                return false;
             }
             if ((vmoSlot->Rights & RightsMask.Map) == 0)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
             if ((rights & DmaRights.Read) != 0 && (vmoSlot->Rights & RightsMask.Read) == 0)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
             if ((rights & DmaRights.Write) != 0 && (vmoSlot->Rights & RightsMask.Write) == 0)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
 
             uint vmoId = vmoSlot->ObjectId;
             if (!VmoStore.IsVmoActive(vmoId))
             {
-                return KernelStatus.InvalidHandle;
+                immediateStatus = KernelStatus.InvalidHandle;
+                return false;
             }
             VmoObject* vmo = VmoStore.GetVmoPtr(vmoId);
             if (vmo->MmioPhysBase != 0UL)
             {
-                return KernelStatus.AccessDenied;
+                immediateStatus = KernelStatus.AccessDenied;
+                return false;
             }
             if (vmo->Revoked != 0 && vmoSlot->IsDerivedGrant != 0)
             {
-                return KernelStatus.Revoked;
+                immediateStatus = KernelStatus.Revoked;
+                return false;
             }
             if (vmo->ByteSize == 0 || vmo->ByteSize > MaxIovaAddress - iova)
             {
-                return KernelStatus.InvalidArgument;
+                immediateStatus = KernelStatus.InvalidArgument;
+                return false;
             }
 
             ulong reqEnd = iova + vmo->ByteSize;
@@ -1422,20 +1561,24 @@ namespace Basalt.Kernel.Io
             if ((iova < X86MsiWindowEnd && reqEnd > X86MsiWindowStart) ||
                 (iova < AmdHtMsiWindowEnd && reqEnd > AmdHtMsiWindowStart))
             {
-                return KernelStatus.InvalidArgument;
+                immediateStatus = KernelStatus.InvalidArgument;
+                return false;
             }
             if (dev->HasRmrr != 0 && AcpiIommu.DoesIovaOverlapRmrr(dev->Segment, dev->Bdf, iova, reqEnd))
             {
-                return KernelStatus.Busy;
+                immediateStatus = KernelStatus.Busy;
+                return false;
             }
             if (HasIovaOverlapLocked(dev, iova, reqEnd))
             {
-                return KernelStatus.Busy;
+                immediateStatus = KernelStatus.Busy;
+                return false;
             }
             uint freeBindId = AllocBindingSlotLocked(out DmaBindingEntry* binding);
             if (freeBindId == 0u || binding == null)
             {
-                return KernelStatus.OutOfMemory;
+                immediateStatus = KernelStatus.OutOfMemory;
+                return false;
             }
 
             if (dev->SlptRootPhys != 0 && dev->BoundVmoCount == 0 && dev->SlptQuotaGroupId != caller->QuotaGroupId)
@@ -1448,13 +1591,15 @@ namespace Basalt.Kernel.Io
                     if (!TaskQuotaStore.AddReferenceLocked(newQg))
                     {
                         FreeBindingSlotLocked(freeBindId, binding);
-                        return KernelStatus.OutOfMemory;
+                        immediateStatus = KernelStatus.OutOfMemory;
+                        return false;
                     }
                     if (!TaskQuotaStore.TryChargeFramesLocked(newQg, warmFrames))
                     {
                         TaskQuotaStore.ReleaseReferenceLocked(newQg);
                         FreeBindingSlotLocked(freeBindId, binding);
-                        return KernelStatus.OutOfMemory;
+                        immediateStatus = KernelStatus.OutOfMemory;
+                        return false;
                     }
                 }
                 if (oldQg != 0u)
@@ -1472,14 +1617,16 @@ namespace Basalt.Kernel.Io
                 if (!TaskQuotaStore.AddReferenceLocked(slptQg))
                 {
                     FreeBindingSlotLocked(freeBindId, binding);
-                    return KernelStatus.OutOfMemory;
+                    immediateStatus = KernelStatus.OutOfMemory;
+                    return false;
                 }
                 ulong rootPhys = AllocSlptFrame(slptQg);
                 if (rootPhys == 0)
                 {
                     TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     FreeBindingSlotLocked(freeBindId, binding);
-                    return KernelStatus.OutOfMemory;
+                    immediateStatus = KernelStatus.OutOfMemory;
+                    return false;
                 }
                 dev->SlptRootPhys = rootPhys;
                 dev->SlptFrameCount = 0u;
@@ -1492,7 +1639,8 @@ namespace Basalt.Kernel.Io
                     dev->SlptQuotaGroupId = 0u;
                     TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     FreeBindingSlotLocked(freeBindId, binding);
-                    return KernelStatus.OutOfMemory;
+                    immediateStatus = KernelStatus.OutOfMemory;
+                    return false;
                 }
                 createdRoot = true;
             }
@@ -1528,7 +1676,8 @@ namespace Basalt.Kernel.Io
                         TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
                     FreeBindingSlotLocked(freeBindId, binding);
-                    return KernelStatus.OutOfMemory;
+                    immediateStatus = KernelStatus.OutOfMemory;
+                    return false;
                 }
                 p++;
             }
@@ -1541,35 +1690,103 @@ namespace Basalt.Kernel.Io
             binding->Rights = rights;
             binding->IsDerivedGrant = vmoSlot->IsDerivedGrant;
             binding->IovaBase = iova;
+            if (createdRoot)
+            {
+                binding->State = BindingStateBound;
+                binding->OpSeq = 0u;
+                LinkBindingLocked(dev, freeBindId, binding);
+                VmoStore.OnDmaBoundLocked(vmoId);
+
+                bool syncOk = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true);
+                if (!syncOk)
+                {
+                    VmoStore.MarkUnconfirmedDmaLocked(vmoId);
+                    SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                    SyncDeviceMsixStateLocked(dev, enable: false);
+                    UnmapSlptRange(dev->SlptRootPhys, iova, vmo->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
+                    UnlinkAndFreeBindingLocked(dev, freeBindId, binding);
+                    VmoStore.OnDmaUnboundLocked(vmoId);
+                    if (dev->SlptRootPhys != 0)
+                    {
+                        uint slptQg = dev->SlptQuotaGroupId;
+                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
+                        dev->SlptRootPhys = 0;
+                        dev->SlptFrameCount = 0u;
+                        dev->SlptQuotaGroupId = 0u;
+                        TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    }
+                    dev->Quarantined = 1u;
+                    dev->PermanentlyQuarantined = 1u;
+                    immediateStatus = KernelStatus.HardwareError;
+                    return false;
+                }
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: true, disableIntx: true);
+                immediateStatus = KernelStatus.Ok;
+                return false;
+            }
+
+            uint seq = NextBindingOpSeqLocked();
+            binding->State = BindingStateBinding;
+            binding->OpSeq = seq;
             LinkBindingLocked(dev, freeBindId, binding);
             VmoStore.OnDmaBoundLocked(vmoId);
 
-            bool syncOk = createdRoot
-                ? KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true)
-                : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, vmo->PageCount, wasPresent: false);
-            if (!syncOk)
+            pendingOp.UnitIndex = dev->UnitIndex;
+            pendingOp.FullDomainFlush = 0;
+            pendingOp.IsBind = 1;
+            pendingOp.DomainId = dev->DomainId;
+            pendingOp.Iova = iova;
+            pendingOp.PageCount = vmo->PageCount;
+            pendingOp.DeviceId = devSlot->ObjectId;
+            pendingOp.DeviceGen = dev->ObjectGeneration;
+            pendingOp.BindingId = freeBindId;
+            pendingOp.OpSeq = seq;
+            pendingOp.VmoId = vmoId;
+            immediateStatus = KernelStatus.Ok;
+            return true;
+        }
+
+        /// <summary>Phase 3 of steady-state DMA bind under TaskLock and VmoLock: commits the binding or rolls back and quarantines on IOTLB failure.</summary>
+        /// <param name="op">Pending operation descriptor returned by <see cref="TryBeginBindLocked"/>.</param>
+        /// <param name="synced">True when <see cref="ExecutePendingIotlbOp"/> succeeded.</param>
+        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.Revoked"/>, or <see cref="KernelStatus.HardwareError"/>.</returns>
+        private static KernelStatus CompleteBindLocked(in PendingIotlbOp op, bool synced)
+        {
+            DeviceDescriptor* dev = GetDevicePtr(op.DeviceId);
+            DmaBindingEntry* b = GetBindingPtr(op.BindingId);
+            bool matches = b != null &&
+                           b->Active != 0 &&
+                           b->State == BindingStateBinding &&
+                           b->OpSeq == op.OpSeq &&
+                           b->DeviceId == op.DeviceId &&
+                           dev != null &&
+                           dev->Active != 0;
+            if (!synced)
             {
-                VmoStore.MarkUnconfirmedDmaLocked(vmoId);
-                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                SyncDeviceMsixStateLocked(dev, enable: false);
-                UnmapSlptRange(dev->SlptRootPhys, iova, vmo->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
-                UnlinkAndFreeBindingLocked(dev, freeBindId, binding);
-                VmoStore.OnDmaUnboundLocked(vmoId);
-                if (createdRoot && dev->SlptRootPhys != 0)
+                if (matches)
                 {
-                    uint slptQg = dev->SlptQuotaGroupId;
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
-                    dev->SlptRootPhys = 0;
-                    dev->SlptFrameCount = 0u;
-                    dev->SlptQuotaGroupId = 0u;
-                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    if (dev->SlptRootPhys != 0)
+                    {
+                        UnmapSlptRange(dev->SlptRootPhys, op.Iova, op.PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
+                    }
+                    UnlinkAndFreeBindingLocked(dev, op.BindingId, b);
+                    VmoStore.OnDmaUnboundLocked(op.VmoId);
+                    QuarantineDeviceOnUnbindSyncFailureLocked(dev, op.VmoId);
                 }
-                dev->Quarantined = 1u;
-                dev->PermanentlyQuarantined = 1u;
+                else if (dev != null && dev->Active != 0 && dev->ObjectGeneration == op.DeviceGen)
+                {
+                    QuarantineDeviceOnUnbindSyncFailureLocked(dev, op.VmoId);
+                }
                 return KernelStatus.HardwareError;
             }
-            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: true, disableIntx: true);
-            return KernelStatus.Ok;
+            if (matches)
+            {
+                b->State = BindingStateBound;
+                b->OpSeq = 0u;
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: true, disableIntx: true);
+                return KernelStatus.Ok;
+            }
+            return KernelStatus.Revoked;
         }
 
         /// <summary>Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into <paramref name="caller"/> as uncacheable RW+NX (Call 13).</summary>
@@ -1896,6 +2113,10 @@ namespace Basalt.Kernel.Io
                     uint nextId = b->NextFreeOrDevId;
                     if (b->Active != 0 && b->VmoId == vmoId && (!derivedOnly || b->IsDerivedGrant != 0))
                     {
+                        if (b->State != BindingStateBound)
+                        {
+                            allowDeferredFlush = false;
+                        }
                         if (dev->SlptRootPhys != 0)
                         {
                             UnmapSlptRange(dev->SlptRootPhys, b->IovaBase, b->PageCount, &dev->SlptFrameCount, dev->SlptQuotaGroupId, out _);
@@ -2549,13 +2770,26 @@ namespace Basalt.Kernel.Io
                         break;
                     }
                     VmoObject* vmo = VmoStore.GetVmoPtr(b->VmoId);
-                    for (uint p = 0; p < b->PageCount; p++)
+                    if (b->State == BindingStateUnbinding)
                     {
-                        ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, p);
-                        if (!TryLookupSlptLeaf(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K), out ulong leaf) ||
-                            (leaf & PageTables.AddrMask) != expectedPhys)
+                        for (uint p = 0; p < b->PageCount; p++)
                         {
-                            violations++;
+                            if (TryLookupSlptLeaf(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K), out _))
+                            {
+                                violations++;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (uint p = 0; p < b->PageCount; p++)
+                        {
+                            ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, p);
+                            if (!TryLookupSlptLeaf(dev->SlptRootPhys, b->IovaBase + ((ulong)p * PageTables.Page4K), out ulong leaf) ||
+                                (leaf & PageTables.AddrMask) != expectedPhys)
+                            {
+                                violations++;
+                            }
                         }
                     }
                     devCount++;

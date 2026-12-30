@@ -1100,9 +1100,9 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Mode {runMode}: expected hardware-calibrated non-zero TSC Hz and cal_src != 0");
             }
             TelemetryEvent smp = TelemetryParser.RequirePass(events, "smp", "smp_online");
-            if (smp.GetUInt64("online") != 4 || smp.GetUInt64("discovered") != 4 || smp.GetUInt64("madt_total") != 4 || smp.GetUInt64("truncated") != 0 || smp.GetUInt64("cpu_frames") != 82)
+            if (smp.GetUInt64("online") != 4 || smp.GetUInt64("discovered") != 4 || smp.GetUInt64("madt_total") != 4 || smp.GetUInt64("truncated") != 0 || smp.GetUInt64("cpu_frames") != 122)
             {
-                throw new InvalidOperationException($"Mode {runMode}: expected 4/4 online SMP CPUs and 82 cpu_frames, got online={smp.GetUInt64("online")} cpu_frames={smp.GetUInt64("cpu_frames")}");
+                throw new InvalidOperationException($"Mode {runMode}: expected 4/4 online SMP CPUs and 122 cpu_frames, got online={smp.GetUInt64("online")} cpu_frames={smp.GetUInt64("cpu_frames")}");
             }
         }
 

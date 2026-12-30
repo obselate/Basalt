@@ -24,6 +24,7 @@
 .globl AsmReadTpidrRoEl0
 .globl AsmWriteTpidrRoEl0
 .globl AsmReadIdAa64Mmfr0
+.globl AsmReadIdAa64Mmfr1
 .globl AsmReadIdAa64Pfr0
 .globl AsmReadIdAa64Isar0
 .globl AsmTryRndr64
@@ -629,6 +630,10 @@ AtEl1DropDone:
     ic iallu
     dsb ish
     isb
+    tbnz x3, #23, 1f
+    .inst 0xD500419F
+    isb
+1:
     ret
 
 AsmLoadVbarEl1:
@@ -665,6 +670,10 @@ AsmWriteTpidrRoEl0:
 
 AsmReadIdAa64Mmfr0:
     mrs x0, id_aa64mmfr0_el1
+    ret
+
+AsmReadIdAa64Mmfr1:
+    mrs x0, id_aa64mmfr1_el1
     ret
 
 AsmReadIdAa64Pfr0:
@@ -811,6 +820,10 @@ ApAtEl1:
     ic iallu
     dsb ish
     isb
+    tbnz x3, #23, 1f
+    .inst 0xD500419F
+    isb
+1:
 
     mov sp, x21
     mov x0, x22

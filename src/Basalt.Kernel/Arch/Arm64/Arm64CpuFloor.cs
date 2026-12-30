@@ -36,6 +36,9 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when ID_AA64MMFR0_EL1[7:4] reports 16-bit ASID support (0b0010), false for 8-bit ASIDs.</summary>
         internal static bool Has16BitAsid;
 
+        /// <summary>True when ID_AA64MMFR1_EL1[23:20] reports ARMv8.1+ Privileged Access Never (FEAT_PAN) support.</summary>
+        internal static bool HasPan;
+
         /// <summary>Verifies ARMv8.0-A 4 KB granule support and probes physical address width and GIC system registers.</summary>
         /// <returns>True when the processor satisfies the ARMv8.0-A 64-bit baseline floor.</returns>
         internal static bool VerifyArm64Floor()
@@ -46,6 +49,9 @@ namespace Basalt.Kernel.Arch.Arm64
             ulong paRange = mmfr0 & 0xFUL;
             SupportedIpsCode = paRange > 5UL ? 5UL : paRange;
             Has16BitAsid = ((mmfr0 >> 4) & 0xFUL) == 2UL;
+
+            ulong mmfr1 = CpuNative.ReadIdAa64Mmfr1();
+            HasPan = ((mmfr1 >> 20) & 0xFUL) != 0UL;
 
             ulong pfr0 = CpuNative.ReadIdAa64Pfr0();
             HasGicSysRegs = ((pfr0 >> 24) & 0xFUL) != 0UL;
@@ -66,6 +72,7 @@ namespace Basalt.Kernel.Arch.Arm64
             Telemetry.FieldHex("pfr0", pfr0);
             Telemetry.FieldDec("ips", SupportedIpsCode);
             Telemetry.FieldDec("asid16", Has16BitAsid ? 1UL : 0UL);
+            Telemetry.FieldDec("pan", HasPan ? 1UL : 0UL);
             Telemetry.FieldDec("gic_sysreg", HasGicSysRegs ? 1UL : 0UL);
             Telemetry.End();
 

@@ -62,6 +62,7 @@ namespace Basalt.Kernel.Tasks
             KernelStatus status = KernelStatus.InvalidHandle;
             ObjectKind handleKind = HandleCodec.GetKind(handle);
             bool needBarrier = !((handleKind == ObjectKind.Vmo && flags == 1UL) ||
+                                 handleKind == ObjectKind.Channel ||
                                  handleKind == ObjectKind.Thread ||
                                  handleKind == ObjectKind.IrqEvent);
             bool retryWithBarrier = false;
@@ -84,6 +85,23 @@ namespace Basalt.Kernel.Tasks
                         {
                             uint slotIdx = HandleCodec.GetSlotIndex(handle);
                             status = VmoStore.CloseVmoHandleLocked(caller, slot, slotIdx, &deferred);
+                        }
+                        else
+                        {
+                            retryWithBarrier = true;
+                        }
+                    }
+                    else if (slot->Kind == ObjectKind.Channel)
+                    {
+                        ChannelEndpoint* ep = slot->ObjectId >= 1u && slot->ObjectId <= (uint)ChannelStore.MaxEndpoints
+                            ? ChannelStore.GetEndpointPtr(slot->ObjectId)
+                            : null;
+                        if (ep == null || ep->Active == 0u || ep->TransferCount == 0u)
+                        {
+                            uint slotIdx = HandleCodec.GetSlotIndex(handle);
+                            bool chSynced = TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                            needWake = true;
+                            status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                         }
                         else
                         {

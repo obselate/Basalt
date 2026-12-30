@@ -23,6 +23,7 @@ namespace Basalt.Kernel.Tests
             TestSixteenThreadRevokeTransferAndMagazineFuzzer(resetKernelWorld);
             TestCrossCpuDoubleFreeRejected(resetKernelWorld);
             TestSparse64TbCompactRegions(resetKernelWorld);
+            TestEmptyInboxChannelCloseSkipsSubtreeRevokeBarrier(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -485,6 +486,36 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.CompactBitToPhys(hiBit) == highPhys, "Sparse 64 TB reverse mapping failed");
             Assert(!PhysicalAllocator.TryPhysToCompactBit(0x1000_0000_0000UL, out _), "Unmapped sparse gap address must be rejected");
             resetKernelWorld();
+        }
+
+        /// <summary>Verifies closing an empty-inbox Channel endpoint bypasses the global SubtreeRevokeBarrier while closing a non-empty inbox still takes it.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestEmptyInboxChannelCloseSkipsSubtreeRevokeBarrier(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed");
+            Assert(VmoStore.Create(task, PhysicalAllocator.Page4K, 0UL, out ulong ringVmo) == KernelStatus.Ok, "Ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(task, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "ChannelCreate failed");
+
+            uint barriersBefore = ShardedLockTable.RevokeBarrierCount;
+            Assert(SyscallContractCore.DispatchCapRevoke(task, epA, 0UL, 1UL) == KernelStatus.Ok, "Empty-inbox epA close failed");
+            Assert(ShardedLockTable.RevokeBarrierCount == barriersBefore,
+                $"Empty-inbox channel close must not take SubtreeRevokeBarrier (before={barriersBefore}, after={ShardedLockTable.RevokeBarrierCount})");
+            Assert(SyscallContractCore.DispatchCapRevoke(task, epB, 0UL, 2UL) == KernelStatus.Ok, "Empty-inbox epB close failed");
+            Assert(ShardedLockTable.RevokeBarrierCount == barriersBefore,
+                $"Empty-inbox epB close must not take SubtreeRevokeBarrier (before={barriersBefore}, after={ShardedLockTable.RevokeBarrierCount})");
+
+            Assert(ChannelStore.CreateChannel(task, ringVmo, 16u, out ulong epC, out ulong epD) == KernelStatus.Ok, "Second ChannelCreate failed");
+            Assert(VmoStore.Create(task, PhysicalAllocator.Page4K, 0UL, out ulong payloadVmo) == KernelStatus.Ok, "Payload VMO create failed");
+            Assert(ChannelStore.TransferHandle(task, epC, payloadVmo, 3UL, out _) == KernelStatus.Ok, "TransferHandle into epD inbox failed");
+            uint barriersBeforeNonEmpty = ShardedLockTable.RevokeBarrierCount;
+            Assert(SyscallContractCore.DispatchCapRevoke(task, epD, 0UL, 4UL) == KernelStatus.Ok, "Non-empty-inbox epD close failed");
+            Assert(ShardedLockTable.RevokeBarrierCount == barriersBeforeNonEmpty + 1u,
+                $"Non-empty-inbox channel close must take SubtreeRevokeBarrier (before={barriersBeforeNonEmpty}, after={ShardedLockTable.RevokeBarrierCount})");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after empty-inbox channel close test");
         }
     }
 }

@@ -1327,10 +1327,38 @@ namespace Basalt.Kernel.Memory
             return 0UL;
         }
 
-        /// <summary>Allocates a pre-zeroed 4 KB physical frame from the local per-core magazine, refilling from the global bitmap or draining remote magazines on miss.</summary>
-        /// <returns>The 4 KB-aligned physical address, or 0 if out of memory.</returns>
-        internal static ulong AllocZeroFrame4K()
+        /// <summary>Zero-fills a single 4 KB physical frame using the Ring-0 zero-FP/SIMD platform helper.</summary>
+        /// <param name="phys">4 KB-aligned physical address to zero.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ZeroFrame4K(ulong phys)
         {
+            if (phys != 0UL)
+            {
+                KernelPlatform.ZeroPage4K(PhysToVirt(phys));
+            }
+        }
+
+        /// <summary>Zero-fills a contiguous 2 MB physical block (512 pages) using the Ring-0 zero-FP/SIMD platform helper.</summary>
+        /// <param name="phys">2 MB-aligned physical address to zero.</param>
+        internal static void ZeroFrame2M(ulong phys)
+        {
+            if (phys == 0UL)
+            {
+                return;
+            }
+            ulong baseVirt = PhysToVirt(phys);
+            for (uint p = 0u; p < 512u; p++)
+            {
+                KernelPlatform.ZeroPage4K(baseVirt + ((ulong)p * Page4K));
+            }
+        }
+
+        /// <summary>Allocates a 4 KB physical frame from the local per-core magazine or global bitmap without zeroing newly allocated bitmap frames.</summary>
+        /// <param name="alreadyZeroed">Receives true when popped from a pre-zeroed per-core magazine, or false when freshly claimed from the bitmap.</param>
+        /// <returns>The 4 KB-aligned physical address, or 0 if out of memory.</returns>
+        internal static ulong AllocRawFrame4K(out bool alreadyZeroed)
+        {
+            alreadyZeroed = false;
             FrameMagazine* mag = GetMagazineForCpu(KernelPlatform.GetCurrentCpuId());
             if (mag != null)
             {
@@ -1348,6 +1376,7 @@ namespace Basalt.Kernel.Memory
                     {
                         SetAllocatedBitAtomic(cachedBit);
                     }
+                    alreadyZeroed = true;
                     return cached;
                 }
                 IrqSpinLock.Release(&mag->Lock, mTok);
@@ -1375,9 +1404,17 @@ namespace Basalt.Kernel.Memory
                 WaitInFlightDeferredFrees();
             }
 
-            if (phys != 0UL)
+            return phys;
+        }
+
+        /// <summary>Allocates a pre-zeroed 4 KB physical frame from the local per-core magazine, refilling from the global bitmap or draining remote magazines on miss.</summary>
+        /// <returns>The 4 KB-aligned physical address, or 0 if out of memory.</returns>
+        internal static ulong AllocZeroFrame4K()
+        {
+            ulong phys = AllocRawFrame4K(out bool alreadyZeroed);
+            if (phys != 0UL && !alreadyZeroed)
             {
-                KernelPlatform.ZeroPage4K(PhysToVirt(phys));
+                ZeroFrame4K(phys);
             }
             return phys;
         }
@@ -1692,9 +1729,9 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Allocates and zero-fills a 2 MB-aligned contiguous physical block (512 frames), draining remote magazines on miss.</summary>
+        /// <summary>Allocates a 2 MB-aligned contiguous physical block (512 frames) without zeroing its contents, draining remote magazines on miss.</summary>
         /// <returns>The 2 MB-aligned physical address, or 0 if no contiguous 2 MB block is available.</returns>
-        internal static ulong AllocZeroFrame2M()
+        internal static ulong AllocRawFrame2M()
         {
             ulong phys = 0;
             for (int deferredRetry = 0; deferredRetry < 2; deferredRetry++)
@@ -1810,13 +1847,17 @@ namespace Basalt.Kernel.Memory
                 WaitInFlightDeferredFrees();
             }
 
-            if (phys != 0)
+            return phys;
+        }
+
+        /// <summary>Allocates and zero-fills a 2 MB-aligned contiguous physical block (512 frames), draining remote magazines on miss.</summary>
+        /// <returns>The 2 MB-aligned physical address, or 0 if no contiguous 2 MB block is available.</returns>
+        internal static ulong AllocZeroFrame2M()
+        {
+            ulong phys = AllocRawFrame2M();
+            if (phys != 0UL)
             {
-                ulong* virt = (ulong*)PhysToVirt(phys);
-                for (ulong i = 0; i < (Page2M / 8UL); i++)
-                {
-                    virt[i] = 0;
-                }
+                ZeroFrame2M(phys);
             }
             return phys;
         }

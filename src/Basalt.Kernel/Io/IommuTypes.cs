@@ -205,14 +205,14 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero if created through an attenuated derived VMO grant handle.</summary>
         internal byte IsDerivedGrant;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
+        /// <summary>Binding lifecycle state (0 = Bound, 1 = Binding in flight, 2 = Unbinding in flight).</summary>
+        internal byte State;
 
         /// <summary>Explicit alignment padding.</summary>
         internal ushort Pad1;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad2;
+        /// <summary>Monotonic non-zero operation sequence counter matching an in-flight out-of-lock IOTLB flush.</summary>
+        internal uint OpSeq;
 
         /// <summary>4 KB-aligned I/O virtual base address mapped in the device SLPT.</summary>
         internal ulong IovaBase;
@@ -234,6 +234,50 @@ namespace Basalt.Kernel.Io
 
         /// <summary>One-based previous binding ID in the per-device active list, or 0 at head.</summary>
         internal uint PrevOnDevId;
+    }
+
+    /// <summary>Captures parameters for an out-of-lock hardware IOMMU IOTLB invalidation detached from TaskLock and VmoLock.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PendingIotlbOp
+    {
+        /// <summary>Owning hardware IOMMU unit index.</summary>
+        internal byte UnitIndex;
+
+        /// <summary>Non-zero when a domain-selective IOTLB flush is required rather than a range flush.</summary>
+        internal byte FullDomainFlush;
+
+        /// <summary>Non-zero for a DMA bind flush, or 0 for a DMA unbind flush.</summary>
+        internal byte IsBind;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte Pad0;
+
+        /// <summary>Hardware IOMMU domain identifier.</summary>
+        internal ushort DomainId;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad1;
+
+        /// <summary>Starting 4 KB-aligned IOVA for range invalidation.</summary>
+        internal ulong Iova;
+
+        /// <summary>Number of contiguous 4 KB pages affected.</summary>
+        internal uint PageCount;
+
+        /// <summary>One-based device descriptor identifier.</summary>
+        internal uint DeviceId;
+
+        /// <summary>Captured device object generation counter.</summary>
+        internal uint DeviceGen;
+
+        /// <summary>One-based <see cref="DmaBindingEntry"/> identifier.</summary>
+        internal uint BindingId;
+
+        /// <summary>Monotonic operation sequence counter validating the binding across lock release.</summary>
+        internal uint OpSeq;
+
+        /// <summary>Zero-based VMO descriptor identifier.</summary>
+        internal uint VmoId;
     }
 
     /// <summary>Tracks one kernel-mediated PCIe MSI-X interrupt event bound to an IRTE and CPU IDT vector.</summary>

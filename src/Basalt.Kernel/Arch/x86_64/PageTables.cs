@@ -701,6 +701,32 @@ namespace Basalt.Kernel.Arch
             KernelPlatform.InvalidatePage(virt);
         }
 
+        /// <summary>Splits the enclosing 2 MB higher-half direct-map leaf if needed and unmaps a 4 KB kernel stack guard page.</summary>
+        /// <param name="physAddr">4 KB-aligned physical address of the guard frame to unmap.</param>
+        internal static void UnmapKernelGuardPage4K(ulong physAddr)
+        {
+            if (!IsActive || Pml4Physical == 0UL)
+            {
+                return;
+            }
+            ulong pagePhys = physAddr & AddrMask;
+            ulong virt = HigherHalfBase + pagePhys;
+            ulong normalFlags = PtePresent | PteWrite | PteNx;
+            Split2MAndSet4K(Pml4Physical, virt, pagePhys, normalFlags);
+
+            int pml4Idx = (int)((virt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((virt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((virt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((virt >> 12) & 0x1FFUL);
+
+            ulong* pml4 = TableVirt(Pml4Physical);
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            ulong* pt = TableVirt(pd[pdIdx] & AddrMask);
+            pt[ptIdx] = 0UL;
+            KernelPlatform.InvalidatePage(virt);
+        }
+
         /// <summary>Maps a 2 MB hardware MMIO window (such as PCIe ECAM) strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
         /// <param name="physAddr2M">2 MB-aligned physical base address of the MMIO window.</param>
         internal static void MapKernelMmio2M(ulong physAddr2M)

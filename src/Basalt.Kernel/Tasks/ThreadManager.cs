@@ -683,6 +683,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="stackRsp">Optional explicit Ring-3 stack pointer, or 0 to use the kernel-allocated guard-paged 16 KB stack VMO.</param>
         /// <param name="arg0">Initial RDI argument delivered to the spawned thread.</param>
         /// <param name="outThreadHandle">Receives the packed capability handle to the newly spawned thread.</param>
+        /// <param name="extraArg4">Reserved argument 4 (must be zero).</param>
+        /// <param name="extraArg5">Reserved argument 5 (must be zero).</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus SpawnUserThread(
             TaskControlBlock* caller,
@@ -690,8 +692,15 @@ namespace Basalt.Kernel.Tasks
             ulong entryRip,
             ulong stackRsp,
             ulong arg0,
-            out ulong outThreadHandle)
+            out ulong outThreadHandle,
+            ulong extraArg4 = 0UL,
+            ulong extraArg5 = 0UL)
         {
+            if (extraArg4 != 0UL || extraArg5 != 0UL)
+            {
+                outThreadHandle = 0;
+                return KernelStatus.InvalidArgument;
+            }
             return SpawnUserThread(caller, taskHandle, entryRip, stackRsp, arg0, out outThreadHandle, out _, out _);
         }
 
