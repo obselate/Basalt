@@ -34,6 +34,8 @@ namespace Basalt.Kernel.Tests
             TestBulkVmoOutOfLockZeroingAndConcurrentAudit(resetKernelWorld);
             TestLockFreePicoReflectDekkerAndConcurrentUnmap(resetKernelWorld);
             TestDetachedIommuBindUnbindAndTimeoutQuarantine(resetKernelWorld);
+            TestPerCpuTimedWaitersDecentralizedOffCpu0(resetKernelWorld);
+            TestCrossTaskSharedVmoFutexAndTimeouts(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
@@ -742,6 +744,104 @@ namespace Basalt.Kernel.Tests
 
             TaskManager.DestroyHostTask(task);
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after detached IOMMU task teardown");
+        }
+
+        /// <summary>Verifies timed WaitSetWait deadlines stay isolated per CPU, expire independently off CPU 0, and unlink cleanly on early signal.</summary>
+        /// <param name="resetKernelWorld">Callback resetting the kernel host arena.</param>
+        private static void TestPerCpuTimedWaitersDecentralizedOffCpu0(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "CreateHostTask failed");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0UL, out ulong ringVmo) == KernelStatus.Ok, "Create ringVmo failed");
+            Assert(ChannelStore.CreateChannel(task, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "Create channel failed");
+
+            ChannelStore.BeginWait(task, 2u, 2u, 0UL, epA, 1u, WaitMode.WaitAny, 500UL, 1000UL, out KernelStatus st2, out _, out bool block2);
+            Assert(st2 == KernelStatus.Ok && block2, "CPU 2 timed wait must block");
+            ChannelStore.BeginWait(task, 3u, 3u, 0UL, 0UL, 0u, WaitMode.WaitAny, 800UL, 1000UL, out KernelStatus st3, out _, out bool block3);
+            Assert(st3 == KernelStatus.Ok && block3, "CPU 3 pure timed wait must block");
+
+            Assert(!ChannelStore.HasTimedWaitersOnCpu(0u), "CPU 0 must have zero timed waiters");
+            Assert(ChannelStore.PeekEarliestTimedDeadlineOnCpu(0u) == TicklessPolicy.NoDeadline, "CPU 0 deadline must remain NoDeadline");
+            Assert(ChannelStore.PeekEarliestTimedDeadlineOnCpu(2u) == 1500UL, "CPU 2 deadline must equal 1500");
+            Assert(ChannelStore.PeekEarliestTimedDeadlineOnCpu(3u) == 1800UL, "CPU 3 deadline must equal 1800");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live per-CPU timed waiters");
+
+            Assert(ChannelStore.Signal(task, epB, 1100UL) == KernelStatus.Ok, "Early signal on epB failed");
+            Assert(!ChannelStore.HasTimedWaitersOnCpu(2u), "Early signal must unlink CPU 2 timed waiter");
+            Assert(ChannelStore.HasTimedWaitersOnCpu(3u), "CPU 3 timed waiter must remain active");
+
+            Assert(ChannelStore.WakeExpiredWaitersOnCpu(3u, 1799UL) == 1800UL, "CPU 3 must not expire early");
+            Assert(ChannelStore.WakeExpiredWaitersOnCpu(3u, 1800UL) == TicklessPolicy.NoDeadline, "CPU 3 must expire at deadline 1800");
+            Assert(!ChannelStore.HasTimedWaiters, "No timed waiters may remain");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after per-CPU timed waiter expiry");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after per-CPU timed waiter teardown");
+        }
+
+        /// <summary>Verifies physical-address Call 9 FutexWait/FutexWake across tasks with distinct VAs and read-only waiter mapping.</summary>
+        /// <param name="resetKernelWorld">Callback resetting the kernel host arena.</param>
+        private static void TestCrossTaskSharedVmoFutexAndTimeouts(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong freeBefore = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "CreateHostTask failed");
+
+            const ulong vaA = 0x0000_0040_0000_0000UL;
+            const ulong vaB = 0x0000_0050_0000_0000UL;
+            const ulong vaExec = 0x0000_0060_0000_0000UL;
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0UL, out ulong sharedVmo) == KernelStatus.Ok, "Create sharedVmo failed");
+            Assert(VmoStore.Map(taskA, 0UL, sharedVmo, vaA, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map sharedVmo RW in taskA failed");
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0UL, out ulong codeVmo) == KernelStatus.Ok, "Create codeVmo failed");
+            Assert(VmoStore.Map(taskA, 0UL, codeVmo, vaExec, 0UL, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Map codeVmo RX in taskA failed");
+            Assert(VmoStore.Grant(taskA, sharedVmo, RightsMask.Read | RightsMask.Map | RightsMask.Transfer, out ulong roHandle) == KernelStatus.Ok, "Grant RO sharedVmo failed");
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0UL, out ulong chRing) == KernelStatus.Ok, "Create chRing failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, chRing, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "Create cross-task channel failed");
+            Assert(ChannelStore.TransferHandle(taskA, epA, roHandle, 1UL, out _) == KernelStatus.Ok, "Transfer roHandle to channel failed");
+            Assert(ChannelStore.TransferHandle(taskB, epB, 0UL, 2UL, out ulong roHandleB) == KernelStatus.Ok, "Receive roHandle in taskB failed");
+            Assert(VmoStore.Map(taskB, 0UL, roHandleB, vaB, 0UL, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Map sharedVmo RO in taskB failed");
+
+            FutexStore.BeginWait(taskA, 2u, 0u, vaA + 2UL, 0UL, 0UL, TicklessPolicy.NoDeadline, 0UL, 0UL, out KernelStatus badAlign, out _);
+            Assert(badAlign == KernelStatus.InvalidArgument, "Misaligned futex must fail");
+            FutexStore.BeginWait(taskA, 2u, 0u, 0x0000_0070_0000_0000UL, 0UL, 0UL, TicklessPolicy.NoDeadline, 0UL, 0UL, out KernelStatus badMap, out _);
+            Assert(badMap == KernelStatus.InvalidArgument, "Unmapped futex must fail");
+            FutexStore.BeginWait(taskA, 2u, 0u, vaExec, 0UL, 0UL, TicklessPolicy.NoDeadline, 0UL, 0UL, out KernelStatus badExec, out _);
+            Assert(badExec == KernelStatus.InvalidArgument, "Executable page futex must fail");
+
+            Assert(PageTables.TryLookupUserPte(taskA->Pml4Physical, vaA, out ulong pteA), "Lookup vaA PTE failed");
+            uint* wordPtr = (uint*)PhysicalAllocator.PhysToVirt(pteA & PageTables.AddrMask);
+            KernelPlatform.AtomicStoreReleaseU32(wordPtr, 0x1234_5678u);
+
+            FutexStore.BeginWait(taskB, 2u, 2u, vaB, 0x0000_0001UL, 0UL, TicklessPolicy.NoDeadline, 0UL, 1000UL, out KernelStatus mismatchSt, out _);
+            Assert(mismatchSt == KernelStatus.Busy, "FutexWait mismatch must return Busy");
+
+            FutexStore.BeginWait(taskB, 2u, 2u, vaB, 0x1234_5678UL, 0UL, 0UL, 0UL, 1000UL, out KernelStatus zeroTimeoutSt, out _);
+            Assert(zeroTimeoutSt == KernelStatus.TimedOut, "Zero-timeout matching FutexWait must return TimedOut");
+
+            FutexStore.BeginWait(taskB, 2u, 2u, vaB, 0x1234_5678UL, 0UL, TicklessPolicy.NoDeadline, 0UL, 1000UL, out KernelStatus waitSt, out bool waitBlock);
+            Assert(waitSt == KernelStatus.Ok && waitBlock, "Matching cross-task RO FutexWait must block");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with active futex waiter");
+
+            KernelPlatform.AtomicStoreReleaseU32(wordPtr, 0x9999_0001u);
+            KernelStatus wakeSt = FutexStore.Wake(taskA, vaA, 1UL, 0UL, 0UL, 0UL, 1100UL, out ulong wokenCount, out uint handoffTid, out _);
+            Assert(wakeSt == KernelStatus.Ok && wokenCount == 1UL && handoffTid == 2u, "Cross-task FutexWake must wake blocked waiter");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after cross-task FutexWake");
+
+            FutexStore.BeginWait(taskB, 3u, 3u, vaB, 0x9999_0001UL, 0UL, 500UL, 0UL, 2000UL, out KernelStatus timedWaitSt, out bool timedBlock);
+            Assert(timedWaitSt == KernelStatus.Ok && timedBlock, "Timed FutexWait must block");
+            Assert(ChannelStore.PeekEarliestTimedDeadlineOnCpu(0u) == TicklessPolicy.NoDeadline, "Timed FutexWait on CPU 3 must not touch CPU 0");
+            Assert(ChannelStore.WakeExpiredWaitersOnCpu(3u, 2499UL) == 2500UL, "Timed FutexWait must not expire early");
+            Assert(ChannelStore.WakeExpiredWaitersOnCpu(3u, 2500UL) == TicklessPolicy.NoDeadline, "Timed FutexWait must expire on CPU 3");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after timed FutexWait expiry");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed after futex test teardown");
+            Assert(PhysicalAllocator.FreeFrameCount == freeBefore, "Futex test leaked physical frames");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

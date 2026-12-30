@@ -355,7 +355,7 @@ namespace Basalt.Kernel.Tasks
 
                 CpuNative.SaveAndDisableIrqs();
                 ArchHal.DrainPendingIommuFaults();
-                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersOnCpu(0u, ArchHal.ReadCycleCounter());
                 if (Scheduler.TryRunNextOnCurrentCore())
                 {
                     continue;

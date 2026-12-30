@@ -95,6 +95,8 @@ static pal_peb_t g_peb;
 static pal_teb_t g_main_teb;
 static uint8_t g_main_tls[8192];
 static volatile uint32_t g_sync_lock = 0;
+static volatile uint32_t g_pal_wait_seq = 0U;
+static volatile uint32_t g_pal_multi_waiters = 0U;
 static pal_event_obj_t g_events[PAL_MAX_EVENTS];
 static pal_thread_start_ctx_t g_threads[PAL_MAX_THREADS];
 static pal_teb_t g_worker_tebs[PAL_MAX_THREADS];
@@ -222,25 +224,35 @@ int basalt_pal_main(uint64_t ctrl_ep, uint64_t arg1, uint64_t stack_base, uint64
     return wmain(1, argv);
 }
 
+static void pal_notify_multi_waiters(void) {
+    SipMemoryFence();
+    if (__atomic_load_n(&g_pal_multi_waiters, __ATOMIC_ACQUIRE) != 0U) {
+        uint64_t ignored = 0ULL;
+        __atomic_fetch_add(&g_pal_wait_seq, 1U, __ATOMIC_RELEASE);
+        basalt_futex_wake((uint64_t)(uintptr_t)&g_pal_wait_seq, 0xFFFFFFFFU, &ignored);
+    }
+}
+
 void basalt_pal_thread_entry_c(pal_thread_start_ctx_t *ctx) {
     PalSetTeb(ctx->teb);
     while (__atomic_load_n(&ctx->suspended, __ATOMIC_ACQUIRE) != 0U) {
-        uint64_t o0 = 0ULL;
-        uint64_t o1 = 0ULL;
-        SipSyscall6(BASALT_SYS_THREAD_YIELD, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, &o0, &o1);
+        basalt_futex_wait((uint64_t)(uintptr_t)&ctx->suspended, 1U, BASALT_NO_DEADLINE);
     }
     uint32_t rc = ctx->start_routine != NULL ? ctx->start_routine(ctx->param) : 0U;
     ctx->exit_code = rc;
+    uint64_t ignored = 0ULL;
     __atomic_store_n(&ctx->exited, 1U, __ATOMIC_RELEASE);
+    basalt_futex_wake((uint64_t)(uintptr_t)&ctx->exited, 0xFFFFFFFFU, &ignored);
+    pal_notify_multi_waiters();
 }
 
 static void pal_wait_ticks(uint64_t ticks) {
-    uint64_t start = SipRdtsc();
-    while ((SipRdtsc() - start) < ticks) {
-        uint64_t o0 = 0ULL;
-        uint64_t o1 = 0ULL;
-        SipSyscall6(BASALT_SYS_THREAD_YIELD, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, &o0, &o1);
+    if (ticks == 0ULL) {
+        return;
     }
+    uint64_t o0 = 0ULL;
+    uint64_t o1 = 0ULL;
+    SipSyscall6(BASALT_SYS_WAIT_SET_WAIT, 0ULL, 0ULL, 0ULL, BASALT_WAIT_ANY, ticks, 0ULL, &o0, &o1);
 }
 
 uint32_t GetLastError(void) {
@@ -454,6 +466,10 @@ uint32_t ResumeThread(void *thread) {
     if (h >= PAL_HANDLE_THREAD_BASE && h < PAL_HANDLE_THREAD_BASE + PAL_MAX_THREADS) {
         uint32_t idx = (uint32_t)(h - PAL_HANDLE_THREAD_BASE);
         uint32_t prev = __atomic_exchange_n(&g_threads[idx].suspended, 0U, __ATOMIC_RELEASE);
+        if (prev != 0U) {
+            uint64_t ignored = 0ULL;
+            basalt_futex_wake((uint64_t)(uintptr_t)&g_threads[idx].suspended, 0xFFFFFFFFU, &ignored);
+        }
         return prev;
     }
     return 0U;
@@ -533,7 +549,13 @@ int SetEvent(void *handle) {
     uintptr_t h = (uintptr_t)handle;
     if (h >= PAL_HANDLE_EVENT_BASE && h < PAL_HANDLE_EVENT_BASE + PAL_MAX_EVENTS) {
         uint32_t idx = (uint32_t)(h - PAL_HANDLE_EVENT_BASE);
+        uint64_t ignored = 0ULL;
         __atomic_store_n(&g_events[idx].signaled, 1U, __ATOMIC_RELEASE);
+        basalt_futex_wake(
+            (uint64_t)(uintptr_t)&g_events[idx].signaled,
+            g_events[idx].manual_reset != 0U ? 0xFFFFFFFFU : 1U,
+            &ignored);
+        pal_notify_multi_waiters();
         return 1;
     }
     return 0;
@@ -568,6 +590,53 @@ static bool pal_try_consume_handle(void *handle) {
     return true;
 }
 
+static bool pal_handle_is_signaled(void *handle) {
+    uintptr_t h = (uintptr_t)handle;
+    if (h >= PAL_HANDLE_EVENT_BASE && h < PAL_HANDLE_EVENT_BASE + PAL_MAX_EVENTS) {
+        uint32_t idx = (uint32_t)(h - PAL_HANDLE_EVENT_BASE);
+        return __atomic_load_n(&g_events[idx].signaled, __ATOMIC_ACQUIRE) != 0U;
+    }
+    if (h >= PAL_HANDLE_THREAD_BASE && h < PAL_HANDLE_THREAD_BASE + PAL_MAX_THREADS) {
+        uint32_t idx = (uint32_t)(h - PAL_HANDLE_THREAD_BASE);
+        return __atomic_load_n(&g_threads[idx].exited, __ATOMIC_ACQUIRE) != 0U;
+    }
+    return true;
+}
+
+static bool pal_try_consume_all(uint32_t count, void *const *handles) {
+    basalt_pal_spin_lock(&g_sync_lock);
+    for (uint32_t i = 0; i < count; i++) {
+        if (!pal_handle_is_signaled(handles[i])) {
+            basalt_pal_spin_unlock(&g_sync_lock);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uintptr_t h = (uintptr_t)handles[i];
+        if (h >= PAL_HANDLE_EVENT_BASE && h < PAL_HANDLE_EVENT_BASE + PAL_MAX_EVENTS) {
+            uint32_t idx = (uint32_t)(h - PAL_HANDLE_EVENT_BASE);
+            if (g_events[idx].manual_reset == 0U) {
+                __atomic_store_n(&g_events[idx].signaled, 0U, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    basalt_pal_spin_unlock(&g_sync_lock);
+    return true;
+}
+
+static volatile uint32_t *pal_handle_wait_word(void *handle) {
+    uintptr_t h = (uintptr_t)handle;
+    if (h >= PAL_HANDLE_EVENT_BASE && h < PAL_HANDLE_EVENT_BASE + PAL_MAX_EVENTS) {
+        uint32_t idx = (uint32_t)(h - PAL_HANDLE_EVENT_BASE);
+        return &g_events[idx].signaled;
+    }
+    if (h >= PAL_HANDLE_THREAD_BASE && h < PAL_HANDLE_THREAD_BASE + PAL_MAX_THREADS) {
+        uint32_t idx = (uint32_t)(h - PAL_HANDLE_THREAD_BASE);
+        return &g_threads[idx].exited;
+    }
+    return NULL;
+}
+
 uint32_t WaitForMultipleObjectsEx(uint32_t count, void *const *handles, int wait_all, uint32_t timeout_ms, int alertable) {
     (void)alertable;
     if (count == 0U || handles == NULL) {
@@ -575,34 +644,61 @@ uint32_t WaitForMultipleObjectsEx(uint32_t count, void *const *handles, int wait
     }
     uint64_t start = SipRdtsc();
     uint64_t limit = timeout_ms == PAL_INFINITE ? BASALT_NO_DEADLINE : ((g_tsc_hz / 1000ULL) * (uint64_t)timeout_ms);
+    bool is_multi = count > 1U;
+    if (is_multi) {
+        __atomic_fetch_add(&g_pal_multi_waiters, 1U, __ATOMIC_SEQ_CST);
+    }
 
+    uint32_t result = PAL_WAIT_TIMEOUT;
     for (;;) {
+        uint32_t seq = is_multi ? __atomic_load_n(&g_pal_wait_seq, __ATOMIC_ACQUIRE) : 0U;
         if (wait_all != 0) {
-            bool all_ok = true;
+            if (pal_try_consume_all(count, handles)) {
+                result = PAL_WAIT_OBJECT_0;
+                break;
+            }
+        } else {
+            bool found = false;
             for (uint32_t i = 0; i < count; i++) {
-                if (!pal_try_consume_handle(handles[i])) {
-                    all_ok = false;
+                if (pal_try_consume_handle(handles[i])) {
+                    result = PAL_WAIT_OBJECT_0 + i;
+                    found = true;
                     break;
                 }
             }
-            if (all_ok) {
-                return PAL_WAIT_OBJECT_0;
-            }
-        } else {
-            for (uint32_t i = 0; i < count; i++) {
-                if (pal_try_consume_handle(handles[i])) {
-                    return PAL_WAIT_OBJECT_0 + i;
-                }
+            if (found) {
+                break;
             }
         }
         if (timeout_ms == 0U) {
-            return PAL_WAIT_TIMEOUT;
+            result = PAL_WAIT_TIMEOUT;
+            break;
         }
-        if (limit != BASALT_NO_DEADLINE && (SipRdtsc() - start) >= limit) {
-            return PAL_WAIT_TIMEOUT;
+        uint64_t rem = BASALT_NO_DEADLINE;
+        if (limit != BASALT_NO_DEADLINE) {
+            uint64_t elapsed = SipRdtsc() - start;
+            if (elapsed >= limit) {
+                result = PAL_WAIT_TIMEOUT;
+                break;
+            }
+            rem = limit - elapsed;
         }
-        SwitchToThread();
+        if (is_multi) {
+            basalt_futex_wait((uint64_t)(uintptr_t)&g_pal_wait_seq, seq, rem);
+        } else {
+            volatile uint32_t *word = pal_handle_wait_word(handles[0]);
+            if (word != NULL) {
+                basalt_futex_wait((uint64_t)(uintptr_t)word, 0U, rem);
+            } else {
+                pal_wait_ticks(rem);
+            }
+        }
     }
+
+    if (is_multi) {
+        __atomic_fetch_sub(&g_pal_multi_waiters, 1U, __ATOMIC_RELEASE);
+    }
+    return result;
 }
 PAL_IAT_ALIAS(WaitForMultipleObjectsEx);
 
@@ -621,10 +717,13 @@ int CloseHandle(void *handle) {
     uintptr_t h = (uintptr_t)handle;
     if (h >= PAL_HANDLE_EVENT_BASE && h < PAL_HANDLE_EVENT_BASE + PAL_MAX_EVENTS) {
         uint32_t idx = (uint32_t)(h - PAL_HANDLE_EVENT_BASE);
+        uint64_t ignored = 0ULL;
         basalt_pal_spin_lock(&g_sync_lock);
         g_events[idx].active = 0U;
         g_events[idx].signaled = 0U;
         basalt_pal_spin_unlock(&g_sync_lock);
+        basalt_futex_wake((uint64_t)(uintptr_t)&g_events[idx].signaled, 0xFFFFFFFFU, &ignored);
+        pal_notify_multi_waiters();
         return 1;
     }
     return 1;
@@ -667,8 +766,15 @@ void EnterCriticalSection(pal_critical_section_t *cs) {
         return;
     }
     volatile uint32_t *lock_word = (volatile uint32_t *)&cs->lock_count;
-    while (__atomic_exchange_n(lock_word, 1U, __ATOMIC_ACQUIRE) != 0U) {
-        SwitchToThread();
+    uint32_t expected = 0U;
+    if (!__atomic_compare_exchange_n(lock_word, &expected, 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (expected != 2U) {
+            expected = __atomic_exchange_n(lock_word, 2U, __ATOMIC_ACQUIRE);
+        }
+        while (expected != 0U) {
+            basalt_futex_wait((uint64_t)(uintptr_t)lock_word, 2U, BASALT_NO_DEADLINE);
+            expected = __atomic_exchange_n(lock_word, 2U, __ATOMIC_ACQUIRE);
+        }
     }
     cs->owning_thread = tid;
     cs->recursion_count = 1;
@@ -686,7 +792,11 @@ void LeaveCriticalSection(pal_critical_section_t *cs) {
     cs->recursion_count = 0;
     cs->owning_thread = NULL;
     volatile uint32_t *lock_word = (volatile uint32_t *)&cs->lock_count;
-    __atomic_store_n(lock_word, 0U, __ATOMIC_RELEASE);
+    if (__atomic_fetch_sub(lock_word, 1U, __ATOMIC_RELEASE) != 1U) {
+        uint64_t ignored = 0ULL;
+        __atomic_store_n(lock_word, 0U, __ATOMIC_RELEASE);
+        basalt_futex_wake((uint64_t)(uintptr_t)lock_word, 1U, &ignored);
+    }
 }
 PAL_IAT_ALIAS(LeaveCriticalSection);
 

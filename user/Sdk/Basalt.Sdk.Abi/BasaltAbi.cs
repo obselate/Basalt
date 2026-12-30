@@ -465,6 +465,46 @@ namespace Basalt.Sdk.Abi
                 out _);
         }
 
+        /// <summary>Blocks via Call 9 while the 32-bit word at <paramref name="userAddr"/> equals <paramref name="expectedValue"/>.</summary>
+        /// <param name="userAddr">4-byte-aligned mapped user virtual address.</param>
+        /// <param name="expectedValue">Expected 32-bit word value observed before sleeping.</param>
+        /// <param name="timeoutTscDelta">Relative tick timeout, 0 for non-blocking check, or NoDeadline for infinite wait.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus FutexWait(ulong userAddr, uint expectedValue, ulong timeoutTscDelta)
+        {
+            return (BasaltStatus)Syscall6(
+                (ulong)SyscallId.WaitSetWait,
+                userAddr,
+                expectedValue,
+                0UL,
+                (ulong)WaitMode.FutexWait,
+                timeoutTscDelta,
+                0UL,
+                out _,
+                out _);
+        }
+
+        /// <summary>Wakes up to <paramref name="maxWakeCount"/> threads waiting on the physical word backing <paramref name="userAddr"/> via Call 9.</summary>
+        /// <param name="userAddr">4-byte-aligned mapped user virtual address.</param>
+        /// <param name="maxWakeCount">Maximum number of waiting threads to wake.</param>
+        /// <param name="wokenCount">Receives the number of threads woken.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus FutexWake(ulong userAddr, uint maxWakeCount, out ulong wokenCount)
+        {
+            return (BasaltStatus)Syscall6(
+                (ulong)SyscallId.WaitSetWait,
+                userAddr,
+                maxWakeCount,
+                0UL,
+                (ulong)WaitMode.FutexWake,
+                0UL,
+                0UL,
+                out wokenCount,
+                out _);
+        }
+
         /// <summary>Creates an isolated Ring-3 SIP or Pico-process task optionally bound to a supervisor fault channel (Call 10).</summary>
         /// <param name="taskFlags">TaskFlags bitmask.</param>
         /// <param name="faultEndpointHandle">Optional supervisor fault channel endpoint handle, or 0.</param>

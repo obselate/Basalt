@@ -185,6 +185,47 @@ namespace Basalt.Kernel.Ipc
 
         /// <summary>Captured object generation counters for thread handles in the wait set.</summary>
         internal fixed uint TargetGenerations[16];
+
+        /// <summary>Resolved 4-byte-aligned physical word address for FutexWait registrations.</summary>
+        internal ulong FutexKey;
+
+        /// <summary>Intrusive previous one-based thread identifier in the owning per-CPU timed list.</summary>
+        internal uint TimedPrevThreadId;
+
+        /// <summary>Intrusive next one-based thread identifier in the owning per-CPU timed list.</summary>
+        internal uint TimedNextThreadId;
+
+        /// <summary>Zero when untimed, or (cpuId + 1) identifying the owning <see cref="CpuTimedWaitState"/>.</summary>
+        internal uint TimedCpuPlusOne;
+
+        /// <summary>Intrusive previous one-based thread identifier in the owning futex bucket list.</summary>
+        internal uint FutexPrevThreadId;
+
+        /// <summary>Intrusive next one-based thread identifier in the owning futex bucket list.</summary>
+        internal uint FutexNextThreadId;
+
+        /// <summary>Zero when not a futex waiter, or (bucketIndex + 1) identifying the owning futex bucket.</summary>
+        internal uint FutexBucketPlusOne;
+    }
+
+    /// <summary>Cache-line-aligned 64-byte per-CPU timed wait queue header eliminating global CPU 0 timer contention.</summary>
+    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    internal unsafe struct CpuTimedWaitState
+    {
+        /// <summary>Earliest absolute TSC deadline across timed waiters parked on this CPU, or <see cref="TicklessPolicy.NoDeadline"/>.</summary>
+        internal ulong EarliestDeadlineTsc;
+
+        /// <summary>One-based thread identifier at the head of this CPU's timed list, or 0.</summary>
+        internal uint TimedHeadThreadId;
+
+        /// <summary>One-based thread identifier at the tail of this CPU's timed list, or 0.</summary>
+        internal uint TimedTailThreadId;
+
+        /// <summary>Active timed waiter count on this CPU.</summary>
+        internal uint TimedCount;
+
+        /// <summary>Cache-line padding isolating adjacent CPU timer heads.</summary>
+        internal fixed uint CacheLinePad[11];
     }
 
     /// <summary>Implements dual-target IPC channels, RingSignal doorbells, atomic linear HandleTransfer, WaitSetWait, and FaultRecord delivery.</summary>
@@ -229,8 +270,11 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Count of currently active blocked wait slots enabling lock-free idle fast-path skipping.</summary>
         private static uint _activeWaiterCount;
 
-        /// <summary>Cached earliest absolute TSC deadline across all active timed waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</summary>
-        private static ulong _earliestTimedDeadlineTsc;
+        /// <summary>Physical base address of the permanently carved per-CPU <see cref="CpuTimedWaitState"/> array.</summary>
+        private static ulong _cpuTimedStatesPhys;
+
+        /// <summary>Exclusive upper bound (highest cpuId + 1) observed for per-CPU timed waiters under TaskLock.</summary>
+        private static uint _maxTimedCpuPlusOne = 1u;
 
         /// <summary>Roving cursor locating the next free bidirectional channel pair slot under TaskLock.</summary>
         private static uint _nextFreeChannelPair;
@@ -273,7 +317,8 @@ namespace Basalt.Kernel.Ipc
             ulong epPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)endpoints * (ulong)sizeof(ChannelEndpoint));
             ulong wPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)waiters * (ulong)sizeof(WaitSlot));
             ulong mPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)maskWords * 8UL);
-            if (epPhys == 0UL || wPhys == 0UL || mPhys == 0UL)
+            ulong tPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)TicklessPolicy.MaxCpus * (ulong)sizeof(CpuTimedWaitState));
+            if (epPhys == 0UL || wPhys == 0UL || mPhys == 0UL || tPhys == 0UL)
             {
                 KernelPlatform.Panic("ChannelStore arena carve failed");
                 return;
@@ -282,11 +327,45 @@ namespace Basalt.Kernel.Ipc
             _endpointsPhys = epPhys;
             _waitersPhys = wPhys;
             _activeWaiterMaskPhys = mPhys;
+            _cpuTimedStatesPhys = tPhys;
             MaxChannels = channels;
             MaxEndpoints = endpoints;
             MaxWaiters = waiters;
             _activeWaiterMaskWords = maskWords;
+            _maxTimedCpuPlusOne = 1u;
+            for (uint c = 0u; c < (uint)TicklessPolicy.MaxCpus; c++)
+            {
+                CpuTimedWaitState* cs = GetCpuTimedStatePtr(c);
+                cs->EarliestDeadlineTsc = TicklessPolicy.NoDeadline;
+                cs->TimedHeadThreadId = 0u;
+                cs->TimedTailThreadId = 0u;
+                cs->TimedCount = 0u;
+            }
             _allocatedEpoch = epoch;
+        }
+
+        /// <summary>Ensures ChannelStore tables are carved before FutexStore accesses wait slots.</summary>
+        internal static void EnsureInitializedForFutex()
+        {
+            EnsureInitialized();
+        }
+
+        /// <summary>Returns a pointer to the per-CPU timed wait state header for <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the <see cref="CpuTimedWaitState"/> entry.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static CpuTimedWaitState* GetCpuTimedStatePtr(uint cpuId)
+        {
+            return ((CpuTimedWaitState*)PhysicalAllocator.PhysToVirt(_cpuTimedStatesPhys)) + cpuId;
+        }
+
+        /// <summary>Returns a pointer to the <see cref="WaitSlot"/> for <paramref name="threadId"/> for use by <see cref="FutexStore"/> under TaskLock.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <returns>Pointer to the thread's wait slot.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static WaitSlot* GetWaitSlotForFutexLocked(uint threadId)
+        {
+            return GetWaitSlotPtr(threadId);
         }
 
         /// <summary>Returns a pointer to the endpoint descriptor for one-based <paramref name="endpointId"/>.</summary>
@@ -323,12 +402,138 @@ namespace Basalt.Kernel.Ipc
             return (ulong*)PhysicalAllocator.PhysToVirt(_activeWaiterMaskPhys);
         }
 
-        /// <summary>Deactivates <paramref name="ws"/> if currently active, decrements watched endpoint waiter counts, and updates active bitmask and count.</summary>
+        /// <summary>Links a timed <see cref="WaitSlot"/> into its owning CPU deadline list while holding TaskLock.</summary>
+        /// <param name="ws">Active wait slot carrying a finite <see cref="WaitSlot.DeadlineTsc"/>.</param>
+        private static void LinkTimedWaitSlotLocked(WaitSlot* ws)
+        {
+            if (ws->DeadlineTsc == TicklessPolicy.NoDeadline || _cpuTimedStatesPhys == 0UL)
+            {
+                return;
+            }
+            uint cpu = ws->WaiterCpuId < (uint)TicklessPolicy.MaxCpus ? ws->WaiterCpuId : 0u;
+            if (cpu + 1u > _maxTimedCpuPlusOne)
+            {
+                _maxTimedCpuPlusOne = cpu + 1u;
+            }
+            CpuTimedWaitState* cs = GetCpuTimedStatePtr(cpu);
+            uint tid = ws->ThreadId;
+            ws->TimedPrevThreadId = cs->TimedTailThreadId;
+            ws->TimedNextThreadId = 0u;
+            if (cs->TimedTailThreadId != 0u)
+            {
+                GetWaitSlotPtr(cs->TimedTailThreadId)->TimedNextThreadId = tid;
+            }
+            else
+            {
+                cs->TimedHeadThreadId = tid;
+            }
+            cs->TimedTailThreadId = tid;
+            ws->TimedCpuPlusOne = cpu + 1u;
+            KernelPlatform.AtomicStoreReleaseU32(&cs->TimedCount, cs->TimedCount + 1u);
+            ulong curEarliest = KernelPlatform.AtomicLoadAcquireU64(&cs->EarliestDeadlineTsc);
+            if (ws->DeadlineTsc < curEarliest)
+            {
+                KernelPlatform.AtomicStoreReleaseU64(&cs->EarliestDeadlineTsc, ws->DeadlineTsc);
+            }
+        }
+
+        /// <summary>Unlinks a timed <see cref="WaitSlot"/> from its owning CPU deadline list in O(1) while holding TaskLock.</summary>
+        /// <param name="ws">Wait slot currently linked into a per-CPU timed list.</param>
+        /// <param name="recomputeEarliest">True to recompute the CPU earliest deadline immediately.</param>
+        private static void UnlinkTimedWaitSlotLocked(WaitSlot* ws, bool recomputeEarliest)
+        {
+            uint cpuPlusOne = ws->TimedCpuPlusOne;
+            if (cpuPlusOne == 0u || _cpuTimedStatesPhys == 0UL || cpuPlusOne > (uint)TicklessPolicy.MaxCpus)
+            {
+                return;
+            }
+            uint cpu = cpuPlusOne - 1u;
+            CpuTimedWaitState* cs = GetCpuTimedStatePtr(cpu);
+            uint prev = ws->TimedPrevThreadId;
+            uint next = ws->TimedNextThreadId;
+            if (prev != 0u)
+            {
+                GetWaitSlotPtr(prev)->TimedNextThreadId = next;
+            }
+            else
+            {
+                cs->TimedHeadThreadId = next;
+            }
+            if (next != 0u)
+            {
+                GetWaitSlotPtr(next)->TimedPrevThreadId = prev;
+            }
+            else
+            {
+                cs->TimedTailThreadId = prev;
+            }
+            ws->TimedPrevThreadId = 0u;
+            ws->TimedNextThreadId = 0u;
+            ws->TimedCpuPlusOne = 0u;
+            uint newCount = cs->TimedCount > 0u ? (cs->TimedCount - 1u) : 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&cs->TimedCount, newCount);
+            if (newCount == 0u)
+            {
+                KernelPlatform.AtomicStoreReleaseU64(&cs->EarliestDeadlineTsc, TicklessPolicy.NoDeadline);
+            }
+            else if (recomputeEarliest)
+            {
+                ulong minDl = TicklessPolicy.NoDeadline;
+                uint cur = cs->TimedHeadThreadId;
+                while (cur != 0u)
+                {
+                    WaitSlot* node = GetWaitSlotPtr(cur);
+                    if (node->DeadlineTsc < minDl)
+                    {
+                        minDl = node->DeadlineTsc;
+                    }
+                    cur = node->TimedNextThreadId;
+                }
+                KernelPlatform.AtomicStoreReleaseU64(&cs->EarliestDeadlineTsc, minDl);
+            }
+        }
+
+        /// <summary>Activates a futex <see cref="WaitSlot"/> in the global waiter mask and its owning per-CPU timed list while holding TaskLock.</summary>
+        /// <param name="ws">Initialized active futex wait slot.</param>
+        internal static void ActivateFutexWaitSlotLocked(WaitSlot* ws)
+        {
+            uint tid = ws->ThreadId;
+            ulong* mask = GetWaiterMaskWords();
+            mask[(int)((tid - 1u) >> 6)] |= 1UL << ((int)(tid - 1u) & 63);
+            uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
+            KernelPlatform.AtomicFetchAddU32(cnt, 1u);
+            LinkTimedWaitSlotLocked(ws);
+        }
+
+        /// <summary>Deactivates a wait slot on behalf of <see cref="FutexStore"/> while holding TaskLock.</summary>
+        /// <param name="ws">Wait slot to deactivate.</param>
+        internal static void DeactivateWaitSlotForFutexLocked(WaitSlot* ws)
+        {
+            DeactivateWaitSlotLocked(ws);
+        }
+
+        /// <summary>Deactivates <paramref name="ws"/> if currently active, unlinking endpoint, timer, and futex registrations.</summary>
         /// <param name="ws">Wait slot pointer to deactivate.</param>
         private static void DeactivateWaitSlotLocked(WaitSlot* ws)
         {
+            DeactivateWaitSlotLocked(ws, recomputeTimedEarliest: true);
+        }
+
+        /// <summary>Deactivates <paramref name="ws"/> if currently active with optional deferred per-CPU deadline recomputation.</summary>
+        /// <param name="ws">Wait slot pointer to deactivate.</param>
+        /// <param name="recomputeTimedEarliest">True to recompute the owning CPU earliest deadline immediately.</param>
+        private static void DeactivateWaitSlotLocked(WaitSlot* ws, bool recomputeTimedEarliest)
+        {
             if (ws->Active != 0)
             {
+                if (ws->TimedCpuPlusOne != 0u)
+                {
+                    UnlinkTimedWaitSlotLocked(ws, recomputeTimedEarliest);
+                }
+                if (ws->FutexBucketPlusOne != 0u)
+                {
+                    FutexStore.UnlinkWaitSlotLocked(ws);
+                }
                 uint hCount = ws->HandleCount;
                 for (uint i = 0; i < hCount; i++)
                 {
@@ -355,12 +560,7 @@ namespace Basalt.Kernel.Ipc
                 if (_activeWaiterCount > 0u)
                 {
                     uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
-                    uint prev = KernelPlatform.AtomicFetchAddU32(cnt, 0xFFFF_FFFFu);
-                    if (prev <= 1u)
-                    {
-                        ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
-                        KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
-                    }
+                    _ = KernelPlatform.AtomicFetchAddU32(cnt, 0xFFFF_FFFFu);
                 }
             }
         }
@@ -370,13 +570,18 @@ namespace Basalt.Kernel.Ipc
         {
             EnsureInitialized();
             _nextFreeChannelPair = 0u;
+            _maxTimedCpuPlusOne = 1u;
             fixed (uint* cnt = &_activeWaiterCount)
             {
                 KernelPlatform.AtomicStoreReleaseU32(cnt, 0u);
             }
-            fixed (ulong* earliestPtr = &_earliestTimedDeadlineTsc)
+            for (uint c = 0u; c < (uint)TicklessPolicy.MaxCpus; c++)
             {
-                KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
+                CpuTimedWaitState* cs = GetCpuTimedStatePtr(c);
+                KernelPlatform.AtomicStoreReleaseU64(&cs->EarliestDeadlineTsc, TicklessPolicy.NoDeadline);
+                cs->TimedHeadThreadId = 0u;
+                cs->TimedTailThreadId = 0u;
+                KernelPlatform.AtomicStoreReleaseU32(&cs->TimedCount, 0u);
             }
             ulong* mask = GetWaiterMaskWords();
             for (int w = 0; w < _activeWaiterMaskWords; w++)
@@ -399,6 +604,7 @@ namespace Basalt.Kernel.Ipc
             {
                 wWordsPtr[i] = 0UL;
             }
+            FutexStore.Reset();
             EventPortStore.Reset();
         }
 
@@ -620,11 +826,42 @@ namespace Basalt.Kernel.Ipc
             get => KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _activeWaiterCount)) != 0u;
         }
 
-        /// <summary>Gets a value indicating whether at least one active wait registration carries a finite TSC timeout deadline.</summary>
+        /// <summary>Reports lock-free whether <paramref name="cpuId"/> currently has at least one finite-deadline waiter.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>True when <paramref name="cpuId"/> holds at least one active timed waiter.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool HasTimedWaitersOnCpu(uint cpuId)
+        {
+            if (_cpuTimedStatesPhys == 0UL || cpuId >= (uint)TicklessPolicy.MaxCpus)
+            {
+                return false;
+            }
+            return KernelPlatform.AtomicLoadAcquireU32(&GetCpuTimedStatePtr(cpuId)->TimedCount) != 0u;
+        }
+
+        /// <summary>Gets a value indicating whether at least one active wait registration on any CPU carries a finite TSC timeout deadline.</summary>
         internal static bool HasTimedWaiters
         {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc)) != TicklessPolicy.NoDeadline;
+            get
+            {
+                if (_cpuTimedStatesPhys == 0UL || !HasActiveWaiters)
+                {
+                    return false;
+                }
+                uint limit = _maxTimedCpuPlusOne;
+                if (limit > (uint)TicklessPolicy.MaxCpus)
+                {
+                    limit = (uint)TicklessPolicy.MaxCpus;
+                }
+                for (uint c = 0u; c < limit; c++)
+                {
+                    if (KernelPlatform.AtomicLoadAcquireU32(&GetCpuTimedStatePtr(c)->TimedCount) != 0u)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
 
         /// <summary>Signals the peer endpoint of <paramref name="endpointHandle"/> and wakes matching blocked waiters (Call 5).</summary>
@@ -1676,15 +1913,7 @@ namespace Basalt.Kernel.Ipc
                 mask[(int)((callerThreadId - 1u) >> 6)] |= 1UL << ((int)(callerThreadId - 1u) & 63);
                 uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
                 KernelPlatform.AtomicFetchAddU32(cnt, 1u);
-                if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
-                {
-                    ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
-                    ulong curEarliest = KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
-                    if (ws->DeadlineTsc < curEarliest)
-                    {
-                        KernelPlatform.AtomicStoreReleaseU64(earliestPtr, ws->DeadlineTsc);
-                    }
-                }
+                LinkTimedWaitSlotLocked(ws);
 
                 if (count > 0 && TryEvaluateWaitSetLocked(kinds, objIds, targetGens, count, mode, out KernelStatus postEvalStatus, out ulong postEvalIdx))
                 {
@@ -1892,10 +2121,8 @@ namespace Basalt.Kernel.Ipc
             wokenCount = 0u;
             lastWokenThreadId = 0u;
             lastWokenGen = 0u;
-            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
             if (_activeWaiterCount == 0u)
             {
-                KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
                 return TicklessPolicy.NoDeadline;
             }
 
@@ -1950,35 +2177,43 @@ namespace Basalt.Kernel.Ipc
                     }
                 }
             }
-            KernelPlatform.AtomicStoreReleaseU64(earliestPtr, earliest);
             return earliest;
         }
 
-        /// <summary>Returns the lock-free cached earliest active timed-wait deadline without acquiring TaskLock.</summary>
-        /// <returns>Earliest active timed-wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
-        internal static ulong PeekEarliestTimedDeadline()
+        /// <summary>Returns the lock-free cached earliest active timed-wait deadline on <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Earliest active deadline on <paramref name="cpuId"/>, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ulong PeekEarliestTimedDeadlineOnCpu(uint cpuId)
         {
-            uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
-            if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
+            if (_cpuTimedStatesPhys == 0UL || cpuId >= (uint)TicklessPolicy.MaxCpus)
             {
                 return TicklessPolicy.NoDeadline;
             }
-            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
-            return KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
+            CpuTimedWaitState* cs = GetCpuTimedStatePtr(cpuId);
+            if (KernelPlatform.AtomicLoadAcquireU32(&cs->TimedCount) == 0u)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+            return KernelPlatform.AtomicLoadAcquireU64(&cs->EarliestDeadlineTsc);
         }
 
-        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline using an O(1) lock-free cached-deadline fast path.</summary>
+        /// <summary>Wakes any expired timed waiters parked on <paramref name="cpuId"/> and returns that CPU's earliest remaining deadline.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
-        /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
-        internal static ulong WakeExpiredWaitersAndGetEarliestDeadline(ulong nowTsc)
+        /// <returns>Earliest remaining deadline on <paramref name="cpuId"/>, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
+        internal static ulong WakeExpiredWaitersOnCpu(uint cpuId, ulong nowTsc)
         {
-            uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
-            if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
+            if (_cpuTimedStatesPhys == 0UL || cpuId >= (uint)TicklessPolicy.MaxCpus)
             {
                 return TicklessPolicy.NoDeadline;
             }
-            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
-            ulong cached = KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
+            CpuTimedWaitState* cs = GetCpuTimedStatePtr(cpuId);
+            if (KernelPlatform.AtomicLoadAcquireU32(&cs->TimedCount) == 0u)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+            ulong cached = KernelPlatform.AtomicLoadAcquireU64(&cs->EarliestDeadlineTsc);
             if (cached == TicklessPolicy.NoDeadline || nowTsc < cached)
             {
                 return cached;
@@ -1986,8 +2221,85 @@ namespace Basalt.Kernel.Ipc
 
             TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
             SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-            ulong earliest = WakeSatisfiedWaitersLocked(nowTsc);
+            ulong earliest = TicklessPolicy.NoDeadline;
+            uint cur = cs->TimedHeadThreadId;
+            while (cur != 0u)
+            {
+                WaitSlot* ws = GetWaitSlotPtr(cur);
+                uint next = ws->TimedNextThreadId;
+                if (ws->Active != 0u && ws->DeadlineTsc != TicklessPolicy.NoDeadline)
+                {
+                    if (nowTsc >= ws->DeadlineTsc)
+                    {
+                        uint tid = ws->ThreadId;
+                        uint targetCpu = ws->WaiterCpuId;
+                        DeactivateWaitSlotLocked(ws, recomputeTimedEarliest: false);
+                        TaskManager.DeliverWaitWakeup(tid, targetCpu, KernelStatus.TimedOut, 0UL, nowTsc);
+                    }
+                    else if (ws->DeadlineTsc < earliest)
+                    {
+                        earliest = ws->DeadlineTsc;
+                    }
+                }
+                cur = next;
+            }
+            if (cs->TimedCount == 0u)
+            {
+                earliest = TicklessPolicy.NoDeadline;
+            }
+            KernelPlatform.AtomicStoreReleaseU64(&cs->EarliestDeadlineTsc, earliest);
             IrqSpinLock.Release(tlk, tTok);
+            return earliest;
+        }
+
+        /// <summary>Returns the lock-free cached earliest active timed-wait deadline across all CPUs without acquiring TaskLock.</summary>
+        /// <returns>Earliest active timed-wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
+        internal static ulong PeekEarliestTimedDeadline()
+        {
+            if (_cpuTimedStatesPhys == 0UL || !HasActiveWaiters)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+            uint limit = _maxTimedCpuPlusOne;
+            if (limit > (uint)TicklessPolicy.MaxCpus)
+            {
+                limit = (uint)TicklessPolicy.MaxCpus;
+            }
+            ulong earliest = TicklessPolicy.NoDeadline;
+            for (uint c = 0u; c < limit; c++)
+            {
+                ulong dl = PeekEarliestTimedDeadlineOnCpu(c);
+                if (dl < earliest)
+                {
+                    earliest = dl;
+                }
+            }
+            return earliest;
+        }
+
+        /// <summary>Wakes any expired timed waiters across all CPUs and returns the earliest remaining wait deadline.</summary>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
+        internal static ulong WakeExpiredWaitersAndGetEarliestDeadline(ulong nowTsc)
+        {
+            if (_cpuTimedStatesPhys == 0UL || !HasActiveWaiters)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+            uint limit = _maxTimedCpuPlusOne;
+            if (limit > (uint)TicklessPolicy.MaxCpus)
+            {
+                limit = (uint)TicklessPolicy.MaxCpus;
+            }
+            ulong earliest = TicklessPolicy.NoDeadline;
+            for (uint c = 0u; c < limit; c++)
+            {
+                ulong dl = WakeExpiredWaitersOnCpu(c, nowTsc);
+                if (dl < earliest)
+                {
+                    earliest = dl;
+                }
+            }
             return earliest;
         }
 
@@ -2587,6 +2899,47 @@ namespace Basalt.Kernel.Ipc
                 }
             }
             violations += EventPortStore.AuditBindingsLocked();
+            if (_cpuTimedStatesPhys != 0UL)
+            {
+                for (uint c = 0u; c < (uint)TicklessPolicy.MaxCpus; c++)
+                {
+                    CpuTimedWaitState* cs = GetCpuTimedStatePtr(c);
+                    uint walked = 0u;
+                    uint prev = 0u;
+                    uint cur = cs->TimedHeadThreadId;
+                    ulong minDl = TicklessPolicy.NoDeadline;
+                    uint maxWalk = (uint)MaxWaiters;
+                    while (cur != 0u && walked <= maxWalk)
+                    {
+                        if (cur > maxWalk)
+                        {
+                            violations++;
+                            break;
+                        }
+                        WaitSlot* ws = GetWaitSlotPtr(cur);
+                        if (ws->Active == 0u ||
+                            ws->TimedCpuPlusOne != (c + 1u) ||
+                            ws->TimedPrevThreadId != prev ||
+                            ws->DeadlineTsc == TicklessPolicy.NoDeadline ||
+                            ws->ThreadId != cur)
+                        {
+                            violations++;
+                        }
+                        if (ws->DeadlineTsc < minDl)
+                        {
+                            minDl = ws->DeadlineTsc;
+                        }
+                        prev = cur;
+                        cur = ws->TimedNextThreadId;
+                        walked++;
+                    }
+                    if (cur != 0u || walked != cs->TimedCount || prev != cs->TimedTailThreadId || minDl != cs->EarliestDeadlineTsc)
+                    {
+                        violations++;
+                    }
+                }
+            }
+            violations += FutexStore.AuditBucketsLocked();
             return violations;
         }
     }

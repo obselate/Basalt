@@ -197,7 +197,13 @@ namespace Basalt.Sdk.Abi
         PortBind = 2,
 
         /// <summary>Unbind a watched handle (or all handles when watched handle is 0) from an Event Port.</summary>
-        PortUnbind = 3
+        PortUnbind = 3,
+
+        /// <summary>Block while the 32-bit word at a mapped user address equals the expected value.</summary>
+        FutexWait = 4,
+
+        /// <summary>Wake blocked futex waiters keyed by the physical address of a mapped user word.</summary>
+        FutexWake = 5
     }
 
     /// <summary>Event notification bits delivered in Call 9 Event Port ring packets.</summary>

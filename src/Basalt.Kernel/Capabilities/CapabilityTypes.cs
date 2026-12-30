@@ -156,7 +156,13 @@ namespace Basalt.Kernel.Capabilities
         PortBind = 2,
 
         /// <summary>Unbinds a watched handle (or all handles when watched handle is 0) from an Event Port.</summary>
-        PortUnbind = 3
+        PortUnbind = 3,
+
+        /// <summary>Blocks while the 32-bit word at a mapped user address equals the expected value.</summary>
+        FutexWait = 4,
+
+        /// <summary>Wakes blocked futex waiters keyed by the physical address of a mapped user word.</summary>
+        FutexWake = 5
     }
 
     /// <summary>Defines event notification bits delivered in Event Port ring packets on Call 9.</summary>

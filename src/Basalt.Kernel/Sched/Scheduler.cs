@@ -127,9 +127,7 @@ namespace Basalt.Kernel.Sched
             {
                 return true;
             }
-            ulong nextWaitDeadline = cpu->CpuId == 0u
-                ? ChannelStore.PeekEarliestTimedDeadline()
-                : TicklessPolicy.NoDeadline;
+            ulong nextWaitDeadline = ChannelStore.PeekEarliestTimedDeadlineOnCpu(cpu->CpuId);
             if (nextWaitDeadline != TicklessPolicy.NoDeadline && nextWaitDeadline <= now)
             {
                 return true;
@@ -297,13 +295,10 @@ namespace Basalt.Kernel.Sched
                             }
                         }
                     }
-                    if (currentCpu == 0u)
+                    ulong earliestWait = ChannelStore.PeekEarliestTimedDeadlineOnCpu(currentCpu);
+                    if (earliestWait != TicklessPolicy.NoDeadline && earliestWait < deadline)
                     {
-                        ulong earliestWait = ChannelStore.PeekEarliestTimedDeadline();
-                        if (earliestWait != TicklessPolicy.NoDeadline && earliestWait < deadline)
-                        {
-                            deadline = earliestWait;
-                        }
+                        deadline = earliestWait;
                     }
                     ArchHal.ArmOneShotDeadline(deadline);
                 }
@@ -316,9 +311,8 @@ namespace Basalt.Kernel.Sched
         {
             ulong savedIrqs = CpuNative.SaveAndDisableIrqs();
             ArchHal.DrainPendingIommuFaults();
-            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
-
             uint cpuId = CpuLocal.Current()->CpuId;
+            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersOnCpu(cpuId, ArchHal.ReadCycleCounter());
             fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
                 CpuMask.AtomicSet(activePtr, cpuId);
@@ -348,7 +342,7 @@ namespace Basalt.Kernel.Sched
             ulong now = ArchHal.ReadCycleCounter();
             if (nextWaitDeadline != TicklessPolicy.NoDeadline && now >= nextWaitDeadline)
             {
-                nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
+                nextWaitDeadline = ChannelStore.WakeExpiredWaitersOnCpu(cpuId, now);
             }
             if (remainingLocal == 0u)
             {
@@ -359,12 +353,11 @@ namespace Basalt.Kernel.Sched
             {
                 chainDeadlineTsc = TicklessPolicy.NoDeadline - 1UL;
             }
-            ulong coreWaitDeadline = cpuId == 0u ? nextWaitDeadline : TicklessPolicy.NoDeadline;
             if (TicklessPolicy.ComputeNextTimerDeadline(
                 remainingLocal + 1u,
                 now,
                 QuantumTscTicks,
-                coreWaitDeadline,
+                nextWaitDeadline,
                 out ulong deadlineTsc))
             {
                 ulong curArmed = CpuLocal.Current()->ArmedTimerDeadline;
@@ -445,9 +438,7 @@ namespace Basalt.Kernel.Sched
                     CpuNative.AtomicFetchAddU32(dh, 1u);
                 }
 
-                ulong handoffWaitDeadline = cpuId == 0u
-                    ? ChannelStore.PeekEarliestTimedDeadline()
-                    : TicklessPolicy.NoDeadline;
+                ulong handoffWaitDeadline = ChannelStore.PeekEarliestTimedDeadlineOnCpu(cpuId);
                 ulong targetDeadline = chainDeadlineTsc;
                 if (handoffWaitDeadline != TicklessPolicy.NoDeadline && handoffWaitDeadline < targetDeadline)
                 {
@@ -516,12 +507,20 @@ namespace Basalt.Kernel.Sched
             {
                 CpuNative.SaveAndDisableIrqs();
                 ArchHal.DrainPendingIommuFaults();
-                _ = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
+                uint cpuId = CpuLocal.Current()->CpuId;
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersOnCpu(cpuId, ArchHal.ReadCycleCounter());
                 if (TryRunNextOnCurrentCore())
                 {
                     continue;
                 }
-                ArchHal.DisarmTimer();
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline)
+                {
+                    ArchHal.ArmOneShotDeadline(nextWaitDeadline);
+                }
+                else
+                {
+                    ArchHal.DisarmTimer();
+                }
                 ArchHal.EnableIrqsAndHaltOnce();
             }
         }

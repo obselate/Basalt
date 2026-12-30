@@ -81,7 +81,9 @@ enum {
     BASALT_WAIT_ANY = 0ULL,
     BASALT_WAIT_ALL = 1ULL,
     BASALT_WAIT_PORT_BIND = 2ULL,
-    BASALT_WAIT_PORT_UNBIND = 3ULL
+    BASALT_WAIT_PORT_UNBIND = 3ULL,
+    BASALT_WAIT_FUTEX_WAIT = 4ULL,
+    BASALT_WAIT_FUTEX_WAKE = 5ULL
 };
 
 enum {
@@ -278,6 +280,41 @@ static inline basalt_status_t basalt_port_unbind(
         0,
         0,
         &o0,
+        &o1);
+}
+
+static inline basalt_status_t basalt_futex_wait(
+    uint64_t uaddr,
+    uint32_t expected_val,
+    uint64_t timeout_tsc_delta) {
+    uint64_t o0 = 0;
+    uint64_t o1 = 0;
+    return SipSyscall6(
+        BASALT_SYS_WAIT_SET_WAIT,
+        uaddr,
+        (uint64_t)expected_val,
+        0,
+        BASALT_WAIT_FUTEX_WAIT,
+        timeout_tsc_delta,
+        0,
+        &o0,
+        &o1);
+}
+
+static inline basalt_status_t basalt_futex_wake(
+    uint64_t uaddr,
+    uint32_t max_wake,
+    uint64_t *out_woken) {
+    uint64_t o1 = 0;
+    return SipSyscall6(
+        BASALT_SYS_WAIT_SET_WAIT,
+        uaddr,
+        (uint64_t)max_wake,
+        0,
+        BASALT_WAIT_FUTEX_WAKE,
+        0,
+        0,
+        out_woken,
         &o1);
 }
 

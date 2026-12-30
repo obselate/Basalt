@@ -281,7 +281,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     if (frame->Arg0 == ThreadManager.ThreadExitMagic ||
                         (cpu->CpuId == 0u && RootBootHandoff.HasPendingSystemCommand()) ||
-                        ChannelStore.HasTimedWaiters)
+                        ChannelStore.HasTimedWaitersOnCpu(cpu->CpuId))
                     {
                         return 0;
                     }
@@ -297,6 +297,17 @@ namespace Basalt.Kernel.Tasks
 
                 case 9UL:
                 {
+                    if (frame->Arg3 == (ulong)WaitMode.FutexWake)
+                    {
+                        if (!FutexStore.TryFastFutexWake(caller, frame->Arg0, frame->Arg1, frame->Arg2, frame->Arg4, frame->Arg5, out KernelStatus fSt))
+                        {
+                            return 0;
+                        }
+                        frame->ReturnStatus = (long)fSt;
+                        frame->OutValue0 = 0;
+                        frame->OutValue1 = 0;
+                        return 1;
+                    }
                     if (frame->Arg0 != 0UL ||
                         frame->Arg2 != 1UL ||
                         frame->Arg3 != 0UL ||
@@ -497,6 +508,63 @@ namespace Basalt.Kernel.Tasks
 
             if (frame->CallId == 9UL)
             {
+                if (frame->Arg3 == (ulong)WaitMode.FutexWake)
+                {
+                    frame->ReturnStatus = (long)FutexStore.Wake(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        frame->Arg4,
+                        frame->Arg5,
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL,
+                        out ulong wokenCount,
+                        out uint handoffTid,
+                        out uint handoffGen);
+                    frame->OutValue0 = frame->ReturnStatus == 0L ? wokenCount : 0UL;
+                    if (frame->ReturnStatus == 0L && handoffTid != 0u && handoffTid != thread->ThreadId)
+                    {
+                        TicklessPolicy.SetDirectHandoffHint(cpu->CpuId, thread->ThreadId, handoffTid, handoffGen);
+                    }
+                    else
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    }
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
+                if (frame->Arg3 == (ulong)WaitMode.FutexWait)
+                {
+                    if (frame->Arg4 != 0UL)
+                    {
+                        ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
+                        ThreadManager.PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
+                    }
+                    ulong futexNowTsc = (frame->Arg4 == 0UL || frame->Arg4 == Sched.TicklessPolicy.NoDeadline) ? 0UL : CpuNative.Rdtsc();
+                    FutexStore.BeginWait(
+                        caller,
+                        thread->ThreadId,
+                        cpu->CpuId,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        frame->Arg4,
+                        frame->Arg5,
+                        futexNowTsc,
+                        out KernelStatus futexStatus,
+                        out bool futexBlock);
+                    if (futexBlock)
+                    {
+                        RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
+                        CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
+                        return;
+                    }
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    frame->ReturnStatus = (long)futexStatus;
+                    frame->OutValue0 = 0UL;
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
                 if (frame->Arg3 == (ulong)WaitMode.PortBind || frame->Arg3 == (ulong)WaitMode.PortUnbind)
                 {
                     frame->ReturnStatus = (long)EventPortStore.DispatchPortControl(
@@ -554,10 +622,6 @@ namespace Basalt.Kernel.Tasks
                     out bool shouldBlock);
                 if (shouldBlock)
                 {
-                    if (cpu->CpuId != 0u && frame->Arg4 != 0UL && frame->Arg4 != Sched.TicklessPolicy.NoDeadline)
-                    {
-                        ArchHal.SendRescheduleIpi(0u);
-                    }
                     RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
                     return;

@@ -598,7 +598,15 @@ namespace Basalt.Kernel.Tasks
                     status = ChannelStore.TransferHandle(caller, arg0, arg1, nowTsc, out out0);
                     break;
                 case 9:
-                    if (arg3 == (ulong)WaitMode.PortBind || arg3 == (ulong)WaitMode.PortUnbind)
+                    if (arg3 == (ulong)WaitMode.FutexWake)
+                    {
+                        status = FutexStore.Wake(caller, arg0, arg1, arg2, arg4, arg5, nowTsc, out out0, out _, out _);
+                    }
+                    else if (arg3 == (ulong)WaitMode.FutexWait)
+                    {
+                        FutexStore.BeginWait(caller, 1u, 0u, arg0, arg1, arg2, arg4, arg5, nowTsc, out status, out _);
+                    }
+                    else if (arg3 == (ulong)WaitMode.PortBind || arg3 == (ulong)WaitMode.PortUnbind)
                     {
                         status = EventPortStore.DispatchPortControl(
                             caller,
